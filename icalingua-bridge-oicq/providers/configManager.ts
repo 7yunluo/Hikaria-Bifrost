@@ -14,6 +14,8 @@ type Config = {
     milky?: string | { url: string; accessToken?: string }
     fetchHistoryMinDate?: string
     tempDir?: string
+    /** 自定义表情包同步目录（默认 data/stickers） */
+    stickerSyncDir?: string
 }
 
 type UserConfig = {
