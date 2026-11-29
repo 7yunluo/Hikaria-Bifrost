@@ -1,6 +1,6 @@
 # Hikaria-Bifröst
 
-**Hikaria-Bifröst** 是基于 [Icalingua-plus-plus](https://github.com/Icalingua-plus-plus/Icalingua-plus-plus) 的 Bridge 定制分支，主要作为 **Hikaria-desktop**（及兼容 Icalingua Socket.IO 协议的客户端）的消息中继后端服务。
+**Hikaria-Bifröst** 是基于 [Icalingua-plus-plus](https://github.com/Icalingua-plus-plus/Icalingua-plus-plus) 的 Bridge 定制分支，主要作为 **Hikaria**（及兼容 Icalingua Socket.IO 协议的客户端）的消息中继后端服务。
 
 > **Bifröst**（彩虹桥）取自北欧神话中连接阿斯加德与米德加德的桥梁，意指连接客户端与 QQ 协议后端的中继服务。  
 > 为便于持续同步上游更新，仓库内部目录结构与包名（`icalingua-bridge-oicq`、`@icalingua/types`、`@icalingua/storage-providers` 等）保持不变。
