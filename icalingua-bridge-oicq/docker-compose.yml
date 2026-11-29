@@ -1,0 +1,33 @@
+version: '3'
+
+services:
+    icalingua-bridge-oicq:
+        container_name: icalingua-bridge-oicq
+        image: icalinguaplusplus/icalingua-bridge-oicq:latest
+        command: 'node build'
+        environment:
+            - TZ=Asia/Shanghai
+        volumes:
+            # 用户数据文件夹挂载
+            - ./data/icalingua-bridge-oicq:/app/build/data/
+            # user 配置文件挂载
+            - ./data/config:/app/data
+            # bridge 挂载配置文件
+            - type: bind
+              source: ./config.yaml # 挂载的文件
+              target: /app/config.yaml
+        ports:
+            - '6789:6789'
+        networks:
+            - icalingua-bridge-oicq-network
+        restart: always
+        healthcheck:
+            test: [ 'CMD', 'curl', '-f', 'http://127.0.0.1:6789/ping' ]
+            interval: 1m30s
+            timeout: 30s
+            retries: 5
+            start_period: 30s
+
+networks:
+    icalingua-bridge-oicq-network:
+        driver: bridge
