@@ -178,6 +178,11 @@ export default interface Adapter {
 
     deleteMessage(roomId: number, messageId: string): any
 
+    removeMessages?(
+        roomId: number,
+        messageIds: (string | number)[],
+    ): Promise<{ ok: boolean; removedIds?: string[]; error?: string }>
+
     hideMessage(roomId: number, messageId: string): any
 
     revealMessage(roomId: number, messageId: string | number): any
