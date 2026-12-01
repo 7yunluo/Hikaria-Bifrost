@@ -127,6 +127,7 @@ import {
     shouldRecreateOicqBot,
     type OicqEventEntry,
 } from '../utils/oicqBotLifecycle'
+import { createGroupMembersFetcher, normalizeGroupId } from '../utils/groupMembersFetch'
 import md5 from 'md5'
 
 let bot: Client
@@ -161,6 +162,23 @@ let isAutoFetching = false
 const MEMBER_CACHE_TTL = 5 * 60 * 1000 // 5分钟
 const memberInfoCache = new Map<string, { info: MemberInfo; timestamp: number }>()
 const recentPrivateMessageDeduplicator = createRecentPrivateMessageDeduplicator()
+
+const getOicqMapSnapshot = (groupId: number): MemberInfo[] => {
+    const map = bot?.gml instanceof Map ? bot.gml.get(groupId) : null
+    if (!(map instanceof Map)) return []
+    return Array.from(map.values())
+}
+
+const groupMembersFetcher = createGroupMembersFetcher<MemberInfo>({
+    fetchOnce: async (groupId) => {
+        const res = await bot.getGroupMemberList(groupId, true)
+        const data = res?.data
+        if (!data) return []
+        return Array.from(data.values())
+    },
+    getExpectedCount: (groupId) => Number(bot?.gl?.get(groupId)?.member_count || 0),
+    getFallbackSnapshot: getOicqMapSnapshot,
+})
 
 //region event handlers
 const eventHandlers = {
@@ -1506,17 +1524,21 @@ const adapter: OicqAdapter = {
         bot.reportReaded(messageId)
     },
     async getGroupMembers(group: number): Promise<MemberInfo[]> {
-        const data = (await bot.getGroupMemberList(group, true)).data
-        if (!data) {
+        const groupId = normalizeGroupId(group)
+        const all = await groupMembersFetcher.fetch(groupId)
+        if (!all.length) {
             ui.messageError('获取群成员列表失败')
             return []
         }
-        const values = data.values()
-        let iter: IteratorResult<MemberInfo, MemberInfo> = values.next()
-        const all: MemberInfo[] = []
-        while (!iter.done) {
-            all.push(iter.value)
-            iter = values.next()
+        if (bot?.gml instanceof Map) {
+            const existingGml = bot.gml.get(groupId)
+            if (existingGml instanceof Map && all.length > existingGml.size) {
+                const nextMap = new Map<number, MemberInfo>(existingGml)
+                for (const member of all) {
+                    nextMap.set(member.user_id, member)
+                }
+                bot.gml.set(groupId, nextMap)
+            }
         }
         return all
     },
@@ -2331,6 +2353,7 @@ const adapter: OicqAdapter = {
     setOnlineStatus: (status: number) => bot.setOnlineStatus(status),
     logOut() {
         clearOfflineCheckInterval()
+        groupMembersFetcher.clear()
         if (bot) {
             const currentBot = bot
             botLifecycle.detachBot(currentBot, { terminate: false })

@@ -43,6 +43,7 @@ import {
     splitContentByMediaOrder,
 } from '../utils/messageMediaOrder'
 import formatDate from '../utils/formatDate'
+import { createGroupMembersFetcher } from '../utils/groupMembersFetch'
 import { Socket } from 'socket.io'
 import SendMessageParams from '@icalingua/types/SendMessageParams'
 import crypto from 'crypto'
@@ -71,6 +72,21 @@ const sendOnlineState = (target?: Socket) =>
 // 群成员信息缓存
 const MEMBER_CACHE_TTL = 5 * 60 * 1000 // 5分钟
 const memberInfoCache = new Map<string, { info: MemberInfo; timestamp: number }>()
+
+const onebotGroupMembersFetcher = createGroupMembersFetcher<MemberInfo>({
+    fetchOnce: async (groupId) => {
+        const data = await bot.getGroupMemberList(groupId, true)
+        return (data || []).map((them) => ({
+            ...them,
+            rank: '',
+            shutup_time: 0,
+            update_time: 0,
+            sex: them.sex as Gender,
+            level: Number(them.level),
+            role: them.role as GroupRole,
+        }))
+    },
+})
 let lastReceivedMessageInfo = {
     timestamp: 0,
     id: 0,
@@ -1309,21 +1325,14 @@ const adapter: typeof oicqAdapter = {
     },
     async getGroupMembers(group: number, resolve) {
         try {
-            const data = await bot.getGroupMemberList(group, true)
-            const all: MemberInfo[] = data.map((them) => ({
-                ...them,
-                rank: '',
-                shutup_time: 0,
-                update_time: 0,
-                sex: them.sex as Gender,
-                level: Number(them.level),
-                role: them.role as GroupRole,
-            }))
+            const all = await onebotGroupMembersFetcher.fetch(group)
+            if (!all.length) {
+                clients.messageError('获取群成员列表失败')
+            }
             resolve(all)
         } catch (e) {
             clients.messageError('获取群成员列表失败')
             resolve([])
-            return
         }
     },
     reportRead(messageId: string): any {

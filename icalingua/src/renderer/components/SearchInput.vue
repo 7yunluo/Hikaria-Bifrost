@@ -176,16 +176,27 @@ export default {
             return this.matched.length * this.itemHeight
         },
         matched() {
-            const matched =
-                this.searchMethod === 'includes'
-                    ? this.list.filter(
-                          ([name, id]) =>
-                              name[this.searchMethod](this.search) ||
-                              id.toString()[this.searchMethod](this.search) ||
-                              PinyinMatch.match(name, this.search),
-                      )
-                    : this.list.filter(([name]) => name[this.searchMethod](this.search))
-            if (matched.length === 0) {
+            let matched
+            if (this.searchMethod === 'includes') {
+                const query = this.search.trim().toLowerCase()
+                matched = !query
+                    ? this.list
+                    : this.list.filter(([name, id, extraSearch]) => {
+                          const nameText = name == null ? '' : String(name)
+                          const idText = id == null ? '' : String(id)
+                          const extraText = extraSearch == null ? '' : String(extraSearch)
+                          return (
+                              nameText.toLowerCase().includes(query) ||
+                              idText.toLowerCase().includes(query) ||
+                              (extraText !== '' && extraText.toLowerCase().includes(query)) ||
+                              PinyinMatch.match(nameText, this.search) ||
+                              (extraText !== '' && PinyinMatch.match(extraText, this.search))
+                          )
+                      })
+            } else {
+                matched = this.list.filter(([name]) => name[this.searchMethod](this.search))
+            }
+            if (this.list.length > 0 && this.search.length > 0 && matched.length === 0) {
                 this.$emit('nomatch', this.search)
             }
             return matched
