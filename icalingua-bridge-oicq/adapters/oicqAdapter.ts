@@ -104,6 +104,12 @@ import { uploadGroupFileReliable } from '../utils/gfsUpload'
 import { cleanProfileText } from '../utils/cleanProfileText'
 import { inferNotifyMode, normalizeNotifyMode, notifyModeToPriority, priorityToNotifyMode } from '../utils/notifyMode'
 import { encodeAudioBufferToSilk } from '../utils/silkEncode'
+import {
+    OicqBotLifecycle,
+    getOicqClientConfigKey,
+    shouldRecreateOicqBot,
+    type OicqEventEntry,
+} from '../utils/oicqBotLifecycle'
 import md5 from 'md5'
 
 let bot: Client
@@ -112,6 +118,16 @@ let loginForm: LoginForm
 let loginError: boolean = false
 let _sendPrivateMsg: {
     (user_id: number, message: Sendable, auto_escape?: boolean): Promise<Ret<{ message_id: string }>>
+}
+
+const botLifecycle = new OicqBotLifecycle<Client>()
+let storageUin: number | null = null
+let sendOnlineDataInterval: ReturnType<typeof setInterval> | null = null
+let offlineCheckInterval: ReturnType<typeof setInterval> | null = null
+const clearOfflineCheckInterval = () => {
+    if (!offlineCheckInterval) return
+    clearInterval(offlineCheckInterval)
+    offlineCheckInterval = null
 }
 
 let lastReceivedMessageInfo = {
@@ -537,14 +553,16 @@ const eventHandlers = {
         )
     },
     online() {
+        clearOfflineCheckInterval()
         clients.setOnline()
     },
     onOffline(data: OfflineEventData) {
         clients.setOffline(data.message)
-        const onlineInterval = setInterval(() => {
-            if (bot.isOnline()) {
+        clearOfflineCheckInterval()
+        offlineCheckInterval = setInterval(() => {
+            if (bot?.isOnline()) {
                 clients.setOnline()
-                clearInterval(onlineInterval)
+                clearOfflineCheckInterval()
             }
         }, 1000 * 10)
     },
@@ -1136,18 +1154,36 @@ const eventHandlers = {
 }
 let initializingStorage = false
 const loginHandlers = {
-    async onSucceed() {
+    async onSucceed(targetBot: Client = bot) {
+        if (!botLifecycle.isCurrentBot(targetBot)) return
         if (initializingStorage) return
-        if (!adapter.loggedIn) {
+        const targetUin = Number(loginForm.username)
+        if (!storage || storageUin !== targetUin) {
             initializingStorage = true
-            await initStorage()
-            attachEventHandler()
-            adapter.loggedIn = true
-            initializingStorage = false
-            setInterval(() => void adapter.sendOnlineData().catch(console.error), 1000 * 60)
-            userConfig.account = loginForm
-            saveUserConfig()
+            try {
+                if (storage && storageUin !== null && storageUin !== targetUin) {
+                    await storage.close().catch(console.error)
+                }
+                await initStorage()
+                storageUin = targetUin
+            } finally {
+                initializingStorage = false
+            }
         }
+        if (!botLifecycle.isCurrentBot(targetBot)) return
+        botLifecycle.ensureEventHandlersAttached(targetBot, getEventHandlerEntries())
+        clearOfflineCheckInterval()
+        if (!adapter.loggedIn) {
+            adapter.loggedIn = true
+            if (!sendOnlineDataInterval) {
+                sendOnlineDataInterval = setInterval(
+                    () => void adapter.sendOnlineData().catch(console.error),
+                    1000 * 60,
+                )
+            }
+        }
+        userConfig.account = loginForm
+        saveUserConfig()
         console.log('上线成功')
         void adapter.sendOnlineData().catch((error) => console.error('发送上线数据失败:', error))
         // 默认关闭自动同步，避免每次重连覆写用户本地的群通知优先级与模式配置
@@ -1155,10 +1191,13 @@ const loginHandlers = {
             void syncQQNotificationSettings()
         }
         if (loginForm.onlineStatus) {
-            void bot.setOnlineStatus(loginForm.onlineStatus).catch((error) => console.error('设置在线状态失败:', error))
+            void targetBot
+                .setOnlineStatus(loginForm.onlineStatus)
+                .catch((error) => console.error('设置在线状态失败:', error))
         }
 
         await sleep(3000)
+        if (!botLifecycle.isCurrentBot(targetBot)) return
         await adapter.fetch7DaysHistory()
     },
     verify(data: DeviceEventData) {
@@ -1240,42 +1279,42 @@ const initStorage = async () => {
         process.exit(2)
     }
 }
-const attachEventHandler = () => {
-    bot.on('message', eventHandlers.onQQMessage)
-    bot.on('notice.friend.message_refresh', eventHandlers.onQQMessageRefresh)
-    bot.on('sync.message', eventHandlers.onQQMessage)
-    bot.on('notice.friend.recall', eventHandlers.friendRecall)
-    bot.on('notice.group.recall', eventHandlers.groupRecall)
-    bot.on('notice.group.reaction', eventHandlers.groupReaction)
-    bot.on('system.online', eventHandlers.online)
-    bot.on('system.offline', eventHandlers.onOffline)
-    bot.on('notice.friend.poke', eventHandlers.friendPoke)
-    bot.on('notice.group.poke', eventHandlers.groupPoke)
-    bot.on('notice.group.sign', eventHandlers.groupSign)
-    bot.on('notice.group.essence', eventHandlers.groupEssence)
-    bot.on('notice.group.increase', eventHandlers.groupMemberIncrease)
-    bot.on('notice.group.decrease', eventHandlers.groupMemberDecrease)
-    bot.on('notice.group.ban', eventHandlers.groupMute)
-    bot.on('notice.group.setting', eventHandlers.groupSetting)
-    bot.on('notice.group.title', eventHandlers.groupTitle)
-    bot.on('notice.group.admin', eventHandlers.groupAdmin)
-    bot.on('notice.group.transfer', eventHandlers.groupTransfer)
-    bot.on('notice.friend.increase', eventHandlers.friendIncrease)
-    bot.on('notice.friend.decrease', eventHandlers.friendDecrease)
-    bot.on('request.friend.add', eventHandlers.requestAdd)
-    bot.on('request.group.invite', eventHandlers.requestAdd)
-    bot.on('request.group.add', eventHandlers.requestAdd)
-    bot.on('sync.readed', eventHandlers.syncRead)
-    bot.on('sync.remark', eventHandlers.syncRemark)
-}
-const attachLoginHandler = () => {
-    bot.on('system.online', loginHandlers.onSucceed)
-    bot.on('system.login.slider', loginHandlers.slider)
-    bot.on('system.login.error', loginHandlers.onErr)
-    bot.on('system.login.device', loginHandlers.verify)
-    bot.on('system.login.qrcode', loginHandlers.qrcode)
-    bot.on('system.login.auth', loginHandlers.auth)
-}
+const getEventHandlerEntries = (): OicqEventEntry[] => [
+    ['message', eventHandlers.onQQMessage],
+    ['notice.friend.message_refresh', eventHandlers.onQQMessageRefresh],
+    ['sync.message', eventHandlers.onQQMessage],
+    ['notice.friend.recall', eventHandlers.friendRecall],
+    ['notice.group.recall', eventHandlers.groupRecall],
+    ['notice.group.reaction', eventHandlers.groupReaction],
+    ['system.online', eventHandlers.online],
+    ['system.offline', eventHandlers.onOffline],
+    ['notice.friend.poke', eventHandlers.friendPoke],
+    ['notice.group.poke', eventHandlers.groupPoke],
+    ['notice.group.sign', eventHandlers.groupSign],
+    ['notice.group.essence', eventHandlers.groupEssence],
+    ['notice.group.increase', eventHandlers.groupMemberIncrease],
+    ['notice.group.decrease', eventHandlers.groupMemberDecrease],
+    ['notice.group.ban', eventHandlers.groupMute],
+    ['notice.group.setting', eventHandlers.groupSetting],
+    ['notice.group.title', eventHandlers.groupTitle],
+    ['notice.group.admin', eventHandlers.groupAdmin],
+    ['notice.group.transfer', eventHandlers.groupTransfer],
+    ['notice.friend.increase', eventHandlers.friendIncrease],
+    ['notice.friend.decrease', eventHandlers.friendDecrease],
+    ['request.friend.add', eventHandlers.requestAdd],
+    ['request.group.invite', eventHandlers.requestAdd],
+    ['request.group.add', eventHandlers.requestAdd],
+    ['sync.readed', eventHandlers.syncRead],
+    ['sync.remark', eventHandlers.syncRemark],
+]
+const getLoginHandlerEntries = (targetBot: Client): OicqEventEntry[] => [
+    ['system.online', () => void loginHandlers.onSucceed(targetBot)],
+    ['system.login.slider', loginHandlers.slider],
+    ['system.login.error', loginHandlers.onErr],
+    ['system.login.device', loginHandlers.verify],
+    ['system.login.qrcode', loginHandlers.qrcode],
+    ['system.login.auth', loginHandlers.auth],
+]
 //endregion
 
 const replaceRkey = async (url: string): Promise<string> => {
@@ -2115,8 +2154,13 @@ const adapter = {
         }
     },
     createBot(form: LoginForm) {
-        if (!bot || form.username != bot.uin || loginError) {
+        const nextConfigKey = getOicqClientConfigKey(form)
+        if (shouldRecreateOicqBot(bot, botLifecycle.getCurrentConfigKey(), form, loginError)) {
             loginError = false
+            clearOfflineCheckInterval()
+            if (bot) {
+                botLifecycle.detachBot(bot)
+            }
             const filepath = path.join(require.main ? require.main.path : process.cwd(), 'data', String(form.username))
             const devicepath = path.join(filepath, `device-${String(form.username)}.json`)
             if (!fs.existsSync(devicepath)) adapter.randomDevice(Number(form.username))
@@ -2124,7 +2168,7 @@ const adapter = {
             if (apkInfo && apkInfo.sign) {
                 apkInfo.sign = Buffer.from(apkInfo.sign, 'hex')
             }
-            bot = createClient(Number(form.username), {
+            const createdBot = createClient(Number(form.username), {
                 platform: Number(form.protocol),
                 ignore_self: false,
                 brief: true,
@@ -2135,24 +2179,31 @@ const adapter = {
                 forceWt: form.forceWt,
                 apk_info: Number(form.protocol) === -1 ? apkInfo : undefined,
             })
-            _sendPrivateMsg = bot.sendPrivateMsg
-            bot.sendPrivateMsg = async (user_id: number, message: MessageElem[] | string, auto_escape?: boolean) => {
+            bot = createdBot
+            botLifecycle.setCurrentBot(createdBot, nextConfigKey)
+            const rawSendPrivateMsg = createdBot.sendPrivateMsg
+            _sendPrivateMsg = rawSendPrivateMsg
+            createdBot.sendPrivateMsg = async (
+                user_id: number,
+                message: MessageElem[] | string,
+                auto_escape?: boolean,
+            ) => {
                 if (typeof message === 'string') message = [{ type: 'text', data: { text: message } }]
-                let data = await _sendPrivateMsg.call(bot, user_id, message, auto_escape)
-                if (user_id === bot.uin || user_id === 3636666661 || data.error) return data
+                let data = await rawSendPrivateMsg.call(createdBot, user_id, message, auto_escape)
+                if (user_id === createdBot.uin || user_id === 3636666661 || data.error) return data
                 if (!recentPrivateMessageDeduplicator.claim(data.data.message_id)) return data
 
                 let custom_room = await storage.getRoom(user_id)
                 if (!custom_room) {
                     // create room
-                    const fl = bot.fl.get(user_id)
+                    const fl = createdBot.fl.get(user_id)
                     const roomName = fl ? fl.remark || fl.nickname : String(user_id)
                     custom_room = createRoom(user_id, roomName)
                     await storage.addRoom(custom_room)
                 }
                 const _message: Message = {
                     _id: data.data.message_id,
-                    senderId: bot.uin,
+                    senderId: createdBot.uin,
                     username: 'You',
                     content: '',
                     timestamp: formatDate('hh:mm:ss'),
@@ -2163,7 +2214,7 @@ const adapter = {
                     content: '',
                     timestamp: formatDate('hh:mm'),
                     username: 'You',
-                    userId: bot.uin,
+                    userId: createdBot.uin,
                 }
                 try {
                     await processMessage(message, _message, lastMessage, user_id)
@@ -2197,12 +2248,12 @@ const adapter = {
                 })
                 return data
             }
-            bot['euin'] = md5(md5(String(form.username) + 'icalingua') + 'icalingua++')
-            bot.setMaxListeners(233)
-            attachLoginHandler()
+            createdBot['euin'] = md5(md5(String(form.username) + 'icalingua') + 'icalingua++')
+            createdBot.setMaxListeners(233)
+            botLifecycle.attachLoginHandlers(createdBot, getLoginHandlerEntries(createdBot))
             if (config.custom) {
                 try {
-                    require('../custom').onCreated(bot)
+                    require('../custom').onCreated(createdBot)
                 } catch (e) {
                     console.error(e)
                 }
@@ -2469,7 +2520,13 @@ const adapter = {
 
     setOnlineStatus: (status: number) => bot.setOnlineStatus(status),
     logOut() {
-        if (bot) bot.logout()
+        clearOfflineCheckInterval()
+        if (bot) {
+            const currentBot = bot
+            botLifecycle.detachBot(currentBot, { terminate: false })
+            currentBot.logout()
+        }
+        storageUin = null
         return storage?.close()
     },
     getMessageFromStorage: (roomId: number, msgId: string) => storage.getMessage(roomId, msgId),

@@ -1,0 +1,168 @@
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import test from 'node:test'
+import type LoginForm from '@icalingua/types/LoginForm'
+import { OicqBotLifecycle, getOicqClientConfigKey, shouldRecreateOicqBot, type OicqBotLike } from './oicqBotLifecycle'
+
+class MockOicqBot extends EventEmitter implements OicqBotLike {
+    readonly uin: number
+    terminated = 0
+
+    constructor(uin: number) {
+        super()
+        this.uin = uin
+    }
+
+    terminate(): void {
+        this.terminated += 1
+        this.emit('internal.offline')
+    }
+}
+
+const makeForm = (overrides: Partial<LoginForm> = {}): LoginForm => ({
+    username: 762300446,
+    password: 'secret',
+    protocol: 64,
+    storageType: 'sqlite',
+    mdbConnStr: '',
+    useNT: true,
+    forceWt: false,
+    forceAlgoT544: false,
+    signAPIAddress: '',
+    signAPIKey: '',
+    apkInfo: '',
+    ...overrides,
+})
+
+test('initial login attaches login and event handlers and delivers incoming messages once', () => {
+    const lifecycle = new OicqBotLifecycle<MockOicqBot>()
+    const form = makeForm()
+    const bot1 = new MockOicqBot(Number(form.username))
+    const received: string[] = []
+    let onlineCount = 0
+
+    lifecycle.setCurrentBot(bot1, getOicqClientConfigKey(form))
+    lifecycle.attachLoginHandlers(bot1, [
+        [
+            'system.online',
+            () => {
+                onlineCount += 1
+            },
+        ],
+    ])
+
+    const attached = lifecycle.ensureEventHandlersAttached(bot1, [
+        [
+            'message',
+            (payload: string) => {
+                received.push(payload)
+            },
+        ],
+    ])
+
+    assert.equal(attached, true)
+    bot1.emit('system.online')
+    bot1.emit('message', 'hello-1')
+
+    assert.equal(onlineCount, 1)
+    assert.deepEqual(received, ['hello-1'])
+})
+
+test('same-bot reconnect is idempotent and does not duplicate event listeners', () => {
+    const lifecycle = new OicqBotLifecycle<MockOicqBot>()
+    const form = makeForm()
+    const bot1 = new MockOicqBot(Number(form.username))
+    const received: string[] = []
+    const entries = [
+        [
+            'message',
+            (payload: string) => {
+                received.push(payload)
+            },
+        ],
+    ] as const
+
+    lifecycle.setCurrentBot(bot1, getOicqClientConfigKey(form))
+    assert.equal(lifecycle.ensureEventHandlersAttached(bot1, entries), true)
+    assert.equal(lifecycle.ensureEventHandlersAttached(bot1, entries), false)
+
+    bot1.emit('message', 'reconnect-msg')
+    assert.deepEqual(received, ['reconnect-msg'])
+})
+
+test('re-login after error or config change detaches old bot cleanly and attaches handlers to new bot', () => {
+    const lifecycle = new OicqBotLifecycle<MockOicqBot>()
+    const form1 = makeForm()
+    const bot1 = new MockOicqBot(Number(form1.username))
+    let internalOfflineFired = 0
+    bot1.on('internal.offline', () => {
+        internalOfflineFired += 1
+    })
+
+    const received: Array<{ bot: string; msg: string }> = []
+    let onlineBots: string[] = []
+
+    lifecycle.setCurrentBot(bot1, getOicqClientConfigKey(form1))
+    lifecycle.attachLoginHandlers(bot1, [['system.online', () => onlineBots.push('bot1')]])
+    assert.equal(
+        lifecycle.ensureEventHandlersAttached(bot1, [
+            ['message', (msg: string) => received.push({ bot: 'bot1', msg })],
+        ]),
+        true,
+    )
+
+    // Simulate loginError forcing a new Client instance even while adapter was already loggedIn
+    assert.equal(shouldRecreateOicqBot(bot1, lifecycle.getCurrentConfigKey(), form1, true), true)
+
+    lifecycle.detachBot(bot1)
+    assert.equal(bot1.terminated, 1)
+    assert.equal(internalOfflineFired, 1, 'oicq internal listeners must remain intact on terminate')
+    assert.equal(bot1.listenerCount('message'), 0)
+    assert.equal(bot1.listenerCount('system.online'), 0)
+
+    const bot2 = new MockOicqBot(Number(form1.username))
+    lifecycle.setCurrentBot(bot2, getOicqClientConfigKey(form1))
+    lifecycle.attachLoginHandlers(bot2, [['system.online', () => onlineBots.push('bot2')]])
+    assert.equal(
+        lifecycle.ensureEventHandlersAttached(bot2, [
+            ['message', (msg: string) => received.push({ bot: 'bot2', msg })],
+        ]),
+        true,
+    )
+
+    // Stale events on bot1 must be ignored; live events on bot2 must be delivered
+    bot1.emit('system.online')
+    bot1.emit('message', 'stale-msg')
+    bot2.emit('system.online')
+    bot2.emit('message', 'live-msg')
+
+    assert.deepEqual(onlineBots, ['bot2'])
+    assert.deepEqual(received, [{ bot: 'bot2', msg: 'live-msg' }])
+})
+
+test('shouldRecreateOicqBot detects loginError, uin changes, and client config changes', () => {
+    const base = makeForm()
+    const bot = new MockOicqBot(Number(base.username))
+    const key = getOicqClientConfigKey(base)
+
+    assert.equal(shouldRecreateOicqBot(null, null, base, false), true)
+    assert.equal(shouldRecreateOicqBot(bot, key, base, false), false)
+    assert.equal(shouldRecreateOicqBot(bot, key, base, true), true)
+    assert.equal(shouldRecreateOicqBot(bot, key, makeForm({ username: 123456 }), false), true)
+    assert.equal(shouldRecreateOicqBot(bot, key, makeForm({ protocol: 2 }), false), true)
+    assert.equal(shouldRecreateOicqBot(bot, key, makeForm({ useNT: false }), false), true)
+    assert.equal(shouldRecreateOicqBot(bot, key, makeForm({ forceWt: true }), false), true)
+    assert.equal(shouldRecreateOicqBot(bot, key, makeForm({ forceAlgoT544: true }), false), true)
+    assert.equal(shouldRecreateOicqBot(bot, key, makeForm({ signAPIAddress: 'http://127.0.0.1:8080' }), false), true)
+    assert.equal(shouldRecreateOicqBot(bot, key, makeForm({ signAPIKey: 'abc' }), false), true)
+
+    // apkInfo only affects protocol === -1
+    assert.equal(shouldRecreateOicqBot(bot, key, makeForm({ apkInfo: '{"ver":"1"}' }), false), false)
+
+    const customProtoForm = makeForm({ protocol: -1, apkInfo: '{"ver":"1"}' })
+    const customProtoKey = getOicqClientConfigKey(customProtoForm)
+    assert.equal(
+        shouldRecreateOicqBot(bot, customProtoKey, makeForm({ protocol: -1, apkInfo: '{"ver":"2"}' }), false),
+        true,
+    )
+})
