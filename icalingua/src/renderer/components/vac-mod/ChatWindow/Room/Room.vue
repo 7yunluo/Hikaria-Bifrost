@@ -425,6 +425,7 @@
                                 ? groupMembers.map(({ card, nickname, user_id }) => [
                                       card || nickname || String(user_id),
                                       user_id,
+                                      nickname && nickname !== card ? nickname : '',
                                   ])
                                 : []
                         "
@@ -888,6 +889,7 @@ export default {
                 this.editAndResend = false
                 this.messageReply = null
                 this.closeForwardPanel()
+                this.groupMembers = null
                 await this.updateGroupMembers()
             } else if (newVal.roomId === 0) {
                 this.scrollIcon = false
@@ -1478,6 +1480,9 @@ export default {
                 this.$nextTick(() => this.$refs.quickface.focus())
             } else if (event.key === 'n' && event.ctrlKey && this.room.roomId < 0) {
                 // 快捷 at 选择
+                if (!this.groupMembers || this.groupMembers.length <= 1) {
+                    void this.updateGroupMembers()
+                }
                 this.isQuickAtOn = true
                 this.$nextTick(() => this.$refs.quickat.focus())
             }
@@ -2192,7 +2197,7 @@ export default {
             this.lifecycleScope.timeout(() => this.focusTextarea(), 0)
         },
         nomatchQuickAt(search) {
-            if (!this.useAtKey) return
+            if (!this.useAtKey || !this.groupMembers || !this.groupMembers.length) return
             this.isQuickAtOn = false
             this.useAtKey = false
             this.useMessageContent(search)
@@ -2406,6 +2411,9 @@ export default {
                 message.slice(selectionStart - 1, selectionStart) === '@' &&
                 !event?.isComposing
             ) {
+                if (!this.groupMembers || this.groupMembers.length <= 1) {
+                    void this.updateGroupMembers()
+                }
                 this.useAtKey = true
                 this.isQuickAtOn = true
                 this.$nextTick(() => this.$refs.quickat.focus())

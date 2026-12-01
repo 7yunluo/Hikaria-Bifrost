@@ -15,6 +15,8 @@ class GroupMemberCache {
     private readonly CACHE_EXPIRY = 60 * 60 * 1000
     // preloadAllGroups 正在执行时复用同一个 Promise
     private preloadingPromise: Promise<void> | null = null
+    // 单群并发请求去重
+    private inFlight: Map<number, Promise<MemberInfo[]>> = new Map()
 
     /**
      * 获取指定群的成员列表（带缓存）
@@ -24,21 +26,38 @@ class GroupMemberCache {
         groupId = Math.abs(groupId)
         const lastUpdateTime = this.lastUpdate.get(groupId) || 0
         const isExpired = now - lastUpdateTime > this.CACHE_EXPIRY
+        const existing = this.cache.get(groupId)
 
-        if (!forceRefresh && !isExpired && this.cache.has(groupId)) {
-            return this.cache.get(groupId)!
+        if (!forceRefresh && !isExpired && existing && existing.length > 0) {
+            return existing
         }
 
-        try {
-            const members = await ipc.getGroupMembers(groupId)
-            this.cache.set(groupId, members)
-            this.lastUpdate.set(groupId, now)
-            return members
-        } catch (error) {
-            console.error(`Failed to fetch group members for ${groupId}:`, error)
-            // 返回缓存的旧数据（如果有）
-            return this.cache.get(groupId) || []
+        const pending = this.inFlight.get(groupId)
+        if (pending) {
+            return pending
         }
+
+        const request = (async (): Promise<MemberInfo[]> => {
+            try {
+                const members = await ipc.getGroupMembers(groupId)
+                if (Array.isArray(members) && members.length > 0) {
+                    this.cache.set(groupId, members)
+                    this.lastUpdate.set(groupId, Date.now())
+                    return members
+                }
+                // 拉取为空时不覆盖旧缓存
+                return this.cache.get(groupId) || []
+            } catch (error) {
+                console.error(`Failed to fetch group members for ${groupId}:`, error)
+                // 返回缓存的旧数据（如果有）
+                return this.cache.get(groupId) || []
+            } finally {
+                this.inFlight.delete(groupId)
+            }
+        })()
+
+        this.inFlight.set(groupId, request)
+        return request
     }
 
     /**
