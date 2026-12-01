@@ -58,3 +58,27 @@ docker compose up -d       # Deploy with MongoDB
 - **Supported DBs:** SQLite (default), MongoDB, MySQL, PostgreSQL, Redis
 - **Plugins:** Enable via `custom: true`, place compiled JS in `custom/` directory
 - **Multi-instance:** Change `port` in config + container name for multiple accounts
+
+## Bridge 生产部署（Docker）
+
+- **SSH Host:** `yunluo7@10.10.1.8`
+- **Deploy Dir:** `/home/yunluo7/icalingua-bridge` (`docker-compose.yml`, `config.yaml`, `data/`)
+- **Build Source Dir:** `/home/yunluo7/icalingua-bridge/src`
+- **Container / Image / Port:** `icalingua-bridge-oicq` / `icalingua-bridge-oicq:local` / `6789:6789`
+
+```bash
+# 1. Sync Bridge & shared packages to remote build source
+rsync -az --delete \
+  --exclude='.git' \
+  --exclude='node_modules' \
+  --exclude='build' \
+  --exclude='dist' \
+  --exclude='icalingua-bridge-oicq/data' \
+  --exclude='icalingua-bridge-oicq/config.yaml' \
+  /home/7yunluo/Projects/Icalingua-plus-plus/icalingua-bridge-oicq \
+  /home/7yunluo/Projects/Icalingua-plus-plus/packages \
+  yunluo7@10.10.1.8:/home/yunluo7/icalingua-bridge/src/
+
+# 2. Rebuild image and recreate container
+ssh yunluo7@10.10.1.8 'cd /home/yunluo7/icalingua-bridge && docker build -t icalingua-bridge-oicq:local ./src && docker compose up -d --force-recreate'
+```
