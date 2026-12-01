@@ -42,6 +42,7 @@ import {
     splitContentByMediaOrder,
 } from '../utils/messageMediaOrder'
 import formatDate from '../utils/formatDate'
+import { createGroupMembersFetcher } from '../utils/groupMembersFetch'
 import { Socket } from 'socket.io'
 import SendMessageParams from '@icalingua/types/SendMessageParams'
 import SearchableFriend from '@icalingua/types/SearchableFriend'
@@ -76,6 +77,44 @@ const isOwnRoomName = (roomName: string | null): boolean => roomName === nicknam
 const MEMBER_CACHE_TTL = 5 * 60 * 1000 // 5分钟
 const memberInfoCache = new Map<string, { info: MemberInfo; timestamp: number }>()
 const debug = process.env.MILKY_DEBUG === 'true' ? console.log : () => {}
+
+const mapMilkyMember = (m: any): MemberInfo => ({
+    group_id: m.group_id,
+    user_id: m.user_id,
+    nickname: m.nickname,
+    card: m.card,
+    sex: m.sex as Gender,
+    age: 0,
+    area: '',
+    join_time: m.join_time,
+    last_sent_time: m.last_sent_time,
+    level: m.level,
+    role: m.role as GroupRole,
+    unfriendly: false,
+    title: m.title,
+    title_expire_time: 0,
+    card_changeable: true,
+    shutup_time: m.shut_up_end_time || 0,
+    rank: '',
+    update_time: 0,
+    subid: 0,
+})
+
+const milkyGroupMembersFetcher = createGroupMembersFetcher<MemberInfo>({
+    fetchOnce: async (groupId, attempt) => {
+        try {
+            const data = await bot.getGroupMemberList(groupId, true)
+            const members = (data?.members || []).map(mapMilkyMember)
+            if (members.length > 0) return members
+        } catch (e) {
+            if (attempt > 1) {
+                console.error('获取群成员列表失败', 'group:', groupId, e)
+            }
+        }
+        const fallbackData = await bot.getGroupMemberList(groupId, false)
+        return (fallbackData?.members || []).map(mapMilkyMember)
+    },
+})
 
 // ==================== Rkey 管理 ====================
 const RKEY_SERVICES = ['https://ss.xingzhige.com/music_card/rkey', 'https://secret-service.bietiaop.com/rkeys']
@@ -1647,28 +1686,7 @@ const adapter: typeof oicqAdapter = {
     },
     async getGroupMembers(group: number, resolve) {
         try {
-            const data = await bot.getGroupMemberList(group)
-            const all: MemberInfo[] = data.members.map((m) => ({
-                group_id: m.group_id,
-                user_id: m.user_id,
-                nickname: m.nickname,
-                card: m.card,
-                sex: m.sex as Gender,
-                age: 0,
-                area: '',
-                join_time: m.join_time,
-                last_sent_time: m.last_sent_time,
-                level: m.level,
-                role: m.role as GroupRole,
-                unfriendly: false,
-                title: m.title,
-                title_expire_time: 0,
-                card_changeable: true,
-                shutup_time: m.shut_up_end_time || 0,
-                rank: '',
-                update_time: 0,
-                subid: 0,
-            }))
+            const all = await milkyGroupMembersFetcher.fetch(group)
             resolve(all)
         } catch (e) {
             console.error('获取群成员列表失败', 'group:', group, e)
