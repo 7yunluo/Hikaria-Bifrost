@@ -218,10 +218,16 @@
                         "
                     >
  {{ sysInfo }} </pre>
-                    <div class="getting-history" v-if="historyCount">
+                    <div class="getting-history" v-if="historyCount || historyProgressActive">
                         <div class="pace-activity" />
-                        <span> {{ historyFetchingName }} 正在获取历史消息... {{ historyCount }} </span>
-                        <el-button @click="stopFetchingHistory" size="mini">就要这么多</el-button>
+                        <span v-if="historyProgressActive"> {{ historyProgressText }} </span>
+                        <span v-else> {{ historyFetchingName }} 正在获取历史消息... {{ historyCount }} </span>
+                        <el-button
+                            v-if="!historyProgressActive || historyProgressCanStop"
+                            @click="stopFetchingHistory"
+                            size="mini"
+                            >就要这么多</el-button
+                        >
                     </div>
                 </div>
                 <!-- 底部模式：横向分隔条 + 底部表情面板 -->
@@ -444,6 +450,10 @@ export default {
             sysInfo: '',
             historyCount: 0,
             historyFetchingName: '',
+            historyProgressActive: false,
+            historyProgressText: '',
+            historyProgressCanStop: false,
+            historyProgressRoomId: 0,
             dialogAskCheckUpdateVisible: false,
             contactsShown: false,
             groupmemberShown: false,
@@ -700,6 +710,12 @@ export default {
             this.historyFetchingName = (p.roomId < 0 ? '群聊' : '私聊') + Math.abs(p.roomId)
         })
         this.lifecycleScope.onIpc('clearHistoryCount', () => (this.historyCount = 0))
+        this.lifecycleScope.onIpc('historyProgress', (_, p) => {
+            this.historyProgressActive = Boolean(p?.active)
+            this.historyProgressText = p?.text || ''
+            this.historyProgressCanStop = Boolean(p?.canStop)
+            this.historyProgressRoomId = Number(p?.roomId || 0)
+        })
         this.lifecycleScope.onIpc('notifyError', (_, p) => this.$notify.error(p))
         this.lifecycleScope.onIpc('notifySuccess', (_, p) => this.$notify.success(p))
         this.lifecycleScope.onIpc('notifyProgress', (_, { id, string }) => {
@@ -1633,7 +1649,7 @@ Chromium ${process.versions.chrome}`
             ipc.openForward(e.resId, e.fileName, e.fallbackResId)
         },
         stopFetchingHistory() {
-            ipc.stopFetchMessage()
+            ipc.stopFetchMessage(this.historyProgressRoomId || this.selectedRoomId || undefined)
         },
         closeRoom() {
             this.messageLoadGeneration++

@@ -5,6 +5,7 @@ import { broadcast, broadcastRoomSettings, getLegacyRoomSettingsTarget } from '.
 import ChatGroup from '@icalingua/types/ChatGroup'
 import StorageProvider from '@icalingua/types/StorageProvider'
 import type { Socket } from 'socket.io'
+import type { HistorySyncProgress, RoomHistoryFetchProgress } from './historySync'
 
 type SnapshotTarget = Pick<Socket, 'emit'>
 
@@ -167,6 +168,12 @@ const clients = {
     },
     notify(data: { title: string; message: string }) {
         broadcast('notifyMessage', data)
+    },
+    historySyncProgress(progress: HistorySyncProgress, target?: Socket) {
+        send('historySyncProgress', progress, target)
+    },
+    roomHistoryProgress(progress: RoomHistoryFetchProgress, target?: Socket) {
+        send('roomHistoryProgress', progress, target)
     },
 }
 

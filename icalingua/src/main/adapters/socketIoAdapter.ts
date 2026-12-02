@@ -92,8 +92,70 @@ let localStorageClosePromise: Promise<void>
 let remoteMessageSearchIndexReady = false
 let remoteSupportsSearchCursor = false
 let remoteSupportsHistoryCursor = false
+let remoteSupportsHistorySyncProgress = false
 const FETCH_MESSAGES_BY_SENDER_TIMEOUT = 30_000
 const readRoomState = { unreadCount: 0, at: false, atMessageId: null }
+
+const deriveLastMessagePreview = (message: Message): string => {
+    const text = (message.content || '').trim()
+    if (text) return text
+    const firstFile = message.files?.[0] || message.file
+    if (!firstFile) return ''
+    const mime = (firstFile.type || '').toLowerCase()
+    if (mime.startsWith('image/')) return firstFile.isFace ? '[Sticker]' : '[Image]'
+    if (mime.startsWith('video/')) return '[Video]'
+    if (mime.startsWith('audio/')) return '[Audio]'
+    return firstFile.name ? `[File]${firstFile.name}` : '[File]'
+}
+
+const reconcileRoomPreviewFromMessages = (roomId: number, messages: Message[] = []) => {
+    if (!roomId || !messages.length) return
+    const room = rooms.find((entry) => entry.roomId === roomId)
+    if (!room) return
+    let latest: Message | null = null
+    let latestTime = 0
+    for (const msg of messages) {
+        const t = Number(msg?.time || 0)
+        if (t <= 0) continue
+        if (!latest || t > latestTime || (t === latestTime && latest.deleted && !msg.deleted)) {
+            latest = msg
+            latestTime = t
+        }
+    }
+    if (!latest || latestTime <= 0) return
+    const currentUtime = Number(room.utime || 0)
+    const preview = deriveLastMessagePreview(latest)
+    const sameSecondBlank =
+        Math.floor(latestTime / 1000) === Math.floor(currentUtime / 1000) &&
+        !room.lastMessage?.content?.trim() &&
+        Boolean(preview)
+    if (latestTime <= currentUtime && !sameSecondBlank) return
+    const updated: Room = {
+        ...room,
+        utime: Math.max(currentUtime, latestTime),
+        lastMessage: {
+            content: preview,
+            username: uin && latest.senderId === uin ? 'You' : latest.username,
+            timestamp: formatDate('hh:mm', new Date(latestTime)),
+            userId: latest.senderId,
+        },
+    }
+    rememberRoom(updated)
+    ui.updateRoom(updated)
+}
+
+const reloadSelectedRoomOnReconnect = () => {
+    const selectedRoomId = ui.getSelectedRoomId()
+    if (!selectedRoomId) return
+    void adapter
+        .fetchMessages(selectedRoomId, {})
+        .then((messages) => {
+            if (ui.getSelectedRoomId() === selectedRoomId) {
+                ui.setMessages(messages)
+            }
+        })
+        .catch((error) => errorHandler(error, true))
+}
 
 const hasUnread = (room: Room) => !!(room.unreadCount || room.at || room.atMessageId)
 
@@ -221,6 +283,8 @@ const attachSocketEvents = () => {
     socket.on('connect', () => ui.setOnline())
     socket.on('disconnect', () => {
         remoteMessageSearchIndexReady = false
+        remoteSupportsHistorySyncProgress = false
+        ui.updateHistoryProgress({ active: false, text: '' })
         sendDatabaseUpgradeProgress({ active: false, step: 0, total: 0, message: '' }, 'bridge')
         void updateAppMenu()
     })
@@ -276,9 +340,13 @@ const attachSocketEvents = () => {
             queueLocalStorageWrite((storage) => storage.removeMessages(roomId, messageIds))
         }
     })
-    socket.on('setOnline', ui.setOnline)
+    socket.on('setOnline', () => {
+        ui.setOnline()
+        reloadSelectedRoomOnReconnect()
+    })
     socket.on('setOffline', ui.setOffline)
     socket.on('onlineData', async (data: OnlineData & { sysInfo: string }) => {
+        const wasLoggedIn = loggedIn
         uin = data.uin
         bkn = data.bkn
         nickname = data.nick
@@ -299,6 +367,7 @@ const attachSocketEvents = () => {
         updateNoctaliaOnlineData(data.uin, data.nick)
         await updateTrayIcon(true)
         await updateAppMenu()
+        if (wasLoggedIn) reloadSelectedRoomOnReconnect()
     })
     socket.on('setShutUp', ui.setShutUp)
     socket.on('message', ui.message)
@@ -331,9 +400,74 @@ const attachSocketEvents = () => {
     })
     socket.on('syncRead', clearCachedRoomUnread)
     socket.on('setMessages', ({ roomId, messages }: { roomId: number; messages: Message[] }) => {
+        reconcileRoomPreviewFromMessages(roomId, messages)
         if (roomId === ui.getSelectedRoomId()) ui.setMessages(messages)
         queueLocalStorageWrite((storage) => persistLocalMessages(storage, roomId, messages))
     })
+    socket.on(
+        'roomHistoryProgress',
+        (progress: {
+            roomId: number
+            roomName?: string
+            active: boolean
+            phase: string
+            fetchedCount: number
+            scannedCount: number
+            pages: number
+            error?: string
+        }) => {
+            if (!progress) return
+            if (progress.active) {
+                if (progress.fetchedCount <= 0) return
+                const label =
+                    progress.roomName ||
+                    (progress.roomId < 0 ? `群聊${Math.abs(progress.roomId)}` : `私聊${progress.roomId}`)
+                ui.updateHistoryProgress({
+                    active: true,
+                    text: `${label} 正在拉取历史消息… 已新增 ${progress.fetchedCount} 条 (第 ${progress.pages} 页)`,
+                    count: progress.fetchedCount,
+                    canStop: true,
+                    roomId: progress.roomId,
+                })
+            } else {
+                ui.updateHistoryProgress({ active: false, text: '' })
+            }
+        },
+    )
+    socket.on(
+        'historySyncProgress',
+        (progress: {
+            active: boolean
+            phase: string
+            reason: string
+            completedRooms: number
+            totalRooms: number
+            syncedMessages: number
+            updatedRooms: number
+            currentRoomName?: string
+            error?: string
+        }) => {
+            if (!progress) return
+            if (progress.active) {
+                if (progress.syncedMessages <= 0) return
+                const text =
+                    progress.phase === 'scanning'
+                        ? '正在检查近期会话更新…'
+                        : `正在同步历史消息 (${progress.completedRooms}/${progress.totalRooms}) · 新增 ${progress.syncedMessages} 条`
+                ui.updateHistoryProgress({
+                    active: true,
+                    text,
+                    count: progress.syncedMessages,
+                    canStop: false,
+                })
+            } else {
+                ui.updateHistoryProgress({ active: false, text: '' })
+                if (progress.phase === 'done' && progress.updatedRooms > 0) {
+                    reloadSelectedRoomOnReconnect()
+                }
+            }
+        },
+    )
     let notif: ElectronNotification
     let isSteamVrRunning = false
     setInterval(async () => {
@@ -889,10 +1023,14 @@ const adapter: Adapter = {
                 socket.emit('auth', signature, 'main', true)
                 console.log('已向服务端提交身份验证')
             })
-            socket.on('authSucceed', (capabilities?: { searchCursor?: boolean; historyCursor?: boolean }) => {
-                remoteSupportsSearchCursor = capabilities?.searchCursor === true
-                remoteSupportsHistoryCursor = capabilities?.historyCursor === true
-            })
+            socket.on(
+                'authSucceed',
+                (capabilities?: { searchCursor?: boolean; historyCursor?: boolean; historySyncProgress?: boolean }) => {
+                    remoteSupportsSearchCursor = capabilities?.searchCursor === true
+                    remoteSupportsHistoryCursor = capabilities?.historyCursor === true
+                    remoteSupportsHistorySyncProgress = capabilities?.historySyncProgress === true
+                },
+            )
             socket.once('authSucceed', () => {
                 retryAuthAfterVersionPrompt = false
                 authFailedDuringVersionPrompt = false
@@ -974,19 +1112,44 @@ const adapter: Adapter = {
         if (!roomId) roomId = ui.getSelectedRoomId()
         socket.emit('fetchHistory', messageId, roomId, currentLoadedMessagesCount)
     },
-    stopFetchingHistory() {
-        socket.emit('stopFetchingHistory')
+    stopFetchingHistory(roomId?: number) {
+        socket.emit('stopFetchingHistory', roomId)
     },
     fetch7DaysHistory() {
-        socket.emit('fetch7DaysHistory')
+        if (!remoteSupportsHistorySyncProgress) {
+            socket.emit('fetch7DaysHistory')
+            return
+        }
+        ui.message('正在同步近期会话的历史消息…')
+        socket.emit(
+            'fetch7DaysHistory',
+            { priorityRoomId: ui.getSelectedRoomId() || undefined, reason: 'manual' },
+            (res?: { ok?: boolean; updatedRooms?: number; syncedMessages?: number; error?: string }) => {
+                if (res && res.ok === false) {
+                    ui.messageError(res.error || '历史消息同步失败')
+                } else if (res) {
+                    const updated = Number(res.updatedRooms || 0)
+                    const synced = Number(res.syncedMessages || 0)
+                    ui.messageSuccess(
+                        synced > 0 || updated > 0
+                            ? `历史消息同步完成：更新 ${updated} 个会话，新增 ${synced} 条消息`
+                            : '历史消息已是最新',
+                    )
+                }
+            },
+        )
     },
     fetchMessages(roomId: number, options: MessagePageOptions): Promise<Message[]> {
         const initialPage = !options?.before && !options?.after
         if (initialPage) clearCachedRoomUnread(roomId)
         return new Promise((resolve, reject) => {
             socket.emit('fetchMessages', roomId, options || {}, (messages: Message[]) => {
-                if (initialPage) currentLoadedMessagesCount = messages.length
-                else if (options?.before) currentLoadedMessagesCount += messages.length
+                if (initialPage) {
+                    currentLoadedMessagesCount = messages.length
+                    reconcileRoomPreviewFromMessages(roomId, messages)
+                } else if (options?.before) {
+                    currentLoadedMessagesCount += messages.length
+                }
                 queueLocalStorageWrite((storage) => persistLocalMessages(storage, roomId, messages))
                 resolve(messages)
             })
