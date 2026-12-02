@@ -43,6 +43,11 @@ import {
 } from '../utils/messageMediaOrder'
 import formatDate from '../utils/formatDate'
 import { createGroupMembersFetcher } from '../utils/groupMembersFetch'
+import {
+    buildRoomLastMessageFromMessage,
+    shouldUpdateRoomLastMessage,
+    type FetchRoomHistoryResult,
+} from '../utils/historySync'
 import { Socket } from 'socket.io'
 import SendMessageParams from '@icalingua/types/SendMessageParams'
 import SearchableFriend from '@icalingua/types/SearchableFriend'
@@ -58,6 +63,7 @@ import crypto from 'crypto'
 
 let bot: MilkyClient
 let loginForm: LoginForm
+const activeMilkyRoomFetches = new Map<number, { promise: Promise<FetchRoomHistoryResult>; stopRequested: boolean }>()
 let storage: StorageProvider
 let uin: number
 let bkn: number = 0
@@ -1096,6 +1102,7 @@ const attachEventHandler = () => {
                 await bot.connect()
                 console.log('Milky 重连成功')
                 clients.setOnline()
+                void adapter.sendOnlineData().catch(console.error)
             } catch (e) {
                 console.error('Milky 重连失败:', e.message)
                 // 10秒后重试
@@ -1488,130 +1495,283 @@ const adapter: typeof oicqAdapter = {
             return { error: { message: e.message }, data: null, status: 'failed', retcode: -1 }
         }
     },
-    async fetchHistory(messageId: string, roomId: number, currentLoadedMessagesCount: number) {
-        await refreshRkeyIfNeeded()
-        console.log(`${roomId} 开始拉取消息`)
-        clients.messageSuccess('开始拉取消息')
-        let totalCount = 0
-        const isGroup = roomId < 0
-        const peerId = isGroup ? -roomId : roomId
-        const scene = isGroup ? 'group' : 'friend'
-        let startSeq: number | undefined
-        if (messageId) {
-            const decoded = decodeMessageId(messageId)
-            if (decoded) {
-                startSeq = decoded.messageSeq
-            }
+    stopFetchingHistory(roomId?: number) {
+        if (typeof roomId === 'number' && Number.isFinite(roomId) && roomId !== 0) {
+            const entry = activeMilkyRoomFetches.get(roomId)
+            if (entry) entry.stopRequested = true
+            return
         }
-        debug('startSeq', startSeq)
-        const minDate = config.fetchHistoryMinDate ? new Date(config.fetchHistoryMinDate).getTime() : null
-        let reachedMinDate = false
-        try {
-            while (true) {
-                await refreshRkeyIfNeeded()
-                const history = await bot.getHistoryMessages(scene as any, peerId, startSeq, 30)
-                console.log('history', history.messages.length, history.next_message_seq)
-                if (!history.messages || history.messages.length === 0) {
-                    console.log('no messages')
-                    break
-                }
-                const batchMessages: Message[] = []
-                for (const msg of history.messages) {
-                    // 检查日期限制
-                    if (minDate && msg.time * 1000 < minDate) {
-                        console.log('reached minDate, stopping')
-                        reachedMinDate = true
-                    }
-                    const senderId = Number(msg.sender_id)
-                    const isSelfMsg = senderId === uin
-                    const msgId = isGroup
-                        ? encodeGroupMessageId(peerId, senderId, Number(msg.message_seq), 0)
-                        : encodePrivateMessageId(peerId, Number(msg.message_seq), 0, isSelfMsg)
-                    let senderName: string
-                    if (isGroup && msg.group_member) {
-                        senderName = msg.group_member.card || msg.group_member.nickname || String(senderId)
-                    } else if (msg.friend) {
-                        senderName = msg.friend.remark || msg.friend.nickname || String(senderId)
-                    } else {
-                        senderName = String(senderId)
-                    }
-                    const message: Message = {
-                        senderId,
-                        username: senderName,
-                        content: '',
-                        timestamp: formatDate('hh:mm:ss', new Date(msg.time * 1000)),
-                        date: formatDate('yyyy/MM/dd', new Date(msg.time * 1000)),
-                        _id: msgId,
-                        time: msg.time * 1000,
-                        role: isGroup && msg.group_member ? msg.group_member.role : undefined,
-                        title: isGroup && msg.group_member ? msg.group_member.title : undefined,
-                        files: [],
-                    }
-                    const oicqMessage = milkySegmentsToOicq(msg.segments)
-                    try {
-                        await processMessage(oicqMessage, message, {}, roomId, true)
-                        await processMessageRkey(message)
-                        if (await storage.isChatIgnored(senderId)) message.hide = true
-                        batchMessages.push(message)
-                    } catch (e) {
-                        console.error(e)
-                    }
-                }
-                // 检查第一条消息是否已存在（在存储之前检查）
-                // 同时用 time=0 和 time=实际时间 两种格式查，兼容新旧消息
-                const firstMsg = batchMessages[0]
-                const firstRawMsg = history.messages[0]
-                let firstMsgExists = false
-                if (firstMsg && firstRawMsg) {
-                    const msgIdWithTime = isGroup
-                        ? encodeGroupMessageId(
-                              peerId,
-                              Number(firstRawMsg.sender_id),
-                              Number(firstRawMsg.message_seq),
-                              firstRawMsg.time,
-                          )
-                        : encodePrivateMessageId(
-                              peerId,
-                              Number(firstRawMsg.message_seq),
-                              firstRawMsg.time,
-                              Number(firstRawMsg.sender_id) === uin,
-                          )
-                    firstMsgExists = !!(
-                        (await storage.getMessage(roomId, firstMsg._id as string)) ||
-                        (await storage.getMessage(roomId, msgIdWithTime))
-                    )
-                }
-                // 边拉边存：每批消息立即存入数据库
-                if (batchMessages.length > 0) {
-                    await storage.addMessages(roomId, batchMessages)
-                    totalCount += batchMessages.length
-                }
-                if (reachedMinDate) {
-                    console.log('reachedMinDate break')
-                    break
-                }
-                if (!history.next_message_seq) {
-                    console.log('no next message seq break')
-                    break
-                }
-                startSeq = Number(history.next_message_seq)
-                if (firstMsgExists) {
-                    console.log('firstMsg exists break', firstMsg._id)
-                    break
+        for (const entry of activeMilkyRoomFetches.values()) {
+            entry.stopRequested = true
+        }
+    },
+    async fetchHistory(
+        messageId: string,
+        roomId: number,
+        currentLoadedMessagesCount: number = 0,
+        ack?: (res: FetchRoomHistoryResult) => void,
+    ): Promise<FetchRoomHistoryResult> {
+        const existing = activeMilkyRoomFetches.get(roomId)
+        if (existing) {
+            const res = await existing.promise
+            ack?.(res)
+            return res
+        }
+
+        const fetchState = {
+            stopRequested: false,
+            promise: null as unknown as Promise<FetchRoomHistoryResult>,
+        }
+
+        const runFetch = async (): Promise<FetchRoomHistoryResult> => {
+            await refreshRkeyIfNeeded()
+            console.log(`${roomId} 开始拉取消息`)
+            let room = await storage.getRoom(roomId)
+            const initialRoomName = room?.roomName || String(Math.abs(roomId))
+            clients.messageSuccess('开始拉取消息')
+
+            let totalCount = 0
+            let scannedCount = 0
+            let pages = 0
+            const isGroup = roomId < 0
+            const peerId = isGroup ? -roomId : roomId
+            const scene = isGroup ? 'group' : 'friend'
+            let startSeq: number | undefined
+            if (messageId) {
+                const decoded = decodeMessageId(messageId)
+                if (decoded) {
+                    startSeq = decoded.messageSeq
                 }
             }
-        } catch (e) {
-            console.error(e)
-            clients.messageError('拉取消息失败: ' + e.message)
+            debug('startSeq', startSeq)
+            const minDate = config.fetchHistoryMinDate ? new Date(config.fetchHistoryMinDate).getTime() : null
+            let reachedMinDate = false
+            let stopped = false
+            let fetchError: string | undefined
+            let bestLastMessage: Room['lastMessage'] | null = null
+            let bestLastMessageTime = 0
+            let lastAppliedRoomTime = Number(room?.utime || 0)
+
+            try {
+                while (true) {
+                    if (fetchState.stopRequested) {
+                        stopped = true
+                        break
+                    }
+                    await refreshRkeyIfNeeded()
+                    const history = await bot.getHistoryMessages(scene as any, peerId, startSeq, 30)
+                    pages++
+                    console.log('history', history.messages.length, history.next_message_seq)
+                    if (!history.messages || history.messages.length === 0) {
+                        console.log('no messages')
+                        break
+                    }
+                    const batchMessages: Message[] = []
+                    let batchBestLastMessage: Room['lastMessage'] | null = null
+                    let batchBestTime = 0
+                    for (const msg of history.messages) {
+                        if (minDate && msg.time * 1000 < minDate) {
+                            console.log('reached minDate, stopping')
+                            reachedMinDate = true
+                            break
+                        }
+                        const senderId = Number(msg.sender_id)
+                        const isSelfMsg = senderId === uin
+                        const msgId = isGroup
+                            ? encodeGroupMessageId(peerId, senderId, Number(msg.message_seq), 0)
+                            : encodePrivateMessageId(peerId, Number(msg.message_seq), 0, isSelfMsg)
+                        let senderName: string
+                        if (isGroup && msg.group_member) {
+                            senderName = msg.group_member.card || msg.group_member.nickname || String(senderId)
+                        } else if (msg.friend) {
+                            senderName = msg.friend.remark || msg.friend.nickname || String(senderId)
+                        } else {
+                            senderName = String(senderId)
+                        }
+                        const message: Message = {
+                            senderId,
+                            username: senderName,
+                            content: '',
+                            timestamp: formatDate('hh:mm:ss', new Date(msg.time * 1000)),
+                            date: formatDate('yyyy/MM/dd', new Date(msg.time * 1000)),
+                            _id: msgId,
+                            time: msg.time * 1000,
+                            role: isGroup && msg.group_member ? msg.group_member.role : undefined,
+                            title: isGroup && msg.group_member ? msg.group_member.title : undefined,
+                            files: [],
+                        }
+                        const oicqMessage = milkySegmentsToOicq(msg.segments)
+                        const lastMsgDraft: { content?: string } = { content: '' }
+                        try {
+                            await processMessage(oicqMessage, message, lastMsgDraft, roomId, true)
+                            await processMessageRkey(message)
+                            if (await storage.isChatIgnored(senderId)) message.hide = true
+                            batchMessages.push(message)
+                            const preview = buildRoomLastMessageFromMessage(
+                                message,
+                                lastMsgDraft.content || '',
+                                uin || 0,
+                            )
+                            if (message.time >= batchBestTime) {
+                                batchBestTime = message.time
+                                batchBestLastMessage = preview
+                            }
+                        } catch (e) {
+                            console.error(e)
+                        }
+                    }
+
+                    scannedCount += batchMessages.length
+                    const firstMsg = batchMessages[0]
+                    const firstRawMsg = history.messages[0]
+                    let firstMsgExists = false
+                    if (firstMsg && firstRawMsg) {
+                        const msgIdWithTime = isGroup
+                            ? encodeGroupMessageId(
+                                  peerId,
+                                  Number(firstRawMsg.sender_id),
+                                  Number(firstRawMsg.message_seq),
+                                  firstRawMsg.time,
+                              )
+                            : encodePrivateMessageId(
+                                  peerId,
+                                  Number(firstRawMsg.message_seq),
+                                  firstRawMsg.time,
+                                  Number(firstRawMsg.sender_id) === uin,
+                              )
+                        firstMsgExists = !!(
+                            (await storage.getMessage(roomId, firstMsg._id as string)) ||
+                            (await storage.getMessage(roomId, msgIdWithTime))
+                        )
+                    }
+                    if (batchMessages.length > 0) {
+                        const existingFlags = await Promise.all(
+                            batchMessages.map((m) => storage.getMessage(roomId, String(m._id)).then(Boolean)),
+                        )
+                        const newCountInBatch = existingFlags.filter((exists) => !exists).length
+                        await storage.addMessages(roomId, batchMessages)
+                        totalCount += newCountInBatch
+                    }
+
+                    if (
+                        batchBestLastMessage &&
+                        batchBestTime > 0 &&
+                        (batchBestTime > bestLastMessageTime ||
+                            (Math.floor(batchBestTime / 1000) === Math.floor(bestLastMessageTime / 1000) &&
+                                !bestLastMessage?.content?.trim() &&
+                                Boolean(batchBestLastMessage.content?.trim())))
+                    ) {
+                        bestLastMessage = batchBestLastMessage
+                        bestLastMessageTime = batchBestTime
+                    }
+
+                    if (
+                        bestLastMessage &&
+                        bestLastMessageTime > 0 &&
+                        shouldUpdateRoomLastMessage(
+                            room || { utime: lastAppliedRoomTime, lastMessage: {} },
+                            bestLastMessageTime,
+                            bestLastMessage.content,
+                        )
+                    ) {
+                        room = await storage.getRoom(roomId)
+                        if (!room) {
+                            room = createRoom(roomId, initialRoomName)
+                            await storage.addRoom(room)
+                        }
+                        if (shouldUpdateRoomLastMessage(room, bestLastMessageTime, bestLastMessage.content)) {
+                            room.utime = Math.max(Number(room.utime || 0), bestLastMessageTime)
+                            room.lastMessage = bestLastMessage
+                            lastAppliedRoomTime = room.utime
+                            await storage.updateRoom(roomId, {
+                                utime: room.utime,
+                                lastMessage: room.lastMessage,
+                            })
+                            clients.updateRoom(room)
+                        }
+                    }
+
+                    const willStop =
+                        reachedMinDate || !history.next_message_seq || firstMsgExists || fetchState.stopRequested
+                    if (!willStop && totalCount > 0) {
+                        clients.roomHistoryProgress({
+                            roomId,
+                            roomName: room?.roomName || initialRoomName,
+                            active: true,
+                            phase: 'fetching',
+                            fetchedCount: totalCount,
+                            scannedCount,
+                            pages,
+                        })
+                    }
+
+                    if (reachedMinDate) {
+                        console.log('reachedMinDate break')
+                        break
+                    }
+                    if (!history.next_message_seq) {
+                        console.log('no next message seq break')
+                        break
+                    }
+                    startSeq = Number(history.next_message_seq)
+                    if (firstMsgExists) {
+                        console.log('firstMsg exists break', firstMsg._id)
+                        break
+                    }
+                    if (fetchState.stopRequested) {
+                        stopped = true
+                        break
+                    }
+                }
+            } catch (e) {
+                console.error(e)
+                fetchError = e instanceof Error ? e.message : String(e)
+                clients.messageError('拉取消息失败: ' + fetchError)
+            }
+
+            console.log(`${roomId} 已拉取 ${totalCount} 条消息`)
+            if (!fetchError) {
+                clients.messageSuccess(`已拉取 ${totalCount} 条消息`)
+            }
+            await refreshRkeyIfNeeded()
+            const messages =
+                (await storage.fetchMessages(roomId, {}, (Number(currentLoadedMessagesCount) || 0) + 20)) || []
+            for (const message of messages) {
+                await processMessageRkey(message)
+            }
+            clients.setMessages(roomId, messages)
+
+            const finalPhase = stopped ? 'stopped' : fetchError ? 'error' : 'done'
+            clients.roomHistoryProgress({
+                roomId,
+                roomName: room?.roomName || initialRoomName,
+                active: false,
+                phase: finalPhase,
+                fetchedCount: totalCount,
+                scannedCount,
+                pages,
+                ...(fetchError ? { error: fetchError } : {}),
+            })
+            const result: FetchRoomHistoryResult = {
+                ok: !fetchError,
+                roomId,
+                fetchedCount: totalCount,
+                scannedCount,
+                ...(stopped ? { stopped: true } : {}),
+                ...(fetchError ? { error: fetchError } : {}),
+            }
+            ack?.(result)
+            return result
         }
-        console.log(`${roomId} 已拉取 ${totalCount} 条消息`)
-        clients.messageSuccess(`已拉取 ${totalCount} 条消息`)
-        await refreshRkeyIfNeeded()
-        const messages = (await storage.fetchMessages(roomId, {}, currentLoadedMessagesCount + 20)) || []
-        for (const message of messages) {
-            await processMessageRkey(message)
-        }
-        clients.setMessages(roomId, messages)
+
+        const trackedPromise = runFetch().finally(() => {
+            if (activeMilkyRoomFetches.get(roomId) === fetchState) {
+                activeMilkyRoomFetches.delete(roomId)
+            }
+        })
+        fetchState.promise = trackedPromise
+        activeMilkyRoomFetches.set(roomId, fetchState)
+        return trackedPromise
     },
     async getFriendsFallback(cb) {
         const friends = await bot.getFriendList()
@@ -2391,8 +2551,12 @@ const adapter: typeof oicqAdapter = {
             return fallbackUrl
         }
     },
-    async fetch7DaysHistory() {
+    async fetch7DaysHistory(_options?: any, ack?: any) {
+        const res = { ok: false, totalRooms: 0, updatedRooms: 0, syncedMessages: 0, error: 'Milky 适配器不支持该操作' }
         clients.messageError('Milky 适配器不支持该操作')
+        if (typeof _options === 'function') _options(res)
+        else if (typeof ack === 'function') ack(res)
+        return res
     },
     async getRoamingStamp(no_cache, cb) {
         try {

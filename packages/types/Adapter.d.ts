@@ -191,11 +191,11 @@ export default interface Adapter {
 
     renewMessageURL(roomId: number, messageId: string | number, URL: string): any
 
-    fetchHistory(messageId: string, roomId?: number): any
+    fetchHistory(messageId: string, roomId?: number, currentLoadedMessagesCount?: number, ack?: any): any
 
-    fetch7DaysHistory(): any
+    fetch7DaysHistory(options?: any, ack?: any): any
 
-    stopFetchingHistory(): any
+    stopFetchingHistory?(roomId?: number): any
 
     getCookies(domain: CookiesDomain): Promise<string>
 

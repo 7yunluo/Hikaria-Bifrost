@@ -73,6 +73,7 @@ export const init = (adapter: typeof oicqAdapter) => {
                                 historyCursor: true,
                                 stickerSync: true,
                                 notifyMode: true,
+                                historySyncProgress: true,
                                 syncNotificationSettings: adapter.supportsNotificationSync === true,
                             })
                             socket.emit('dbUpgradeProgress', latestDatabaseUpgradeProgress)

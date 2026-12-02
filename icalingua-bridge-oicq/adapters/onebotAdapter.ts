@@ -44,6 +44,11 @@ import {
 } from '../utils/messageMediaOrder'
 import formatDate from '../utils/formatDate'
 import { createGroupMembersFetcher } from '../utils/groupMembersFetch'
+import {
+    buildRoomLastMessageFromMessage,
+    shouldUpdateRoomLastMessage,
+    type FetchRoomHistoryResult,
+} from '../utils/historySync'
 import { Socket } from 'socket.io'
 import SendMessageParams from '@icalingua/types/SendMessageParams'
 import crypto from 'crypto'
@@ -58,6 +63,7 @@ import { deleteUploadedFile, getUploadedFilePath, getUploadedFileName } from '..
 let bot: OnebotClient
 let loginForm: LoginForm
 let storage: StorageProvider
+const activeOnebotRoomFetches = new Map<number, { promise: Promise<FetchRoomHistoryResult>; stopRequested: boolean }>()
 let uin: number
 let bkn: number = 0
 let nickname: string
@@ -1575,95 +1581,259 @@ const adapter: typeof oicqAdapter = {
         resolve(replaceRkey(`https://multimedia.nt.qq.com.cn/download?appid=${appid}&fileid=${fileId}`))
         return
     },
-    async fetchHistory(messageId: string, roomId: number, currentLoadedMessagesCount: number) {
-        console.log(`${roomId} 开始拉取消息`)
-        clients.messageSuccess('开始拉取消息')
-        let totalCount = 0
-        const minDate = config.fetchHistoryMinDate ? new Date(config.fetchHistoryMinDate).getTime() : null
-        let reachedMinDate = false
-        while (true) {
-            try {
-                const history = await (roomId > 0
-                    ? bot.getPrivateMessageHistory(roomId, Number(messageId))
-                    : bot.getGroupMessageHistory(-roomId, Number(messageId)))
-                const batchMessages: Message[] = []
-                for (let i = 0; i < history.messages.length; i++) {
-                    const data = history.messages[i]
-                    // 检查日期限制
-                    if (minDate && data.time * 1000 < minDate) {
-                        reachedMinDate = true
+    stopFetchingHistory(roomId?: number) {
+        if (typeof roomId === 'number' && Number.isFinite(roomId) && roomId !== 0) {
+            const entry = activeOnebotRoomFetches.get(roomId)
+            if (entry) entry.stopRequested = true
+            return
+        }
+        for (const entry of activeOnebotRoomFetches.values()) {
+            entry.stopRequested = true
+        }
+    },
+    async fetchHistory(
+        messageId: string,
+        roomId: number,
+        currentLoadedMessagesCount: number = 0,
+        ack?: (res: FetchRoomHistoryResult) => void,
+    ): Promise<FetchRoomHistoryResult> {
+        const existing = activeOnebotRoomFetches.get(roomId)
+        if (existing) {
+            const res = await existing.promise
+            ack?.(res)
+            return res
+        }
+
+        const fetchState = {
+            stopRequested: false,
+            promise: null as unknown as Promise<FetchRoomHistoryResult>,
+        }
+
+        const runFetch = async (): Promise<FetchRoomHistoryResult> => {
+            console.log(`${roomId} 开始拉取消息`)
+            let room = await storage.getRoom(roomId)
+            const initialRoomName = room?.roomName || String(Math.abs(roomId))
+            clients.messageSuccess('开始拉取消息')
+
+            let totalCount = 0
+            let scannedCount = 0
+            let pages = 0
+            const minDate = config.fetchHistoryMinDate ? new Date(config.fetchHistoryMinDate).getTime() : null
+            let reachedMinDate = false
+            let stopped = false
+            let fetchError: string | undefined
+            let bestLastMessage: Room['lastMessage'] | null = null
+            let bestLastMessageTime = 0
+            let lastAppliedRoomTime = Number(room?.utime || 0)
+            let cursorMessageId = messageId
+
+            while (true) {
+                if (fetchState.stopRequested) {
+                    stopped = true
+                    break
+                }
+                try {
+                    const history = await (roomId > 0
+                        ? bot.getPrivateMessageHistory(roomId, Number(cursorMessageId))
+                        : bot.getGroupMessageHistory(-roomId, Number(cursorMessageId)))
+                    pages++
+                    const batchMessages: Message[] = []
+                    let batchBestLastMessage: Room['lastMessage'] | null = null
+                    let batchBestTime = 0
+                    for (let i = 0; i < history.messages.length; i++) {
+                        const data = history.messages[i]
+                        if (minDate && data.time * 1000 < minDate) {
+                            reachedMinDate = true
+                            break
+                        }
+                        const message: Message = {
+                            senderId: data.sender.user_id,
+                            username:
+                                'group_id' in data
+                                    ? data.group_id
+                                        ? data.anonymous
+                                            ? data.anonymous.name
+                                            : data.sender.nickname
+                                        : data.sender.nickname
+                                    : data.sender.nickname,
+                            content: '',
+                            timestamp: formatDate('hh:mm:ss', new Date(data.time * 1000)),
+                            date: formatDate('yyyy/MM/dd', new Date(data.time * 1000)),
+                            _id: data.message_id,
+                            time: data.time * 1000,
+                            role: (data.sender as MemberBaseInfo).role,
+                            title:
+                                (data as GroupMessage).group_id && (data as GroupMessage).anonymous
+                                    ? '匿名'
+                                    : (data.sender as MemberBaseInfo).title,
+                            files: [],
+                            anonymousId:
+                                (data as GroupMessage).group_id && (data as GroupMessage).anonymous
+                                    ? (data as GroupMessage).anonymous.id
+                                    : null,
+                            anonymousflag:
+                                (data as GroupMessage).group_id && (data as GroupMessage).anonymous
+                                    ? (data as GroupMessage).anonymous.flag
+                                    : null,
+                            bubble_id: 0,
+                        }
+                        const lastMsgDraft: { content?: string } = { content: '' }
+                        try {
+                            await processMessage(data.message, message, lastMsgDraft, roomId, true)
+                            if (await storage.isChatIgnored(message.senderId)) message.hide = true
+                            batchMessages.push(message)
+                            const preview = buildRoomLastMessageFromMessage(
+                                message,
+                                lastMsgDraft.content || '',
+                                uin || 0,
+                            )
+                            if (message.time >= batchBestTime) {
+                                batchBestTime = message.time
+                                batchBestLastMessage = preview
+                            }
+                        } catch (e) {
+                            console.error(e)
+                        }
+                    }
+
+                    scannedCount += batchMessages.length
+                    const firstOwnMsg = roomId < 0 ? batchMessages[0] : batchMessages.find((e) => e.senderId == uin)
+                    const firstMsgExists = firstOwnMsg && (await storage.getMessage(roomId, firstOwnMsg._id as string))
+
+                    if (batchMessages.length > 0) {
+                        const existingFlags = await Promise.all(
+                            batchMessages.map((m) => storage.getMessage(roomId, String(m._id)).then(Boolean)),
+                        )
+                        const newCountInBatch = existingFlags.filter((exists) => !exists).length
+                        await storage.addMessages(roomId, batchMessages)
+                        totalCount += newCountInBatch
+                    }
+
+                    if (
+                        batchBestLastMessage &&
+                        batchBestTime > 0 &&
+                        (batchBestTime > bestLastMessageTime ||
+                            (Math.floor(batchBestTime / 1000) === Math.floor(bestLastMessageTime / 1000) &&
+                                !bestLastMessage?.content?.trim() &&
+                                Boolean(batchBestLastMessage.content?.trim())))
+                    ) {
+                        bestLastMessage = batchBestLastMessage
+                        bestLastMessageTime = batchBestTime
+                    }
+
+                    if (
+                        bestLastMessage &&
+                        bestLastMessageTime > 0 &&
+                        shouldUpdateRoomLastMessage(
+                            room || { utime: lastAppliedRoomTime, lastMessage: {} },
+                            bestLastMessageTime,
+                            bestLastMessage.content,
+                        )
+                    ) {
+                        room = await storage.getRoom(roomId)
+                        if (!room) {
+                            room = createRoom(roomId, initialRoomName)
+                            await storage.addRoom(room)
+                        }
+                        if (shouldUpdateRoomLastMessage(room, bestLastMessageTime, bestLastMessage.content)) {
+                            room.utime = Math.max(Number(room.utime || 0), bestLastMessageTime)
+                            room.lastMessage = bestLastMessage
+                            lastAppliedRoomTime = room.utime
+                            await storage.updateRoom(roomId, {
+                                utime: room.utime,
+                                lastMessage: room.lastMessage,
+                            })
+                            clients.updateRoom(room)
+                        }
+                    }
+
+                    const nextAnchor = batchMessages.length > 0 ? String(batchMessages[0]._id || '') : ''
+                    const willStop =
+                        reachedMinDate ||
+                        history.messages.length < 2 ||
+                        batchMessages.length === 0 ||
+                        !nextAnchor ||
+                        nextAnchor === cursorMessageId ||
+                        !firstOwnMsg ||
+                        Boolean(firstMsgExists) ||
+                        fetchState.stopRequested
+
+                    if (!willStop && totalCount > 0) {
+                        clients.roomHistoryProgress({
+                            roomId,
+                            roomName: room?.roomName || initialRoomName,
+                            active: true,
+                            phase: 'fetching',
+                            fetchedCount: totalCount,
+                            scannedCount,
+                            pages,
+                        })
+                    }
+
+                    if (reachedMinDate) break
+                    if (history.messages.length < 2 || batchMessages.length === 0) break
+                    if (!nextAnchor || nextAnchor === cursorMessageId) break
+                    cursorMessageId = nextAnchor
+                    if (!firstOwnMsg || firstMsgExists) break
+                    if (fetchState.stopRequested) {
+                        stopped = true
                         break
                     }
-                    const message: Message = {
-                        senderId: data.sender.user_id,
-                        username:
-                            'group_id' in data
-                                ? data.group_id
-                                    ? data.anonymous
-                                        ? data.anonymous.name
-                                        : data.sender.nickname
-                                    : data.sender.nickname
-                                : data.sender.nickname,
-                        content: '',
-                        timestamp: formatDate('hh:mm:ss', new Date(data.time * 1000)),
-                        date: formatDate('yyyy/MM/dd', new Date(data.time * 1000)),
-                        _id: data.message_id,
-                        time: data.time * 1000,
-                        role: (data.sender as MemberBaseInfo).role,
-                        title:
-                            (data as GroupMessage).group_id && (data as GroupMessage).anonymous
-                                ? '匿名'
-                                : (data.sender as MemberBaseInfo).title,
-                        files: [],
-                        anonymousId:
-                            (data as GroupMessage).group_id && (data as GroupMessage).anonymous
-                                ? (data as GroupMessage).anonymous.id
-                                : null,
-                        anonymousflag:
-                            (data as GroupMessage).group_id && (data as GroupMessage).anonymous
-                                ? (data as GroupMessage).anonymous.flag
-                                : null,
-                        bubble_id: 0,
-                    }
-                    try {
-                        await processMessage(data.message, message, {}, roomId, true)
-                        if (await storage.isChatIgnored(message.senderId)) message.hide = true
-                        batchMessages.push(message)
-                    } catch (e) {
-                        console.error(e)
-                    }
+                } catch (e) {
+                    console.log(e)
+                    fetchError = e instanceof Error ? e.message : String(e)
+                    clients.messageError('错误：' + fetchError)
+                    break
                 }
-                // 检查第一条消息是否已存在（在存储之前检查）
-                const firstOwnMsg =
-                    roomId < 0
-                        ? batchMessages[0] //群的话只要第一条消息就行
-                        : batchMessages.find((e) => e.senderId == uin)
-                const firstMsgExists = firstOwnMsg && (await storage.getMessage(roomId, firstOwnMsg._id as string))
-                // 边拉边存：每批消息立即存入数据库
-                if (batchMessages.length > 0) {
-                    await storage.addMessages(roomId, batchMessages)
-                    totalCount += batchMessages.length
-                }
-                if (reachedMinDate) break
-                if (history.messages.length < 2 || batchMessages.length === 0) break
-                messageId = batchMessages[0]._id as string
-                //todo 所有消息都过一遍，数据库里面都有才能结束
-                if (!firstOwnMsg || firstMsgExists) break
-            } catch (e) {
-                console.log(e)
-                clients.messageError('错误：' + e.message)
-                break
             }
+
+            console.log(`${roomId} 已拉取 ${totalCount} 条消息`)
+            if (!fetchError) {
+                clients.messageSuccess(`已拉取 ${totalCount} 条消息`)
+            }
+            const refreshed =
+                (await storage.fetchMessages(roomId, {}, (Number(currentLoadedMessagesCount) || 0) + 20)) || []
+            clients.setMessages(roomId, refreshed)
+
+            const finalPhase = stopped ? 'stopped' : fetchError ? 'error' : 'done'
+            clients.roomHistoryProgress({
+                roomId,
+                roomName: room?.roomName || initialRoomName,
+                active: false,
+                phase: finalPhase,
+                fetchedCount: totalCount,
+                scannedCount,
+                pages,
+                ...(fetchError ? { error: fetchError } : {}),
+            })
+            const result: FetchRoomHistoryResult = {
+                ok: !fetchError,
+                roomId,
+                fetchedCount: totalCount,
+                scannedCount,
+                ...(stopped ? { stopped: true } : {}),
+                ...(fetchError ? { error: fetchError } : {}),
+            }
+            ack?.(result)
+            return result
         }
-        console.log(`${roomId} 已拉取 ${totalCount} 条消息`)
-        clients.messageSuccess(`已拉取 ${totalCount} 条消息`)
-        storage
-            .fetchMessages(roomId, {}, currentLoadedMessagesCount + 20)
-            .then((messages) => clients.setMessages(roomId, messages))
+
+        const trackedPromise = runFetch().finally(() => {
+            if (activeOnebotRoomFetches.get(roomId) === fetchState) {
+                activeOnebotRoomFetches.delete(roomId)
+            }
+        })
+        fetchState.promise = trackedPromise
+        activeOnebotRoomFetches.set(roomId, fetchState)
+        return trackedPromise
     },
 
-    async fetch7DaysHistory() {
+    async fetch7DaysHistory(_options?: any, ack?: any) {
+        const res = { ok: false, totalRooms: 0, updatedRooms: 0, syncedMessages: 0, error: '暂不支持该操作' }
         clients.messageError('暂不支持该操作')
+        if (typeof _options === 'function') _options(res)
+        else if (typeof ack === 'function') ack(res)
+        return res
     },
     async getCookies(domain: any, resolve) {
         const res = await bot.getCookies(domain)

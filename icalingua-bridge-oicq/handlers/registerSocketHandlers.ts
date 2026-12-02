@@ -74,8 +74,24 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
         }
     })
     socket.on('hideMessage', adapter.hideMessage)
-    socket.on('fetchHistory', adapter.fetchHistory)
-    socket.on('fetch7DaysHistory', adapter.fetch7DaysHistory)
+    socket.on(
+        'fetchHistory',
+        (messageId: string, roomId: number, currentLoadedMessagesCount: number, ack?: (res: unknown) => void) =>
+            adapter.fetchHistory(
+                messageId,
+                roomId,
+                currentLoadedMessagesCount,
+                typeof ack === 'function' ? ack : undefined,
+            ),
+    )
+    socket.on('fetch7DaysHistory', (arg1?: unknown, arg2?: unknown) => {
+        const options = typeof arg1 === 'object' && arg1 !== null ? arg1 : undefined
+        const ack = typeof arg1 === 'function' ? arg1 : typeof arg2 === 'function' ? arg2 : undefined
+        return (adapter.fetch7DaysHistory as any)(options, ack, socket)
+    })
+    socket.on('stopFetchingHistory', (roomId?: number) => {
+        adapter.stopFetchingHistory?.(roomId)
+    })
     socket.on(
         'fetchMessages',
         (roomId: number, options: MessagePageOptions, resolve: (value: Message[] | PromiseLike<Message[]>) => void) =>
