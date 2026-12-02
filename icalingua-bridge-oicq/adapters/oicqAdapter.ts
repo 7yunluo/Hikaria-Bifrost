@@ -111,6 +111,19 @@ import {
     type OicqEventEntry,
 } from '../utils/oicqBotLifecycle'
 import { createGroupMembersFetcher, normalizeGroupId } from '../utils/groupMembersFetch'
+import {
+    buildRoomLastMessageFromMessage,
+    classifyRawHistoryBatch,
+    extractLatestGroupSeq,
+    prioritizeSyncTargets,
+    runWithDynamicConcurrency,
+    shouldSkipGroupHistorySync,
+    shouldUpdateRoomLastMessage,
+    type Fetch7DaysHistoryOptions,
+    type Fetch7DaysHistoryResult,
+    type FetchRoomHistoryResult,
+    type HistorySyncProgress,
+} from '../utils/historySync'
 import md5 from 'md5'
 
 let bot: Client
@@ -125,10 +138,16 @@ const botLifecycle = new OicqBotLifecycle<Client>()
 let storageUin: number | null = null
 let sendOnlineDataInterval: ReturnType<typeof setInterval> | null = null
 let offlineCheckInterval: ReturnType<typeof setInterval> | null = null
+let offlineNotifyTimeout: ReturnType<typeof setTimeout> | null = null
 const clearOfflineCheckInterval = () => {
-    if (!offlineCheckInterval) return
-    clearInterval(offlineCheckInterval)
-    offlineCheckInterval = null
+    if (offlineCheckInterval) {
+        clearInterval(offlineCheckInterval)
+        offlineCheckInterval = null
+    }
+    if (offlineNotifyTimeout) {
+        clearTimeout(offlineNotifyTimeout)
+        offlineNotifyTimeout = null
+    }
 }
 
 let lastReceivedMessageInfo = {
@@ -137,6 +156,15 @@ let lastReceivedMessageInfo = {
 }
 
 let isAutoFetching = false
+let hasLoggedInOnce = false
+let wasOfflineForReconnectSync = false
+let lastReconnectSyncAt = 0
+let activeBatchSyncPromise: Promise<Fetch7DaysHistoryResult> | null = null
+let latestHistorySyncProgress: HistorySyncProgress | null = null
+let batchSyncPriorityRoomId: number | undefined
+const activeRoomFetches = new Map<number, { promise: Promise<FetchRoomHistoryResult>; stopRequested: boolean }>()
+const lastCheckedGroupSeq = new Map<number, number>()
+const inFlightHistoryMessages = new Map<string, Message>()
 const recentPrivateMessageDeduplicator = createRecentPrivateMessageDeduplicator()
 
 const mapOicqMemberInfo = (raw: MemberInfo): MemberInfo => ({
@@ -366,6 +394,52 @@ type CookiesDomain =
     | 'qun.qq.com'
     | 'ti.qq.com'
 
+const triggerReconnectHistorySync = () => {
+    if (!adapter.loggedIn || !bot?.isOnline()) return
+    const now = Date.now()
+    if (activeBatchSyncPromise || now - lastReconnectSyncAt < 5000) return
+    lastReconnectSyncAt = now
+    void adapter.fetch7DaysHistory({ reason: 'reconnect' }).catch((error) => console.error('断线重连同步失败:', error))
+}
+
+const startOfflineRecoveryWatcher = (notifyOfflineAfterMs?: number) => {
+    clearOfflineCheckInterval()
+    wasOfflineForReconnectSync = true
+    if (notifyOfflineAfterMs && notifyOfflineAfterMs > 0) {
+        offlineNotifyTimeout = setTimeout(() => {
+            offlineNotifyTimeout = null
+            if (bot && botLifecycle.isCurrentBot(bot) && !bot.isOnline()) {
+                clients.setOffline('QQ 连接已断开，正在重连…')
+            }
+        }, notifyOfflineAfterMs)
+    }
+    offlineCheckInterval = setInterval(() => {
+        if (!bot || !botLifecycle.isCurrentBot(bot)) {
+            clearOfflineCheckInterval()
+            return
+        }
+        if (bot.isOnline()) {
+            clearOfflineCheckInterval()
+            const shouldSync = wasOfflineForReconnectSync
+            wasOfflineForReconnectSync = false
+            clients.setOnline()
+            void adapter.sendOnlineData().catch((error) => console.error('重连刷新在线状态失败:', error))
+            if (shouldSync) {
+                triggerReconnectHistorySync()
+            }
+        }
+    }, 1500)
+}
+
+const resolveRoomDisplayName = (roomId: number): string => {
+    if (roomId < 0) {
+        const group = bot?.gl?.get(-roomId)
+        return group?.group_remark || group?.group_name || String(-roomId)
+    }
+    const friend = bot?.fl?.get(roomId)
+    return friend?.remark || friend?.nickname || String(roomId)
+}
+
 //region event handlers
 const eventHandlers = {
     async onQQMessage(data: MessageEventData | SyncMessageEventData) {
@@ -586,17 +660,24 @@ const eventHandlers = {
     },
     online() {
         clearOfflineCheckInterval()
+        const shouldSync = wasOfflineForReconnectSync
+        wasOfflineForReconnectSync = false
         clients.setOnline()
+        if (adapter.loggedIn) {
+            void adapter.sendOnlineData().catch((error) => console.error('上线刷新状态失败:', error))
+            if (shouldSync && hasLoggedInOnce) {
+                triggerReconnectHistorySync()
+            }
+        }
     },
     onOffline(data: OfflineEventData) {
         clients.setOffline(data.message)
-        clearOfflineCheckInterval()
-        offlineCheckInterval = setInterval(() => {
-            if (bot?.isOnline()) {
-                clients.setOnline()
-                clearOfflineCheckInterval()
-            }
-        }, 1000 * 10)
+        startOfflineRecoveryWatcher()
+    },
+    onInternalOffline() {
+        if (!adapter.loggedIn || !bot || !botLifecycle.isCurrentBot(bot)) return
+        if (offlineCheckInterval) return
+        startOfflineRecoveryWatcher(4000)
     },
     async friendPoke(data: FriendPokeEventData) {
         const roomId = data.operator_id == bot.uin ? data.user_id : data.operator_id
@@ -1228,9 +1309,13 @@ const loginHandlers = {
                 .catch((error) => console.error('设置在线状态失败:', error))
         }
 
-        await sleep(3000)
+        await sleep(600)
         if (!botLifecycle.isCurrentBot(targetBot)) return
-        await adapter.fetch7DaysHistory()
+        const reason = hasLoggedInOnce ? 'reconnect' : 'startup'
+        hasLoggedInOnce = true
+        lastReconnectSyncAt = Date.now()
+        wasOfflineForReconnectSync = false
+        await adapter.fetch7DaysHistory({ reason })
     },
     verify(data: DeviceEventData) {
         console.log(data)
@@ -1320,6 +1405,7 @@ const getEventHandlerEntries = (): OicqEventEntry[] => [
     ['notice.group.reaction', eventHandlers.groupReaction],
     ['system.online', eventHandlers.online],
     ['system.offline', eventHandlers.onOffline],
+    ['internal.offline', eventHandlers.onInternalOffline],
     ['notice.friend.poke', eventHandlers.friendPoke],
     ['notice.group.poke', eventHandlers.groupPoke],
     ['notice.group.sign', eventHandlers.groupSign],
@@ -2190,6 +2276,8 @@ const adapter = {
         if (shouldRecreateOicqBot(bot, botLifecycle.getCurrentConfigKey(), form, loginError)) {
             loginError = false
             clearOfflineCheckInterval()
+            lastCheckedGroupSeq.clear()
+            latestHistorySyncProgress = null
             if (bot) {
                 botLifecycle.detachBot(bot)
             }
@@ -2552,7 +2640,10 @@ const adapter = {
 
     setOnlineStatus: (status: number) => bot.setOnlineStatus(status),
     logOut() {
+        wasOfflineForReconnectSync = false
         clearOfflineCheckInterval()
+        lastCheckedGroupSeq.clear()
+        latestHistorySyncProgress = null
         groupMembersFetcher.clear()
         if (bot) {
             const currentBot = bot
@@ -2562,7 +2653,11 @@ const adapter = {
         storageUin = null
         return storage?.close()
     },
-    getMessageFromStorage: (roomId: number, msgId: string) => storage.getMessage(roomId, msgId),
+    getMessageFromStorage: async (roomId: number, msgId: string) => {
+        const inFlight = inFlightHistoryMessages.get(`${roomId}:${msgId}`)
+        if (inFlight) return inFlight
+        return storage.getMessage(roomId, msgId)
+    },
     getMsg: (id: string) =>
         isValidOicqMessageId(id)
             ? bot.getMsg(id)
@@ -2708,254 +2803,695 @@ const adapter = {
     async revealMessage(roomId: number, messageId: string | number) {
         await storage.updateMessage(roomId, messageId, { hide: false, reveal: true })
     },
-    async fetchHistory(messageId: string, roomId: number, currentLoadedMessagesCount: number) {
-        if (!isValidOicqMessageId(messageId)) {
-            clients.messageError('错误：该消息不支持拉取历史记录。')
+    stopFetchingHistory(roomId?: number) {
+        if (typeof roomId === 'number' && Number.isFinite(roomId) && roomId !== 0) {
+            const entry = activeRoomFetches.get(roomId)
+            if (entry) entry.stopRequested = true
             return
         }
-        console.log(`${roomId} 开始拉取消息`)
-        if (!isAutoFetching) clients.messageSuccess('开始拉取消息')
-        const messages = []
-        let lastMessage = {}
-        let lastMessageTime = 0
-        const minDate = config.fetchHistoryMinDate ? new Date(config.fetchHistoryMinDate).getTime() : null
-        let reachedMinDate = false
-        while (true) {
-            const history = await bot.getChatHistory(messageId)
-            if (history.error) {
-                console.log(history.error)
-                if (history.error.message !== 'msg not exists') clients.messageError('错误：' + history.error.message)
-                break
-            }
-            const batchMessages: Message[] = []
-            for (let i = 0; i < history.data.length; i++) {
-                const data = history.data[i]
-                // 检查日期限制
-                if (minDate && data.time * 1000 < minDate) {
-                    reachedMinDate = true
-                    break
-                }
-                const message: Message = {
-                    senderId: data.sender.user_id,
-                    username: (<GroupMessageEventData>data).group_id
-                        ? (<GroupMessageEventData>data).anonymous
-                            ? (<GroupMessageEventData>data).anonymous.name
-                            : (<GroupMessageEventData>data).sender.card || data.sender.nickname
-                        : (<PrivateMessageEventData>data).sender.remark || data.sender.nickname,
-                    content: '',
-                    timestamp: formatDate('hh:mm:ss', new Date(data.time * 1000)),
-                    date: formatDate('yyyy/MM/dd', new Date(data.time * 1000)),
-                    _id: data.message_id,
-                    ...readGroupReactions(data),
-                    time: data.time * 1000,
-                    role: (data.sender as MemberBaseInfo).role,
-                    title:
-                        (<GroupMessageEventData>data).group_id && (<GroupMessageEventData>data).anonymous
-                            ? '匿名'
-                            : (data.sender as MemberBaseInfo).title,
-                    files: [],
-                    anonymousId:
-                        (<GroupMessageEventData>data).group_id && (<GroupMessageEventData>data).anonymous
-                            ? (<GroupMessageEventData>data).anonymous.id
-                            : null,
-                    anonymousflag:
-                        (<GroupMessageEventData>data).group_id && (<GroupMessageEventData>data).anonymous
-                            ? (<GroupMessageEventData>data).anonymous.flag
-                            : null,
-                    bubble_id: (<GroupMessageEventData>data).bubble_id,
-                }
-                try {
-                    const retData = await processMessage(data.message, message, {}, roomId, true)
-                    if (await storage.isChatIgnored(message.senderId)) message.hide = true
-                    messages.push(message)
-                    batchMessages.push(message)
-                    if (message.time > lastMessageTime) {
-                        lastMessage = Object.assign(Object.assign({}, retData.message), retData.lastMessage, {
-                            username: bot.uin == retData.message.senderId ? 'You' : retData.message.username,
-                            timestamp: formatDate('hh:mm', new Date(message.time)),
-                        })
-                        lastMessageTime = retData.message.time
-                    }
-                } catch (e) {
-                    console.error(e)
-                }
-            }
-            // 检查第一条消息是否已存在（在存储之前检查）
-            const firstMsgId = batchMessages[0]?._id as string
-            const firstMsgExists = firstMsgId && (await storage.getMessage(roomId, firstMsgId))
-            // 边拉边存：每批消息立即存入数据库
-            if (batchMessages.length > 0) {
-                await storage.addMessages(roomId, batchMessages)
-            }
-            if (reachedMinDate) break
-            if (history.data.length < 2 || batchMessages.length === 0) break
-            messageId = firstMsgId
-            //todo 所有消息都过一遍，数据库里面都有才能结束
-            if (firstMsgExists) break
-            await sleep(100)
+        for (const entry of activeRoomFetches.values()) {
+            entry.stopRequested = true
         }
-        // 私聊消息去重
-        let messagesLength = messages.length
-        if (roomId > 0) {
-            for (let i = 0; i < messagesLength; i++) {
-                //if (messages[i].senderId != bot.uin) continue
-                try {
-                    let messageIdBuf = Buffer.from(messages[i]._id as string, 'base64')
-                    if (messageIdBuf.length != 17) continue
-                    let timestamp = messageIdBuf.readUInt32BE(12)
-                    const timeDiff = [0, -1, 1, -2, 2]
-                    for (let j of timeDiff) {
-                        messageIdBuf.writeUInt32BE(timestamp + j, 12)
-                        const mid = messageIdBuf.toString('base64')
-                        if (await storage.getMessage(roomId, mid)) {
-                            if (j !== 0) {
-                                await storage.replaceMessage(roomId, mid, messages[i])
-                                clients.renewMessage(roomId, mid, messages[i])
-                            }
-                            messages.splice(i, 1)
-                            messagesLength--
-                            i--
+    },
+    async fetchHistory(
+        messageId: string,
+        roomId: number,
+        currentLoadedMessagesCount: number = 0,
+        ack?: (res: FetchRoomHistoryResult) => void,
+        internalOptions?: { isAuto?: boolean; priorityRoomId?: number; onPageSynced?: (deltaNewCount: number) => void },
+    ): Promise<FetchRoomHistoryResult> {
+        const isAuto = Boolean(internalOptions?.isAuto)
+        if (!isValidOicqMessageId(messageId)) {
+            const errResult: FetchRoomHistoryResult = {
+                ok: false,
+                roomId,
+                fetchedCount: 0,
+                scannedCount: 0,
+                error: '该消息不支持拉取历史记录',
+            }
+            if (!isAuto) {
+                clients.roomHistoryProgress({
+                    roomId,
+                    active: false,
+                    phase: 'error',
+                    fetchedCount: 0,
+                    scannedCount: 0,
+                    pages: 0,
+                    error: errResult.error,
+                })
+                clients.messageError('错误：该消息不支持拉取历史记录。')
+            }
+            ack?.(errResult)
+            return errResult
+        }
+
+        if (!isAuto) {
+            const existing = activeRoomFetches.get(roomId)
+            if (existing) {
+                const res = await existing.promise
+                ack?.(res)
+                return res
+            }
+        }
+
+        const fetchState = isAuto
+            ? null
+            : {
+                  stopRequested: false,
+                  promise: null as unknown as Promise<FetchRoomHistoryResult>,
+              }
+
+        const runFetch = async (): Promise<FetchRoomHistoryResult> => {
+            console.log(`${roomId} 开始拉取消息`)
+            let room = await storage.getRoom(roomId)
+            const initialRoomName = room?.roomName || resolveRoomDisplayName(roomId)
+            if (!isAuto) {
+                clients.messageSuccess('开始拉取消息')
+            }
+
+            let totalNewCount = 0
+            let scannedCount = 0
+            let pages = 0
+            let bestLastMessage: Room['lastMessage'] | null = null
+            let bestLastMessageTime = 0
+            let lastAppliedRoomTime = Number(room?.utime || 0)
+            let fetchError: string | undefined
+            let stopped = false
+            let reachedMinDate = false
+            const seenIds = new Set<string>()
+            const localBatchCacheKeys: string[] = []
+            const minDate = config.fetchHistoryMinDate ? new Date(config.fetchHistoryMinDate).getTime() : null
+
+            try {
+                let cursorMessageId = messageId
+                while (true) {
+                    if (fetchState?.stopRequested) {
+                        stopped = true
+                        break
+                    }
+                    const history = await bot.getChatHistory(cursorMessageId, 20)
+                    if (history.error) {
+                        console.log(history.error)
+                        if (history.error.message !== 'msg not exists') {
+                            fetchError = history.error.message
+                            if (!isAuto) clients.messageError('错误：' + history.error.message)
+                        }
+                        break
+                    }
+                    pages++
+                    const rawList = Array.isArray(history.data) ? history.data : []
+                    const activeRawList: typeof rawList = []
+                    for (let i = 0; i < rawList.length; i++) {
+                        const data = rawList[i]
+                        if (minDate && data.time * 1000 < minDate) {
+                            reachedMinDate = true
                             break
                         }
+                        activeRawList.push(data)
+                    }
+
+                    const precheck = await classifyRawHistoryBatch(roomId, activeRawList, seenIds, (mid) =>
+                        storage.getMessage(roomId, mid),
+                    )
+                    scannedCount += activeRawList.length
+
+                    const toInsert: Message[] = []
+                    let batchBestLastMessage: Room['lastMessage'] | null = null
+                    let batchBestTime = 0
+
+                    for (let i = 0; i < activeRawList.length; i++) {
+                        const action = precheck.actions[i]
+                        if (action?.kind === 'skip') {
+                            const existingTime = Number(action.existing?.time || 0)
+                            if (action.existing && existingTime >= batchBestTime) {
+                                batchBestTime = existingTime
+                                batchBestLastMessage = buildRoomLastMessageFromMessage(
+                                    action.existing,
+                                    '',
+                                    bot?.uin || 0,
+                                )
+                            }
+                            continue
+                        }
+
+                        const data = activeRawList[i]
+                        const message: Message = {
+                            senderId: data.sender.user_id,
+                            username: (<GroupMessageEventData>data).group_id
+                                ? (<GroupMessageEventData>data).anonymous
+                                    ? (<GroupMessageEventData>data).anonymous.name
+                                    : (<GroupMessageEventData>data).sender.card || data.sender.nickname
+                                : (<PrivateMessageEventData>data).sender.remark || data.sender.nickname,
+                            content: '',
+                            timestamp: formatDate('hh:mm:ss', new Date(data.time * 1000)),
+                            date: formatDate('yyyy/MM/dd', new Date(data.time * 1000)),
+                            _id: data.message_id,
+                            ...readGroupReactions(data),
+                            time: data.time * 1000,
+                            role: (data.sender as MemberBaseInfo).role,
+                            title:
+                                (<GroupMessageEventData>data).group_id && (<GroupMessageEventData>data).anonymous
+                                    ? '匿名'
+                                    : (data.sender as MemberBaseInfo).title,
+                            files: [],
+                            anonymousId:
+                                (<GroupMessageEventData>data).group_id && (<GroupMessageEventData>data).anonymous
+                                    ? (<GroupMessageEventData>data).anonymous.id
+                                    : null,
+                            anonymousflag:
+                                (<GroupMessageEventData>data).group_id && (<GroupMessageEventData>data).anonymous
+                                    ? (<GroupMessageEventData>data).anonymous.flag
+                                    : null,
+                            bubble_id: (<GroupMessageEventData>data).bubble_id,
+                        }
+                        try {
+                            const retData = await processMessage(data.message, message, {}, roomId, true)
+                            if (await storage.isChatIgnored(message.senderId)) message.hide = true
+                            const cacheKey = `${roomId}:${String(message._id)}`
+                            inFlightHistoryMessages.set(cacheKey, message)
+                            localBatchCacheKeys.push(cacheKey)
+
+                            if (action?.kind === 'replace') {
+                                await storage.replaceMessage(roomId, action.oldId, message)
+                                clients.renewMessage(roomId, action.oldId, message)
+                            } else {
+                                toInsert.push(message)
+                            }
+
+                            const preview = buildRoomLastMessageFromMessage(
+                                message,
+                                String((retData as any)?.lastMessage?.content || ''),
+                                bot?.uin || 0,
+                            )
+                            if (message.time >= batchBestTime) {
+                                batchBestTime = message.time
+                                batchBestLastMessage = preview
+                            }
+                        } catch (e) {
+                            console.error(e)
+                        }
+                    }
+
+                    if (toInsert.length > 0) {
+                        await storage.addMessages(roomId, toInsert)
+                        totalNewCount += toInsert.length
+                        internalOptions?.onPageSynced?.(toInsert.length)
+                    }
+
+                    if (
+                        batchBestLastMessage &&
+                        batchBestTime > 0 &&
+                        (batchBestTime > bestLastMessageTime ||
+                            (Math.floor(batchBestTime / 1000) === Math.floor(bestLastMessageTime / 1000) &&
+                                !bestLastMessage?.content?.trim() &&
+                                Boolean(batchBestLastMessage.content?.trim())))
+                    ) {
+                        bestLastMessage = batchBestLastMessage
+                        bestLastMessageTime = batchBestTime
+                    }
+
+                    if (
+                        bestLastMessage &&
+                        bestLastMessageTime > 0 &&
+                        shouldUpdateRoomLastMessage(
+                            room || { utime: lastAppliedRoomTime, lastMessage: {} },
+                            bestLastMessageTime,
+                            bestLastMessage.content,
+                        )
+                    ) {
+                        room = await storage.getRoom(roomId)
+                        if (!room) {
+                            room = createRoom(roomId, initialRoomName)
+                            await storage.addRoom(room)
+                        }
+                        if (shouldUpdateRoomLastMessage(room, bestLastMessageTime, bestLastMessage.content)) {
+                            room.utime = Math.max(Number(room.utime || 0), bestLastMessageTime)
+                            room.lastMessage = bestLastMessage
+                            lastAppliedRoomTime = room.utime
+                            await storage.updateRoom(roomId, {
+                                utime: room.utime,
+                                lastMessage: room.lastMessage,
+                            })
+                            clients.updateRoom(room)
+                        }
+                    }
+
+                    const nextAnchor = String(activeRawList[0]?.message_id || '')
+                    const stopRequestedNow = Boolean(fetchState?.stopRequested)
+                    if (stopRequestedNow) stopped = true
+                    const willStop =
+                        reachedMinDate ||
+                        rawList.length < 2 ||
+                        activeRawList.length === 0 ||
+                        !nextAnchor ||
+                        nextAnchor === cursorMessageId ||
+                        precheck.firstMsgExists ||
+                        stopRequestedNow
+
+                    if (!isAuto && !willStop && totalNewCount > 0) {
+                        clients.roomHistoryProgress({
+                            roomId,
+                            roomName: room?.roomName || initialRoomName,
+                            active: true,
+                            phase: 'fetching',
+                            fetchedCount: totalNewCount,
+                            scannedCount,
+                            pages,
+                        })
+                    }
+
+                    if (willStop) break
+                    cursorMessageId = nextAnchor
+                    await sleep(30)
+                }
+            } catch (e) {
+                console.error(e)
+                fetchError = e instanceof Error ? e.message : String(e)
+                if (!isAuto) clients.messageError('拉取消息失败: ' + fetchError)
+            } finally {
+                for (const key of localBatchCacheKeys) {
+                    inFlightHistoryMessages.delete(key)
+                }
+            }
+
+            console.log(`${roomId} 已拉取 ${totalNewCount} 条新消息 (扫描 ${scannedCount} 条)`)
+            room = await storage.getRoom(roomId)
+
+            if (!isAuto && roomId < 0) {
+                try {
+                    const body = pb.encode({
+                        1: bot['apk'].subid,
+                        2: {
+                            1: -roomId,
+                            2: {
+                                22: 0,
+                                53: 0,
+                            },
+                        },
+                    })
+                    const blob = await bot.sendOidb('OidbSvc.0x88d_0', body)
+                    const o = pb.decode(blob)[4][1][3]
+                    const unread = Math.max(0, parseInt(o[22]) - parseInt(o[53]))
+                    if (room && room.unreadCount !== unread) {
+                        room.unreadCount = unread
+                        if (unread === 0) {
+                            room.at = false
+                            room.atMessageId = null
+                        }
+                        await storage.updateRoom(roomId, {
+                            unreadCount: room.unreadCount,
+                            at: room.at,
+                            atMessageId: room.atMessageId,
+                        })
+                        clients.updateRoom(room)
                     }
                 } catch (e) {
                     console.error(e)
                 }
             }
-        }
-        console.log(`${roomId} 已拉取 ${messages.length} 条消息`)
-        let room = await storage.getRoom(roomId)
-        if (!isAutoFetching) {
-            clients.messageSuccess(`${room.roomName}(${Math.abs(roomId)}) 已拉取 ${messages.length} 条消息`)
-        }
-        storage
-            .fetchMessages(roomId, {}, currentLoadedMessagesCount + 20)
-            .then((messages) => clients.setMessages(roomId, messages))
 
-        //刷新未读数量
-        if (!isAutoFetching && roomId < 0) {
-            try {
-                const body = pb.encode({
-                    1: bot['apk'].subid,
-                    2: {
-                        1: -roomId,
-                        2: {
-                            22: 0,
-                            53: 0,
-                        },
-                    },
-                })
-                const blob = await bot.sendOidb('OidbSvc.0x88d_0', body)
-                const o = pb.decode(blob)[4][1][3]
-                const unread = parseInt(o[22]) - parseInt(o[53])
-                await storage.updateRoom(roomId, { unreadCount: unread })
-            } catch (e) {
-                console.error(e)
-            }
-        }
-
-        // 更新最近消息
-        if (!messages.length) return
-        room = await storage.getRoom(roomId)
-        if (room.utime >= lastMessageTime) return
-        room.lastMessage = lastMessage
-        room.utime = lastMessageTime
-        clients.updateRoom(room)
-        await storage.updateRoom(roomId, {
-            utime: room.utime,
-            lastMessage: room.lastMessage,
-        })
-    },
-    async fetch7DaysHistory() {
-        if (isAutoFetching) return
-        console.log('正在获取历史消息')
-        const getSeqInfos = async (group_ids: number[]) => {
-            try {
-                const gids = group_ids.map((e) => ({ 1: e, 2: { 22: 0, 53: 0 } }))
-                const body = pb.encode({
-                    1: bot['apk'].subid,
-                    2: gids,
-                })
-                const blob = await bot.sendOidb('OidbSvc.0x88d_0', body)
-                let gInfos = pb.decode(blob)[4][1]
-                const ret = []
-                if (!Array.isArray(gInfos)) gInfos = [gInfos]
-                for (const gInfo of gInfos) {
-                    const gid = gInfo[1]
-                    const o = gInfo[3]
-                    if (!o) continue
-                    ret.push({
-                        groupId: gid,
-                        lastSeq: parseInt(o[22]),
-                        unread: parseInt(o[22]) - parseInt(o[53]),
-                    })
+            const shouldBroadcastMessages =
+                !isAuto ||
+                totalNewCount > 0 ||
+                (internalOptions?.priorityRoomId !== undefined && roomId === internalOptions.priorityRoomId)
+            if (shouldBroadcastMessages) {
+                try {
+                    const refreshed =
+                        (await storage.fetchMessages(roomId, {}, (Number(currentLoadedMessagesCount) || 0) + 20)) || []
+                    for (const msg of refreshed) {
+                        await processMessageRkey(msg)
+                    }
+                    clients.setMessages(roomId, refreshed)
+                } catch (e) {
+                    console.error(e)
                 }
-                return ret
-            } catch (e) {
-                console.error(e)
-                return []
             }
-        }
-        const rooms = await storage.getAllRooms()
-        const msgIds2Fetch: { id: string; roomId: number; unread?: number }[] = []
-        isAutoFetching = true
-        try {
-            // 先私聊后群聊
-            const now = Date.now() - 3000
-            const dmRooms = rooms
-                .filter((e) => e.roomId > 0 && now - e.utime <= 1000 * 60 * 60 * 24 * 7)
-                .map((e) => e.roomId)
-            for (const roomId of dmRooms) {
-                const buffer = Buffer.alloc(17)
-                const uin = roomId
-                buffer.writeUInt32BE(uin, 0)
-                buffer.writeUInt32BE(Math.floor(now / 1000), 12)
-                msgIds2Fetch.push({
-                    id: buffer.toString('base64'),
+
+            const finalPhase = stopped ? 'stopped' : fetchError ? 'error' : 'done'
+            if (!isAuto) {
+                clients.roomHistoryProgress({
                     roomId,
+                    roomName: room?.roomName || initialRoomName,
+                    active: false,
+                    phase: finalPhase,
+                    fetchedCount: totalNewCount,
+                    scannedCount,
+                    pages,
+                    ...(fetchError ? { error: fetchError } : {}),
                 })
-            }
-            const gRooms = rooms
-                .filter((e) => e.roomId < 0 && now - e.utime <= 1000 * 60 * 60 * 24 * 7)
-                .map((e) => -e.roomId)
-            // 每次取30个群的seq信息
-            for (let i = 0; i < gRooms.length; i += 30) {
-                const seqInfos = await getSeqInfos(gRooms.slice(i, i + 30))
-                for (const j of seqInfos) {
-                    const buffer = Buffer.alloc(21)
-                    buffer.writeUInt32BE(j.groupId, 0)
-                    buffer.writeUInt32BE(j.lastSeq, 8)
-                    msgIds2Fetch.push({
-                        id: buffer.toString('base64'),
-                        roomId: -j.groupId,
-                        unread: j.unread,
-                    })
+                if (!fetchError) {
+                    clients.messageSuccess(
+                        `${room?.roomName || initialRoomName}(${Math.abs(roomId)}) 已拉取 ${totalNewCount} 条消息`,
+                    )
                 }
-                await sleep(50)
             }
-            for (const i of msgIds2Fetch) {
-                await adapter.fetchHistory(i.id, i.roomId, 0)
-                if (i.unread) {
+
+            const result: FetchRoomHistoryResult = {
+                ok: !fetchError,
+                roomId,
+                fetchedCount: totalNewCount,
+                scannedCount,
+                ...(stopped ? { stopped: true } : {}),
+                ...(fetchError ? { error: fetchError } : {}),
+            }
+            ack?.(result)
+            return result
+        }
+
+        if (!fetchState) {
+            return runFetch()
+        }
+
+        const trackedPromise = runFetch().finally(() => {
+            if (activeRoomFetches.get(roomId) === fetchState) {
+                activeRoomFetches.delete(roomId)
+            }
+        })
+        fetchState.promise = trackedPromise
+        activeRoomFetches.set(roomId, fetchState)
+        return trackedPromise
+    },
+    async fetch7DaysHistory(
+        optionsOrAck?: Fetch7DaysHistoryOptions | ((res: Fetch7DaysHistoryResult) => void),
+        maybeAck?: (res: Fetch7DaysHistoryResult) => void,
+        targetSocket?: Socket,
+    ): Promise<Fetch7DaysHistoryResult> {
+        const options: Fetch7DaysHistoryOptions =
+            typeof optionsOrAck === 'object' && optionsOrAck !== null ? optionsOrAck : {}
+        const ack =
+            typeof optionsOrAck === 'function' ? optionsOrAck : typeof maybeAck === 'function' ? maybeAck : undefined
+        const reason = options.reason || 'manual'
+
+        if (activeBatchSyncPromise) {
+            if (options.priorityRoomId) {
+                batchSyncPriorityRoomId = options.priorityRoomId
+            }
+            if (targetSocket && latestHistorySyncProgress?.active && latestHistorySyncProgress.syncedMessages > 0) {
+                clients.historySyncProgress(latestHistorySyncProgress, targetSocket)
+            }
+            const existingResult = await activeBatchSyncPromise
+            const joinedResult: Fetch7DaysHistoryResult = { ...existingResult, joinedExisting: true }
+            ack?.(joinedResult)
+            return joinedResult
+        }
+
+        if (!bot?.isOnline()) {
+            const errResult: Fetch7DaysHistoryResult = {
+                ok: false,
+                totalRooms: 0,
+                updatedRooms: 0,
+                syncedMessages: 0,
+                error: 'QQ 当前离线，无法同步历史消息',
+            }
+            clients.historySyncProgress({
+                active: false,
+                phase: 'error',
+                reason,
+                completedRooms: 0,
+                totalRooms: 0,
+                syncedMessages: 0,
+                updatedRooms: 0,
+                error: errResult.error,
+            })
+            ack?.(errResult)
+            return errResult
+        }
+
+        const emitSyncProgress = (progress: HistorySyncProgress) => {
+            latestHistorySyncProgress = progress
+            clients.historySyncProgress(progress)
+        }
+
+        const runBatchSync = async (): Promise<Fetch7DaysHistoryResult> => {
+            console.log(`正在同步近期会话历史消息 (reason=${reason})`)
+            isAutoFetching = true
+            batchSyncPriorityRoomId = options.priorityRoomId
+            let updatedRooms = 0
+            let syncedMessages = 0
+            let completedRooms = 0
+            let totalRooms = 0
+
+            const getSeqInfos = async (groupIds: number[]) => {
+                try {
+                    const gids = groupIds.map((e) => ({ 1: e, 2: { 22: 0, 53: 0 } }))
+                    const body = pb.encode({
+                        1: bot['apk'].subid,
+                        2: gids,
+                    })
+                    const blob = await bot.sendOidb('OidbSvc.0x88d_0', body)
+                    let gInfos = pb.decode(blob)[4][1]
+                    const ret: Array<{ groupId: number; lastSeq: number; unread: number }> = []
+                    if (!gInfos) return ret
+                    if (!Array.isArray(gInfos)) gInfos = [gInfos]
+                    for (const gInfo of gInfos) {
+                        const gid = gInfo[1]
+                        const o = gInfo[3]
+                        if (!o) continue
+                        ret.push({
+                            groupId: gid,
+                            lastSeq: parseInt(o[22]),
+                            unread: Math.max(0, parseInt(o[22]) - parseInt(o[53])),
+                        })
+                    }
+                    return ret
+                } catch (e) {
+                    console.error(e)
+                    return []
+                }
+            }
+
+            try {
+                const rooms = (await storage.getAllRooms()) || []
+                const roomMap = new Map<number, Room>(rooms.map((r) => [r.roomId, r]))
+                const initialUnreadMap = new Map<number, number>(
+                    rooms.map((r) => [r.roomId, Number(r.unreadCount || 0)]),
+                )
+
+                const reconcileUnread = async (roomId: number, serverUnread?: number): Promise<boolean> => {
+                    if (serverUnread === undefined) return false
                     try {
-                        const room = await storage.getRoom(i.roomId)
-                        const unread_change_local =
-                            room.unreadCount - rooms.find((e) => e.roomId === i.roomId).unreadCount
-                        if (unread_change_local >= 0) {
-                            room.unreadCount = i.unread + unread_change_local
-                            clients.updateRoom(room)
-                            storage.updateRoom(i.roomId, room)
+                        const room = await storage.getRoom(roomId)
+                        if (!room) return false
+                        const initialUnread = initialUnreadMap.get(roomId) ?? 0
+                        const unreadChangeLocal = Math.max(0, Number(room.unreadCount || 0) - initialUnread)
+                        const nextUnread = Math.max(0, serverUnread + unreadChangeLocal)
+                        if (room.unreadCount === nextUnread) return false
+                        room.unreadCount = nextUnread
+                        if (nextUnread === 0) {
+                            room.at = false
+                            room.atMessageId = null
                         }
+                        await storage.updateRoom(roomId, {
+                            unreadCount: room.unreadCount,
+                            at: room.at,
+                            atMessageId: room.atMessageId,
+                        })
+                        clients.updateRoom(room)
+                        return true
                     } catch (e) {
                         console.error(e)
+                        return false
                     }
                 }
-                await sleep(100)
+
+                const now = Date.now()
+                const sevenDaysMs = 1000 * 60 * 60 * 24 * 7
+                const anchorSec = Math.floor(now / 1000) + 5
+                const targets: Array<{ id: string; roomId: number; unread?: number; lastSeq?: number }> = []
+
+                const dmRooms = rooms
+                    .filter(
+                        (e) =>
+                            e.roomId > 0 &&
+                            (now - e.utime <= sevenDaysMs || e.index > 0 || e.roomId === options.priorityRoomId),
+                    )
+                    .map((e) => e.roomId)
+                for (const dmRoomId of dmRooms) {
+                    const buffer = Buffer.alloc(17)
+                    buffer.writeUInt32BE(dmRoomId >>> 0, 0)
+                    buffer.writeUInt32BE(anchorSec >>> 0, 12)
+                    targets.push({
+                        id: buffer.toString('base64'),
+                        roomId: dmRoomId,
+                    })
+                }
+
+                const candidateGroupIds = rooms
+                    .filter((e) => e.roomId < 0)
+                    .sort((a, b) => Number(b.index > 0) - Number(a.index > 0) || b.utime - a.utime)
+                    .slice(0, 300)
+                    .map((e) => -e.roomId)
+                if (options.priorityRoomId && options.priorityRoomId < 0) {
+                    const priorityGid = -options.priorityRoomId
+                    if (!candidateGroupIds.includes(priorityGid)) {
+                        candidateGroupIds.unshift(priorityGid)
+                    }
+                }
+
+                for (let i = 0; i < candidateGroupIds.length; i += 30) {
+                    if (!bot?.isOnline()) break
+                    const seqInfos = await getSeqInfos(candidateGroupIds.slice(i, i + 30))
+                    for (const j of seqInfos) {
+                        const groupRoomId = -j.groupId
+                        const recentLocal = (await storage.fetchMessages(groupRoomId, {}, 5)) || []
+                        const localSeq = extractLatestGroupSeq(recentLocal)
+                        if (shouldSkipGroupHistorySync(localSeq, j.lastSeq, lastCheckedGroupSeq.get(j.groupId))) {
+                            if (await reconcileUnread(groupRoomId, j.unread)) {
+                                updatedRooms++
+                            }
+                            continue
+                        }
+                        const buffer = Buffer.alloc(21)
+                        buffer.writeUInt32BE(j.groupId >>> 0, 0)
+                        buffer.writeUInt32BE(j.lastSeq >>> 0, 8)
+                        targets.push({
+                            id: buffer.toString('base64'),
+                            roomId: groupRoomId,
+                            unread: j.unread,
+                            lastSeq: j.lastSeq,
+                        })
+                    }
+                    if (i + 30 < candidateGroupIds.length) await sleep(30)
+                }
+
+                const orderedTargets = prioritizeSyncTargets(targets, roomMap, options.priorityRoomId)
+                totalRooms = orderedTargets.length
+
+                let lastProgressEmitAt = 0
+                let emittedActiveProgress = false
+                const emitThrottledProgress = (currentRoomId?: number) => {
+                    if (syncedMessages <= 0) return
+                    const ts = Date.now()
+                    if (emittedActiveProgress && ts - lastProgressEmitAt < 180 && completedRooms < totalRooms) return
+                    emittedActiveProgress = true
+                    lastProgressEmitAt = ts
+                    const roomName = currentRoomId
+                        ? roomMap.get(currentRoomId)?.roomName || resolveRoomDisplayName(currentRoomId)
+                        : undefined
+                    emitSyncProgress({
+                        active: true,
+                        phase: 'syncing',
+                        reason,
+                        completedRooms,
+                        totalRooms,
+                        syncedMessages,
+                        updatedRooms,
+                        currentRoomId,
+                        currentRoomName: roomName,
+                    })
+                }
+
+                const { aborted } =
+                    orderedTargets.length > 0
+                        ? await runWithDynamicConcurrency(
+                              orderedTargets,
+                              6,
+                              async (target) => {
+                                  let pageCallbackAdded = false
+                                  const roomRes = await adapter.fetchHistory(target.id, target.roomId, 0, undefined, {
+                                      isAuto: true,
+                                      priorityRoomId: batchSyncPriorityRoomId ?? options.priorityRoomId,
+                                      onPageSynced: (deltaNew) => {
+                                          if (deltaNew > 0) {
+                                              pageCallbackAdded = true
+                                              syncedMessages += deltaNew
+                                              emitThrottledProgress(target.roomId)
+                                          }
+                                      },
+                                  })
+                                  const unreadUpdated = await reconcileUnread(target.roomId, target.unread)
+                                  if (roomRes.fetchedCount > 0 || unreadUpdated) {
+                                      updatedRooms++
+                                  }
+                                  if (!pageCallbackAdded && roomRes.fetchedCount > 0) {
+                                      syncedMessages += roomRes.fetchedCount
+                                  }
+                                  if (roomRes.ok && !roomRes.stopped && target.lastSeq && target.lastSeq > 0) {
+                                      const groupId = -target.roomId
+                                      lastCheckedGroupSeq.set(
+                                          groupId,
+                                          Math.max(lastCheckedGroupSeq.get(groupId) || 0, target.lastSeq),
+                                      )
+                                  }
+                                  completedRooms++
+                                  emitThrottledProgress(target.roomId)
+                              },
+                              {
+                                  shouldAbort: () => !bot?.isOnline(),
+                                  consumePriorityRoomId: () => {
+                                      const next = batchSyncPriorityRoomId
+                                      batchSyncPriorityRoomId = undefined
+                                      return next
+                                  },
+                              },
+                          )
+                        : { aborted: false }
+
+                if (updatedRooms > 0 || reason === 'manual') {
+                    await clients.refreshRooms(storage)
+                }
+
+                const finalError = aborted ? '同步中断：QQ 连接已断开' : undefined
+                emitSyncProgress({
+                    active: false,
+                    phase: aborted ? 'error' : 'done',
+                    reason,
+                    completedRooms,
+                    totalRooms,
+                    syncedMessages,
+                    updatedRooms,
+                    ...(finalError ? { error: finalError } : {}),
+                })
+                latestHistorySyncProgress = null
+                if (syncedMessages > 0) {
+                    clients.messageSuccess(`历史消息同步完成，新增 ${syncedMessages} 条消息`)
+                }
+                console.log(
+                    `历史消息获取完成: totalRooms=${totalRooms}, updatedRooms=${updatedRooms}, syncedMessages=${syncedMessages}`,
+                )
+                return {
+                    ok: !aborted,
+                    totalRooms,
+                    updatedRooms,
+                    syncedMessages,
+                    ...(finalError ? { error: finalError } : {}),
+                }
+            } catch (e) {
+                const errorMsg = e instanceof Error ? e.message : String(e)
+                console.error('fetch7DaysHistory error:', e)
+                emitSyncProgress({
+                    active: false,
+                    phase: 'error',
+                    reason,
+                    completedRooms,
+                    totalRooms,
+                    syncedMessages,
+                    updatedRooms,
+                    error: errorMsg,
+                })
+                return {
+                    ok: false,
+                    totalRooms,
+                    updatedRooms,
+                    syncedMessages,
+                    error: errorMsg,
+                }
+            } finally {
+                isAutoFetching = false
+                batchSyncPriorityRoomId = undefined
+                latestHistorySyncProgress = null
             }
-            clients.messageSuccess('历史消息获取完成')
-            console.log('历史消息获取完成')
-        } finally {
-            isAutoFetching = false
         }
+
+        const promise = runBatchSync().finally(() => {
+            if (activeBatchSyncPromise === promise) {
+                activeBatchSyncPromise = null
+            }
+        })
+        activeBatchSyncPromise = promise
+        const result = await promise
+        ack?.(result)
+        return result
     },
     async sendOnlineData(target?: Socket) {
         sendOnlineState(target)

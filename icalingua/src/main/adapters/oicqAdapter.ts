@@ -13,7 +13,11 @@ import {
     readGroupReactions,
     sendGroupReaction,
 } from '@icalingua/storage-providers/MessageReactions'
-import { createRecentPrivateMessageDeduplicator, messageIdsEquivalent } from '@icalingua/storage-providers/MessageId'
+import {
+    createRecentPrivateMessageDeduplicator,
+    decodeMessageId,
+    messageIdsEquivalent,
+} from '@icalingua/storage-providers/MessageId'
 import Adapter, { CookiesDomain } from '@icalingua/types/Adapter'
 import BilibiliMiniApp from '@icalingua/types/BilibiliMiniApp'
 import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
@@ -150,6 +154,9 @@ const clearOfflineCheckInterval = () => {
     offlineCheckInterval = null
 }
 let stopFetching = false
+let hasLoggedInOnce = false
+let wasOfflineForReconnectSync = false
+let lastReconnectSyncAt = 0
 
 let lastReceivedMessageInfo = {
     timestamp: 0,
@@ -508,18 +515,61 @@ const eventHandlers = {
     },
     online() {
         clearOfflineCheckInterval()
+        const shouldSync = wasOfflineForReconnectSync
+        wasOfflineForReconnectSync = false
         ui.setOnline()
+        if (shouldSync && hasLoggedInOnce && getConfig().fetchHistoryOnStart) {
+            const now = Date.now()
+            if (now - lastReconnectSyncAt >= 5000 && !isAutoFetching) {
+                lastReconnectSyncAt = now
+                void adapter.fetch7DaysHistory()
+            }
+        }
     },
     onOffline(data: OfflineEventData) {
         console.log(data)
         ui.setOffline(data.message)
+        wasOfflineForReconnectSync = true
         clearOfflineCheckInterval()
         offlineCheckInterval = setInterval(() => {
             if (bot?.isOnline()) {
-                ui.setOnline()
                 clearOfflineCheckInterval()
+                const shouldSync = wasOfflineForReconnectSync
+                wasOfflineForReconnectSync = false
+                ui.setOnline()
+                if (shouldSync && getConfig().fetchHistoryOnStart) {
+                    const now = Date.now()
+                    if (now - lastReconnectSyncAt >= 5000 && !isAutoFetching) {
+                        lastReconnectSyncAt = now
+                        void adapter.fetch7DaysHistory()
+                    }
+                }
             }
-        }, 1000 * 10)
+        }, 1500)
+    },
+    onInternalOffline() {
+        if (!loggedIn || !bot || !botLifecycle.isCurrentBot(bot)) return
+        if (offlineCheckInterval) return
+        wasOfflineForReconnectSync = true
+        offlineCheckInterval = setInterval(() => {
+            if (!bot || !botLifecycle.isCurrentBot(bot)) {
+                clearOfflineCheckInterval()
+                return
+            }
+            if (bot.isOnline()) {
+                clearOfflineCheckInterval()
+                const shouldSync = wasOfflineForReconnectSync
+                wasOfflineForReconnectSync = false
+                ui.setOnline()
+                if (shouldSync && getConfig().fetchHistoryOnStart) {
+                    const now = Date.now()
+                    if (now - lastReconnectSyncAt >= 5000 && !isAutoFetching) {
+                        lastReconnectSyncAt = now
+                        void adapter.fetch7DaysHistory()
+                    }
+                }
+            }
+        }, 1500)
     },
     async friendPoke(data: FriendPokeEventData) {
         console.log(data)
@@ -1184,10 +1234,16 @@ const loginHandlers = {
         }
         await updateAppMenu()
         await updateTrayIcon(true)
+        const wasLoggedInOnce = hasLoggedInOnce
+        hasLoggedInOnce = true
+        lastReconnectSyncAt = Date.now()
+        wasOfflineForReconnectSync = false
         if (!getConfig().fetchHistoryOnStart) return
-        await sleep(3000)
+        await sleep(600)
         if (!botLifecycle.isCurrentBot(targetBot)) return
-        await adapter.fetch7DaysHistory()
+        if (!wasLoggedInOnce || !isAutoFetching) {
+            await adapter.fetch7DaysHistory()
+        }
     },
     verify(data: DeviceEventData) {
         console.log(data)
@@ -1323,6 +1379,7 @@ const getEventHandlerEntries = (): OicqEventEntry[] => [
     ['notice.group.reaction', eventHandlers.groupReaction],
     ['system.online', eventHandlers.online],
     ['system.offline', eventHandlers.onOffline],
+    ['internal.offline', eventHandlers.onInternalOffline],
     ['notice.friend.poke', eventHandlers.friendPoke],
     ['notice.group.poke', eventHandlers.groupPoke],
     ['notice.group.sign', eventHandlers.groupSign],
@@ -2574,8 +2631,9 @@ const adapter: OicqAdapter = {
         stopFetching = true
     },
     async fetchHistory(messageId: string, roomId: number = ui.getSelectedRoomId()) {
-        let lastMessage = {}
+        let lastMessage: Room['lastMessage'] | null = null
         let lastMessageTime = 0
+        let updatedRoomPreview = false
         const fetchLoop = async (limit?: number) => {
             const messages = []
             let done = false
@@ -2586,7 +2644,7 @@ const adapter: OicqAdapter = {
                     done = true
                     break
                 }
-                const history = await bot.getChatHistory(messageId)
+                const history = await bot.getChatHistory(messageId, 20)
                 if (history.error) {
                     errorHandler(history.error, true)
                     if (history.error.message !== 'msg not exists') ui.messageError('错误：' + history.error.message)
@@ -2626,19 +2684,35 @@ const adapter: OicqAdapter = {
                         bubble_id: (<GroupMessageEventData>data).bubble_id,
                     }
                     try {
-                        const retData = await processMessage(data.message, message, {}, roomId)
+                        const lastMsgDraft: { content?: string } = { content: '' }
+                        const retData = await processMessage(data.message, message, lastMsgDraft, roomId)
                         if (await storage.isChatIgnored(message.senderId)) message.hide = true
                         messages.push(message)
                         newMsgs.push(message)
-                        if (first_loop && retData.message.time > lastMessageTime) {
-                            lastMessage = Object.assign(Object.assign({}, retData.message), retData.lastMessage, {
+                        if (first_loop && retData.message.time >= lastMessageTime) {
+                            lastMessage = {
+                                content: (lastMsgDraft.content || retData.message.content || '').trim(),
                                 username: bot.uin == retData.message.senderId ? 'You' : retData.message.username,
                                 timestamp: formatDate('hh:mm', new Date(retData.message.time)),
-                            })
+                                userId: retData.message.senderId,
+                            }
                             lastMessageTime = retData.message.time
                         }
                     } catch (e) {
                         errorHandler(e, true)
+                    }
+                }
+                if (first_loop && lastMessage && lastMessageTime > 0 && !updatedRoomPreview) {
+                    const roomNow = await storage.getRoom(roomId)
+                    if (roomNow && roomNow.utime < lastMessageTime) {
+                        roomNow.lastMessage = lastMessage
+                        roomNow.utime = lastMessageTime
+                        ui.updateRoom(roomNow)
+                        await storage.updateRoom(roomId, {
+                            utime: roomNow.utime,
+                            lastMessage: roomNow.lastMessage,
+                        })
+                        updatedRoomPreview = true
                     }
                 }
                 first_loop = false
@@ -2647,19 +2721,23 @@ const adapter: OicqAdapter = {
                     done = true
                     break
                 }
-                messageId = newMsgs[0]._id as string
+                const nextId = newMsgs[0]._id as string
+                if (!nextId || nextId === messageId) {
+                    done = true
+                    break
+                }
+                messageId = nextId
                 if (await storage.getMessage(roomId, messageId)) {
                     done = true
                     break
                 }
                 if (limit && messages.length > limit) break
-                await sleep(100)
+                await sleep(30)
             }
             // 私聊消息去重
             let messagesLength = messages.length
             if (roomId > 0) {
                 for (let i = 0; i < messagesLength; i++) {
-                    //if (messages[i].senderId != bot.uin) continue
                     try {
                         let messageIdBuf = Buffer.from(messages[i]._id as string, 'base64')
                         if (messageIdBuf.length != 17) continue
@@ -2692,14 +2770,16 @@ const adapter: OicqAdapter = {
         if (roomId === ui.getSelectedRoomId())
             storage.fetchMessages(roomId, {}, currentLoadedMessagesCount + 20).then(ui.setMessages)
         if (done) {
-            ui.messageSuccess(`${room.roomName}(${Math.abs(roomId)}) 已拉取 ${messages.length} 条消息`)
+            ui.messageSuccess(`${room?.roomName || roomId}(${Math.abs(roomId)}) 已拉取 ${messages.length} 条消息`)
             ui.clearHistoryCount()
         } else {
-            ui.message(`${room.roomName}(${Math.abs(roomId)}) 后台拉取中，已拉取 ${messages.length} 条消息`)
+            ui.message(`${room?.roomName || roomId}(${Math.abs(roomId)}) 后台拉取中，已拉取 ${messages.length} 条消息`)
             {
-                const { messages } = await fetchLoop()
-                await storage.addMessages(roomId, messages)
-                ui.messageSuccess(`${room.roomName}(${Math.abs(roomId)}) 已拉取 ${messages.length} 条消息`)
+                const { messages: restMessages } = await fetchLoop()
+                await storage.addMessages(roomId, restMessages)
+                ui.messageSuccess(
+                    `${room?.roomName || roomId}(${Math.abs(roomId)}) 已拉取 ${messages.length + restMessages.length} 条消息`,
+                )
                 ui.clearHistoryCount()
             }
         }
@@ -2720,7 +2800,7 @@ const adapter: OicqAdapter = {
                 })
                 const blob = await bot.sendOidb('OidbSvc.0x88d_0', body)
                 const o = pb.decode(blob)[4][1][3]
-                const unread = parseInt(o[22]) - parseInt(o[53])
+                const unread = Math.max(0, parseInt(o[22]) - parseInt(o[53]))
                 await storage.updateRoom(roomId, { unreadCount: unread })
                 unreadUpdated = true
             } catch (e) {
@@ -2732,7 +2812,7 @@ const adapter: OicqAdapter = {
         if (!messages.length && !unreadUpdated) return
         room = await storage.getRoom(roomId)
         if (!room) return
-        if (!messages.length || room.utime >= lastMessageTime) {
+        if (!lastMessage || room.utime >= lastMessageTime) {
             if (unreadUpdated) ui.updateRoom(room)
             return
         }
@@ -2758,6 +2838,7 @@ const adapter: OicqAdapter = {
                 const blob = await bot.sendOidb('OidbSvc.0x88d_0', body)
                 let gInfos = pb.decode(blob)[4][1]
                 const ret = []
+                if (!gInfos) return ret
                 if (!Array.isArray(gInfos)) gInfos = [gInfos]
                 for (const gInfo of gInfos) {
                     const gid = gInfo[1]
@@ -2766,7 +2847,7 @@ const adapter: OicqAdapter = {
                     ret.push({
                         groupId: gid,
                         lastSeq: parseInt(o[22]),
-                        unread: parseInt(o[22]) - parseInt(o[53]),
+                        unread: Math.max(0, parseInt(o[22]) - parseInt(o[53])),
                     })
                 }
                 return ret
@@ -2778,59 +2859,77 @@ const adapter: OicqAdapter = {
         const rooms = await storage.getAllRooms()
         const msgIds2Fetch: { id: string; roomId: number; unread?: number }[] = []
         isAutoFetching = true
-        // 先私聊后群聊
-        const now = Date.now() - 3000
-        const dmRooms = rooms
-            .filter((e) => e.roomId > 0 && now - e.utime <= 1000 * 60 * 60 * 24 * 7)
-            .map((e) => e.roomId)
-        for (const roomId of dmRooms) {
-            const buffer = Buffer.alloc(17)
-            const uin = roomId
-            buffer.writeUInt32BE(uin, 0)
-            buffer.writeUInt32BE(Math.floor(now / 1000), 12)
-            msgIds2Fetch.push({
-                id: buffer.toString('base64'),
-                roomId,
-            })
-        }
-        const gRooms = rooms
-            .filter((e) => e.roomId < 0 && now - e.utime <= 1000 * 60 * 60 * 24 * 7)
-            .map((e) => -e.roomId)
-        // 每次取30个群的seq信息
-        for (let i = 0; i < gRooms.length; i += 30) {
-            const seqInfos = await getSeqInfos(gRooms.slice(i, i + 30))
-            for (const j of seqInfos) {
-                const buffer = Buffer.alloc(21)
-                buffer.writeUInt32BE(j.groupId, 0)
-                buffer.writeUInt32BE(j.lastSeq, 8)
+        try {
+            const now = Date.now()
+            const dmRooms = rooms
+                .filter((e) => e.roomId > 0 && now - e.utime <= 1000 * 60 * 60 * 24 * 7)
+                .map((e) => e.roomId)
+            const anchorSec = Math.floor(now / 1000) + 5
+            for (const roomId of dmRooms) {
+                const buffer = Buffer.alloc(17)
+                buffer.writeUInt32BE(roomId >>> 0, 0)
+                buffer.writeUInt32BE(anchorSec >>> 0, 12)
                 msgIds2Fetch.push({
                     id: buffer.toString('base64'),
-                    roomId: -j.groupId,
-                    unread: j.unread,
+                    roomId,
                 })
             }
-            await sleep(50)
-        }
-        for (const i of msgIds2Fetch) {
-            await adapter.fetchHistory(i.id, i.roomId)
-            if (i.unread) {
-                try {
-                    const room = await storage.getRoom(i.roomId)
-                    const unread_change_local = room.unreadCount - rooms.find((e) => e.roomId === i.roomId).unreadCount
-                    if (unread_change_local >= 0) {
-                        room.unreadCount = i.unread + unread_change_local
-                        ui.updateRoom(room)
-                        storage.updateRoom(i.roomId, room)
+            const gRooms = rooms
+                .filter((e) => e.roomId < 0 && now - e.utime <= 1000 * 60 * 60 * 24 * 7)
+                .map((e) => -e.roomId)
+            // 每次取30个群的seq信息
+            for (let i = 0; i < gRooms.length; i += 30) {
+                const seqInfos = await getSeqInfos(gRooms.slice(i, i + 30))
+                for (const j of seqInfos) {
+                    const groupRoomId = -j.groupId
+                    const recent = (await storage.fetchMessages(groupRoomId, {}, 5)) || []
+                    let localSeq: number | null = null
+                    for (const m of recent) {
+                        const parsed = decodeMessageId(m._id)
+                        if (parsed?.type === 'group' && parsed.messageSeq > 0) {
+                            if (localSeq === null || parsed.messageSeq > localSeq) localSeq = parsed.messageSeq
+                        }
                     }
-                } catch (e) {
-                    errorHandler(e, true)
+                    if (localSeq !== null && j.lastSeq > 0 && localSeq >= j.lastSeq) {
+                        continue
+                    }
+                    const buffer = Buffer.alloc(21)
+                    buffer.writeUInt32BE(j.groupId >>> 0, 0)
+                    buffer.writeUInt32BE(j.lastSeq >>> 0, 8)
+                    msgIds2Fetch.push({
+                        id: buffer.toString('base64'),
+                        roomId: groupRoomId,
+                        unread: j.unread,
+                    })
                 }
+                if (i + 30 < gRooms.length) await sleep(30)
             }
-            await sleep(100)
+            for (const i of msgIds2Fetch) {
+                await adapter.fetchHistory(i.id, i.roomId)
+                if (i.unread !== undefined) {
+                    try {
+                        const room = await storage.getRoom(i.roomId)
+                        if (room) {
+                            const unread_change_local =
+                                room.unreadCount - (rooms.find((e) => e.roomId === i.roomId)?.unreadCount ?? 0)
+                            const nextUnread = Math.max(0, i.unread + Math.max(0, unread_change_local))
+                            if (room.unreadCount !== nextUnread) {
+                                room.unreadCount = nextUnread
+                                ui.updateRoom(room)
+                                storage.updateRoom(i.roomId, room)
+                            }
+                        }
+                    } catch (e) {
+                        errorHandler(e, true)
+                    }
+                }
+                await sleep(30)
+            }
+            ui.messageSuccess('历史消息获取完成')
+            console.log('历史消息获取完成')
+        } finally {
+            isAutoFetching = false
         }
-        isAutoFetching = false
-        ui.messageSuccess('历史消息获取完成')
-        console.log('历史消息获取完成')
     },
 
     async getRoamingStamp(no_cache?: boolean): Promise<RoamingStamp[]> {

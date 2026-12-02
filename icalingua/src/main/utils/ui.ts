@@ -239,6 +239,15 @@ const ui = {
     clearHistoryCount() {
         sendToMainWindow('clearHistoryCount')
     },
+    updateHistoryProgress(payload: {
+        active: boolean
+        text: string
+        count?: number
+        canStop?: boolean
+        roomId?: number
+    }) {
+        sendToMainWindow('historyProgress', payload)
+    },
     stopGettingHistory() {
         sendToMainWindow('stopGettingHistory')
     },

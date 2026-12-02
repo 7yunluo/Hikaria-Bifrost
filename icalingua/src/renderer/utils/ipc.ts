@@ -185,8 +185,8 @@ const ipc = {
     gotoMessage(roomId: number, messageId: string) {
         ipcRenderer.send('gotoMessage', roomId, messageId)
     },
-    stopFetchMessage() {
-        ipcRenderer.send('stopFetchMessage')
+    stopFetchMessage(roomId?: number) {
+        ipcRenderer.send('stopFetchMessage', roomId)
     },
     setSelectedRoom(roomId: number, name: string) {
         ipcRenderer.send('setSelectedRoom', roomId, name)
