@@ -260,39 +260,21 @@ const isRetryableHttpError = (err: any): boolean => {
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
-export async function uploadGroupFileViaHighwayHttp(params: {
-    bot: any
-    filePath: string
-    size: number
-    md5: Buffer
-    ext: Uint8Array | Buffer
-    chunkSize?: number
-    onProgress?: (percentage: string) => void
-    httpPost?: HighwayHttpPost
-    sleepFn?: (ms: number) => Promise<void>
-}): Promise<void> {
-    const {
-        bot,
-        filePath,
-        size,
-        md5,
-        ext,
-        chunkSize = 512 * 1024,
-        onProgress,
-        httpPost = defaultHttpPost,
-        sleepFn = defaultSleep,
-    } = params
-    const { ip, port, ticket } = await ensureHighwayChannel(bot)
-    const host = ip.includes(':') ? `[${ip}]` : ip
-    const url = `http://${host}:${port}/cgi-bin/httpconn?htcmd=0x6FF0087&uin=${bot.uin}`
-    const subid = Number(bot?.apk?.subid ?? 537067735)
-    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
-    const handle = await fs.promises.open(filePath, 'r')
-    let seq = 1
-    let offset = 0
-    try {
-        while (offset < size) {
-            const len = Math.min(chunkSize, size - offset)
+type HighwayChunkReader = {
+    readChunk: (offset: number, len: number) => Promise<Buffer>
+    close: () => Promise<void>
+}
+
+const openHighwayChunkReader = async (source: string | Buffer): Promise<HighwayChunkReader> => {
+    if (Buffer.isBuffer(source)) {
+        return {
+            readChunk: async (offset, len) => source.subarray(offset, offset + len),
+            close: async () => {},
+        }
+    }
+    const handle = await fs.promises.open(source, 'r')
+    return {
+        readChunk: async (offset, len) => {
             const chunk = Buffer.allocUnsafe(len)
             let totalRead = 0
             while (totalRead < len) {
@@ -302,11 +284,55 @@ export async function uploadGroupFileViaHighwayHttp(params: {
                 }
                 totalRead += bytesRead
             }
+            return chunk
+        },
+        close: () => handle.close().catch(() => {}),
+    }
+}
+
+export async function uploadViaHighwayHttp(params: {
+    bot: any
+    cmd: number
+    source: string | Buffer
+    size: number
+    md5: Buffer
+    ext: Uint8Array | Buffer
+    chunkSize?: number
+    allowQuickFinish?: boolean
+    onProgress?: (percentage: string) => void
+    httpPost?: HighwayHttpPost
+    sleepFn?: (ms: number) => Promise<void>
+}): Promise<void> {
+    const {
+        bot,
+        cmd,
+        source,
+        size,
+        md5,
+        ext,
+        chunkSize = 512 * 1024,
+        allowQuickFinish = cmd === 71,
+        onProgress,
+        httpPost = defaultHttpPost,
+        sleepFn = defaultSleep,
+    } = params
+    const { ip, port, ticket } = await ensureHighwayChannel(bot)
+    const host = ip.includes(':') ? `[${ip}]` : ip
+    const url = `http://${host}:${port}/cgi-bin/httpconn?htcmd=0x6FF0087&uin=${bot.uin}`
+    const subid = Number(bot?.apk?.subid ?? 537067735)
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
+    const reader = await openHighwayChunkReader(source)
+    let seq = 1
+    let offset = 0
+    try {
+        while (offset < size) {
+            const len = Math.min(chunkSize, size - offset)
+            const chunk = await reader.readChunk(offset, len)
             const frame = buildHighwayFrame({
                 uin: Number(bot.uin),
                 subid,
                 seq: seq++,
-                cmd: 71,
+                cmd,
                 size,
                 offset,
                 chunk,
@@ -335,19 +361,19 @@ export async function uploadGroupFileViaHighwayHttp(params: {
                 throw new GfsUploadError(rspCode, `highway http upload failed (code: ${rspCode})`)
             }
             offset += len
-            if (rsp?.[7]?.toBuffer?.()?.length > 0) {
+            if (allowQuickFinish && rsp?.[7]?.toBuffer?.()?.length > 0) {
                 onProgress?.('100.00')
                 return
             }
             onProgress?.(((offset / size) * 100).toFixed(2))
         }
     } finally {
-        await handle.close().catch(() => {})
+        await reader.close()
         agent.destroy()
     }
 }
 
-export async function uploadGroupFileViaHighwayTcp(params: {
+export async function uploadGroupFileViaHighwayHttp(params: {
     bot: any
     filePath: string
     size: number
@@ -355,11 +381,42 @@ export async function uploadGroupFileViaHighwayTcp(params: {
     ext: Uint8Array | Buffer
     chunkSize?: number
     onProgress?: (percentage: string) => void
+    httpPost?: HighwayHttpPost
+    sleepFn?: (ms: number) => Promise<void>
 }): Promise<void> {
-    const { bot, filePath, size, md5, ext, chunkSize = 256 * 1024, onProgress } = params
+    return uploadViaHighwayHttp({
+        ...params,
+        cmd: 71,
+        source: params.filePath,
+        allowQuickFinish: true,
+    })
+}
+
+export async function uploadViaHighwayTcp(params: {
+    bot: any
+    cmd: number
+    source: string | Buffer
+    size: number
+    md5: Buffer
+    ext: Uint8Array | Buffer
+    chunkSize?: number
+    allowQuickFinish?: boolean
+    onProgress?: (percentage: string) => void
+}): Promise<void> {
+    const {
+        bot,
+        cmd,
+        source,
+        size,
+        md5,
+        ext,
+        chunkSize = 256 * 1024,
+        allowQuickFinish = cmd === 71,
+        onProgress,
+    } = params
     const { ip, port, ticket } = await ensureHighwayChannel(bot)
     const subid = Number(bot?.apk?.subid ?? 537067735)
-    const handle = await fs.promises.open(filePath, 'r')
+    const reader = await openHighwayChunkReader(source)
     let seq = crypto.randomBytes(2).readUInt16BE()
 
     try {
@@ -434,25 +491,12 @@ export async function uploadGroupFileViaHighwayTcp(params: {
                 try {
                     while (chunkOffset < size && !settled) {
                         const len = Math.min(chunkSize, size - chunkOffset)
-                        const chunk = Buffer.allocUnsafe(len)
-                        let totalRead = 0
-                        while (totalRead < len) {
-                            const { bytesRead } = await handle.read(
-                                chunk,
-                                totalRead,
-                                len - totalRead,
-                                chunkOffset + totalRead,
-                            )
-                            if (!bytesRead) {
-                                throw new GfsUploadError(-1, '待上传文件读取提前结束')
-                            }
-                            totalRead += bytesRead
-                        }
+                        const chunk = await reader.readChunk(chunkOffset, len)
                         const frame = buildHighwayFrame({
                             uin: Number(bot.uin),
                             subid,
                             seq: seq++,
-                            cmd: 71,
+                            cmd,
                             size,
                             offset: chunkOffset,
                             chunk,
@@ -479,7 +523,7 @@ export async function uploadGroupFileViaHighwayTcp(params: {
                             throw new GfsUploadError(rspCode, `highway tcp upload failed (code: ${rspCode})`)
                         }
                         chunkOffset += len
-                        if (rsp?.[7]?.toBuffer?.()?.length > 0) {
+                        if (allowQuickFinish && rsp?.[7]?.toBuffer?.()?.length > 0) {
                             onProgress?.('100.00')
                             finish()
                             return
@@ -495,8 +539,54 @@ export async function uploadGroupFileViaHighwayTcp(params: {
             })
         })
     } finally {
-        await handle.close().catch(() => {})
+        await reader.close()
     }
+}
+
+export async function uploadViaHighwayReliable(params: {
+    bot: any
+    cmd: number
+    source: string | Buffer
+    size: number
+    md5: Buffer
+    ext: Uint8Array | Buffer
+    chunkSize?: number
+    allowQuickFinish?: boolean
+    onProgress?: (percentage: string) => void
+    httpPost?: HighwayHttpPost
+    sleepFn?: (ms: number) => Promise<void>
+}): Promise<'http' | 'tcp'> {
+    try {
+        await uploadViaHighwayHttp(params)
+        return 'http'
+    } catch (httpErr) {
+        if (httpErr instanceof GfsUploadError && httpErr.code !== -1) {
+            throw httpErr
+        }
+        console.warn('[highway] http upload failed, falling back to tcp:', {
+            cmd: params.cmd,
+            error: httpErr instanceof Error ? httpErr.message : String(httpErr),
+        })
+        await uploadViaHighwayTcp(params)
+        return 'tcp'
+    }
+}
+
+export async function uploadGroupFileViaHighwayTcp(params: {
+    bot: any
+    filePath: string
+    size: number
+    md5: Buffer
+    ext: Uint8Array | Buffer
+    chunkSize?: number
+    onProgress?: (percentage: string) => void
+}): Promise<void> {
+    return uploadViaHighwayTcp({
+        ...params,
+        cmd: 71,
+        source: params.filePath,
+        allowQuickFinish: true,
+    })
 }
 
 export interface GfsUploadDeps {

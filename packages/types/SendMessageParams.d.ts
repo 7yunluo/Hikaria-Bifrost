@@ -22,6 +22,11 @@ type SendMessageParams = {
         type: string
         path: string
         size: number
+        name?: string
+        asVideo?: boolean
+        width?: number
+        height?: number
+        duration?: number
     }
     replyMessage?: any
     room?: Room

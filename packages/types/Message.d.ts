@@ -14,6 +14,7 @@ interface MessageFile {
     isFace?: boolean // 或者说是 sticker
     height?: number
     width?: number
+    duration?: number
 }
 
 export interface MessageButton {
