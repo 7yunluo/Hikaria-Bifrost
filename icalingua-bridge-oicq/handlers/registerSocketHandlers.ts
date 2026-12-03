@@ -17,7 +17,7 @@ import type oicqAdapter from '../adapters/oicqAdapter'
 import gfsTokenManager from '../utils/gfsTokenManager'
 import sendImgTokenManager from '../utils/sendImgTokenManager'
 import { getStickerSyncManager } from '../utils/stickerSyncManager'
-import { config } from '../providers/configManager'
+import { config, userConfig } from '../providers/configManager'
 import {
     acquireUploadedFile,
     deleteUploadedFile,
@@ -423,6 +423,11 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
     socket.on('setFriendRemark', adapter.setFriendRemark)
     socket.on('makeForward', adapter.makeForward)
     socket.on('login', adapter.createBot)
+    socket.on('getAccountConfig', (resolve?: (account: Record<string, unknown>) => void) => {
+        if (typeof resolve !== 'function') return
+        const { password: _password, ...sanitized } = (userConfig.account || {}) as Record<string, unknown>
+        resolve({ ...sanitized, password: '' })
+    })
     socket.on('submitSmsCode', adapter.submitSmsCode)
     socket.on('randomDevice', adapter.randomDevice)
     socket.on('requestToken', (cb) => cb(sendImgTokenManager.create()))
