@@ -1,3 +1,4 @@
+import '../utils/oicqProtocolPatches'
 import type {
     FlashTransferProtocolClient,
     FlashTransferRequest,
@@ -99,8 +100,9 @@ import { convertLegacyIcalinguaAt, decodeIcalinguaAtName, findIcalinguaAtMarkup 
 import ChatGroup from '@icalingua/types/ChatGroup'
 import SpecialFeature from '@icalingua/types/SpecialFeature'
 import formatDuration from '../utils/formatDuration'
-import { deleteUploadedFile, getUploadedFilePath, getUploadedFileName } from '../utils/uploadFileManager'
+import { acquireUploadedFile, releaseUploadedFile } from '../utils/uploadFileManager'
 import { uploadGroupFileReliable } from '../utils/gfsUpload'
+import { NTVideoSceneUnavailableError, uploadNTVideo } from '../utils/ntVideoUpload'
 import { cleanProfileText } from '../utils/cleanProfileText'
 import { inferNotifyMode, normalizeNotifyMode, notifyModeToPriority, priorityToNotifyMode } from '../utils/notifyMode'
 import { encodeAudioBufferToSilk } from '../utils/silkEncode'
@@ -544,28 +546,34 @@ const eventHandlers = {
             room.priority = groupId ? 2 : 4
         }
 
+        const isSystemNotice = message.system === true
+
         //可能要发通知，所以由客户端来决定
-        let image
-        if (message.file && message.file.type.startsWith('image/')) image = message.file.url
-        broadcast('notify', {
-            priority: room.priority,
-            notifyMode: inferNotifyMode(room),
-            roomId,
-            at,
-            isSelfMsg,
-            image,
-            data: {
-                title: room.roomName,
-                body: (groupId ? senderName + ': ' : '') + lastMessage.content,
-                hasReply: true,
-                replyPlaceholder: 'Reply to ' + room.roomName,
-            },
-        })
+        if (!isSystemNotice) {
+            let image
+            if (message.file && message.file.type.startsWith('image/')) image = message.file.url
+            broadcast('notify', {
+                priority: room.priority,
+                notifyMode: inferNotifyMode(room),
+                roomId,
+                at,
+                isSelfMsg,
+                image,
+                data: {
+                    title: room.roomName,
+                    body: (groupId ? senderName + ': ' : '') + lastMessage.content,
+                    hasReply: true,
+                    replyPlaceholder: 'Reply to ' + room.roomName,
+                },
+            })
+        }
 
         if (isSelfMsg) {
             room.unreadCount = 0
             room.at = false
-        } else room.unreadCount++
+        } else if (!isSystemNotice) {
+            room.unreadCount++
+        }
         if (!room.at) room.atMessageId = null
         // 加上同一秒收到消息的id，防止消息乱序
         room.utime = data.time * 1000 + lastReceivedMessageInfo.id
@@ -1869,83 +1877,122 @@ const adapter = {
         if (!room) room = await storage.getRoom(roomId)
         if (!roomId) roomId = room.roomId
         if (file && ((file.type && !file.type.includes('image') && !file.type.startsWith('audio')) || !file.type)) {
-            const filePath = getUploadedFilePath(file.path)
-            const fileName = getUploadedFileName(file.path)
-            if (!filePath || !fileName) {
+            const acquired = acquireUploadedFile(file.path)
+            if (!acquired) {
                 const errMsg = '文件上传失败：找不到已上传的文件'
                 clients.messageError(errMsg)
                 clients.sendMessageFailed({ roomId, fileHash: file.path, error: errMsg })
                 clients.closeLoading()
                 return
             }
-            //群文件
-            if (roomId > 0) {
-                bot.sendFile(roomId, filePath, fileName)
-                    .then(async (data) => {
-                        if (data.error) {
-                            clients.notifyError({ title: '文件上传失败', message: data.error.message })
-                            clients.sendMessageFailed({
-                                roomId,
-                                fileHash: file.path,
-                                error: data.error.message || '文件上传失败',
-                            })
-                            clients.closeLoading()
-                            return
-                        }
-                        clients.messageSuccess('文件上传成功')
-                        if (!recentPrivateMessageDeduplicator.claim(data.data.message_id)) return
-                        const message: Message = {
-                            _id: data.data.message_id,
-                            senderId: bot.uin,
-                            username: 'You',
-                            content,
-                            timestamp: formatDate('hh:mm:ss'),
-                            date: formatDate('yyyy/MM/dd'),
-                            files: [],
-                        }
-                        message.file = {
-                            type: file.type,
-                            size: file.size,
-                            url: '',
-                            name: fileName,
-                        }
-                        message.files.push(message.file)
-                        const parsed = Buffer.from(data.data.message_id, 'base64')
-                        const _time = parsed.readUInt32BE(12)
-                        if (_time !== lastReceivedMessageInfo.timestamp) {
-                            lastReceivedMessageInfo.timestamp = _time
-                            lastReceivedMessageInfo.id = 0
-                        }
-                        message.time = _time * 1000 + lastReceivedMessageInfo.id
-                        message.timestamp = formatDate('hh:mm:ss', new Date(_time * 1000))
-                        lastReceivedMessageInfo.id++
-                        clients.addMessage(roomId, message)
-                        storage.addMessage(roomId, message)
-                    })
-                    .catch((e) => {
-                        console.error(e)
-                        const errMsg = e?.code !== undefined ? `${e.message}(${e.code})` : String(e?.message || e)
-                        clients.messageError(errMsg)
-                        clients.sendMessageFailed({ roomId, fileHash: file.path, error: errMsg })
-                    })
-                    .finally(() => {
-                        clients.closeLoading()
-                        deleteUploadedFile(file.path)
-                    })
-            } else {
-                uploadGroupFileReliable(bot, -roomId, filePath, '/', fileName)
-                    .catch((e) => {
-                        console.error(e)
-                        const errMsg = e?.code !== undefined ? `${e.message}(${e.code})` : String(e?.message || e)
-                        clients.messageError(errMsg)
-                        clients.sendMessageFailed({ roomId, fileHash: file.path, error: errMsg })
-                    })
-                    .finally(() => {
-                        clients.closeLoading()
-                        deleteUploadedFile(file.path)
-                    })
+            const filePath = acquired.filePath
+            const fileName = file.name || acquired.fileName
+            const wantsNativeVideo = Boolean(file.asVideo && file.type?.toLowerCase().startsWith('video/'))
+
+            const sendAsFile = async () => {
+                if (roomId > 0) {
+                    const data = await bot.sendFile(roomId, filePath, fileName)
+                    if (data.error) {
+                        clients.notifyError({ title: '文件上传失败', message: data.error.message })
+                        clients.sendMessageFailed({
+                            roomId,
+                            fileHash: file.path,
+                            error: data.error.message || '文件上传失败',
+                        })
+                        return
+                    }
+                    clients.messageSuccess('文件上传成功')
+                    if (!recentPrivateMessageDeduplicator.claim(data.data.message_id)) return
+                    const message: Message = {
+                        _id: data.data.message_id,
+                        senderId: bot.uin,
+                        username: 'You',
+                        content,
+                        timestamp: formatDate('hh:mm:ss'),
+                        date: formatDate('yyyy/MM/dd'),
+                        files: [],
+                    }
+                    message.file = {
+                        type: file.type,
+                        size: file.size,
+                        url: '',
+                        name: fileName,
+                    }
+                    message.files.push(message.file)
+                    const parsed = Buffer.from(data.data.message_id, 'base64')
+                    const _time = parsed.readUInt32BE(12)
+                    if (_time !== lastReceivedMessageInfo.timestamp) {
+                        lastReceivedMessageInfo.timestamp = _time
+                        lastReceivedMessageInfo.id = 0
+                    }
+                    message.time = _time * 1000 + lastReceivedMessageInfo.id
+                    message.timestamp = formatDate('hh:mm:ss', new Date(_time * 1000))
+                    lastReceivedMessageInfo.id++
+                    clients.addMessage(roomId, message)
+                    storage.addMessage(roomId, message)
+                } else {
+                    await uploadGroupFileReliable(bot, -roomId, filePath, '/', fileName)
+                }
             }
-            clients.message('文件上传中')
+
+            void (async () => {
+                try {
+                    if (wantsNativeVideo && bot?.config?.useNT !== false) {
+                        try {
+                            const uploaded = await uploadNTVideo(bot, {
+                                filePath,
+                                fileHash: file.path,
+                                roomId,
+                                hints: {
+                                    width: file.width,
+                                    height: file.height,
+                                    duration: file.duration,
+                                },
+                            })
+                            const videoElem: any = {
+                                type: 'video',
+                                data: {
+                                    file: 'protobuf://' + uploaded.msgInfoBuf.toString('base64'),
+                                    url: uploaded.playUrl || '',
+                                    ntMsgInfo: uploaded.msgInfoBuf,
+                                    width: uploaded.width,
+                                    height: uploaded.height,
+                                    duration: uploaded.durationSec,
+                                    size: uploaded.size,
+                                    name: fileName,
+                                },
+                            }
+                            const res =
+                                roomId > 0
+                                    ? await bot.sendPrivateMsg(roomId, [videoElem] as any, true)
+                                    : await bot.sendGroupMsg(-roomId, [videoElem] as any, true)
+                            if (res?.error) {
+                                const errMsg = res.error.message || '视频发送失败'
+                                clients.notifyError({ title: '视频发送失败', message: errMsg })
+                                clients.sendMessageFailed({ roomId, fileHash: file.path, error: errMsg })
+                            } else {
+                                clients.messageSuccess('视频发送成功')
+                            }
+                            return
+                        } catch (videoErr) {
+                            if (!(videoErr instanceof NTVideoSceneUnavailableError)) {
+                                throw videoErr
+                            }
+                            console.warn('[ntVideoUpload] fallback to file transfer:', videoErr.message)
+                        }
+                    }
+                    await sendAsFile()
+                } catch (e: any) {
+                    console.error(e)
+                    const errMsg = e?.code !== undefined ? `${e.message}(${e.code})` : String(e?.message || e)
+                    clients.messageError(errMsg)
+                    clients.sendMessageFailed({ roomId, fileHash: file.path, error: errMsg })
+                } finally {
+                    clients.closeLoading()
+                    releaseUploadedFile(file.path)
+                }
+            })()
+            clients.message(wantsNativeVideo && bot?.config?.useNT !== false ? '视频发送中' : '文件上传中')
             return
         }
 

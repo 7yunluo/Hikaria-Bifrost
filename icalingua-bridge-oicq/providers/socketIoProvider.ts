@@ -75,6 +75,8 @@ export const init = (adapter: typeof oicqAdapter) => {
                                 notifyMode: true,
                                 historySyncProgress: true,
                                 syncNotificationSettings: adapter.supportsNotificationSync === true,
+                                nativeVideoSend: true,
+                                uploadCache: true,
                             })
                             socket.emit('dbUpgradeProgress', latestDatabaseUpgradeProgress)
                             if (adapter.loggedIn) {

@@ -11,6 +11,7 @@ import formatDate from './formatDate'
 import { ImgPttElemPlus, MessageElemPlus } from '../types/MessageElemPlus'
 import sleep from './sleep'
 import { encodeIcalinguaAt } from './icalinguaAt'
+import { decodeNTVideoMsgInfoMeta } from './ntVideoUpload'
 
 type LastMessageLike = {
     content?: string
@@ -259,6 +260,18 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                         }
                         message.files.push(message.file)
                         break
+                    case 'file_receipt' as any: {
+                        const data = (m as any).data || {}
+                        const noticeText = String(data.text || '对方已成功接收文件')
+                        message.system = true
+                        message.username = ''
+                        message.content = noticeText
+                        message.file = undefined
+                        message.files = []
+                        lastMessage.content = noticeText
+                        lastMessage.username = ''
+                        break
+                    }
                     case 'file':
                         lastMessage.content += '[File]' + (m.data.name || (m.data as any).file)
                         message.content += m.data.name || (m.data as any).file
@@ -620,16 +633,34 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                             }
                         }
                         break
-                    case 'video':
+                    case 'video': {
                         message.content = ''
                         lastMessage.content = `[Video]`
+                        const videoData = m.data as any
+                        const decodedMeta = decodeNTVideoMsgInfoMeta(
+                            typeof videoData.file === 'string' ? videoData.file : undefined,
+                        )
+                        const width = Number(videoData.width || decodedMeta?.width || 0) || undefined
+                        const height = Number(videoData.height || decodedMeta?.height || 0) || undefined
+                        const duration = Number(videoData.duration || decodedMeta?.duration || 0) || undefined
+                        const size = Number(videoData.size || decodedMeta?.size || 0) || undefined
+                        const name =
+                            typeof videoData.name === 'string' && videoData.name.trim()
+                                ? videoData.name.trim()
+                                : undefined
                         message.file = {
                             type: 'video/mp4',
-                            url: m.data.url || m.data.file,
-                            fid: m.data.file,
+                            url: videoData.url || videoData.file || '',
+                            fid: videoData.file,
+                            ...(size ? { size } : {}),
+                            ...(width ? { width } : {}),
+                            ...(height ? { height } : {}),
+                            ...(duration ? { duration } : {}),
+                            ...(name ? { name } : {}),
                         }
                         message.files.push(message.file)
                         break
+                    }
                     case 'record': {
                         lastMessage.content = '[Audio]'
                         const recordUrl = m.data.url
