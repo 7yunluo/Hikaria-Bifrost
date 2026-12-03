@@ -213,6 +213,14 @@ test('mergeLoginFormPreservingExisting keeps omitted optional fields for the sam
     assert.equal(explicitClear.signAPIAddress, '')
     assert.equal(explicitClear.signAPIKey, '')
 
+    // Different protocol does not inherit previous protocol's sign/APK settings when omitted
+    const switchedProtocol = mergeLoginFormPreservingExisting({ ...incomingFromThinClient, protocol: 64 }, existing)
+    assert.equal(switchedProtocol.signAPIAddress, undefined)
+    assert.equal(switchedProtocol.signAPIKey, undefined)
+    assert.equal(switchedProtocol.forceAlgoT544, undefined)
+    assert.equal(switchedProtocol.apkInfo, undefined)
+    assert.equal(switchedProtocol.rdsHost, 'redis://localhost')
+
     // Different account does not inherit previous account's advanced fields
     const otherAccount = mergeLoginFormPreservingExisting({ ...incomingFromThinClient, username: 123456 }, existing)
     assert.equal(otherAccount.signAPIAddress, undefined)

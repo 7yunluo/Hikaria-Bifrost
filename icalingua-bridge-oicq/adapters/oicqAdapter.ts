@@ -2329,7 +2329,17 @@ const adapter = {
             const filepath = path.join(require.main ? require.main.path : process.cwd(), 'data', String(form.username))
             const devicepath = path.join(filepath, `device-${String(form.username)}.json`)
             if (!fs.existsSync(devicepath)) adapter.randomDevice(Number(form.username))
-            const apkInfo = form.apkInfo ? JSON.parse(form.apkInfo) : undefined
+            let apkInfo: Record<string, any> | undefined
+            if (Number(form.protocol) === -1 && form.apkInfo) {
+                try {
+                    apkInfo = JSON.parse(form.apkInfo)
+                } catch (err) {
+                    const msg = err instanceof Error ? err.message : String(err)
+                    broadcast('login-error', `自定义 APK Info JSON 格式错误: ${msg}`)
+                    loginError = true
+                    return
+                }
+            }
             if (apkInfo && apkInfo.sign) {
                 apkInfo.sign = Buffer.from(apkInfo.sign, 'hex')
             }
