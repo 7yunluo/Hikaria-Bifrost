@@ -42,7 +42,7 @@ export function shouldRecreateOicqBot(
     return currentConfigKey !== getOicqClientConfigKey(form)
 }
 
-const PRESERVED_OPTIONAL_LOGIN_FIELDS = [
+const GENERAL_OPTIONAL_LOGIN_FIELDS = [
     'autologin',
     'onlineStatus',
     'rdsHost',
@@ -50,19 +50,20 @@ const PRESERVED_OPTIONAL_LOGIN_FIELDS = [
     'sqlUsername',
     'sqlPassword',
     'sqlDatabase',
-    'signAPIAddress',
-    'signAPIKey',
-    'forceAlgoT544',
     'useNT',
     'forceWt',
-    'apkInfo',
 ] as const
+
+const PROTOCOL_SCOPED_LOGIN_FIELDS = ['signAPIAddress', 'signAPIKey', 'forceAlgoT544', 'apkInfo'] as const
 
 /**
  * Preserves optional or advanced `LoginForm` fields from `existing` when an
  * incoming login payload omits them (`undefined`) for the same account (or
- * before an account username is recorded). Explicitly provided values—including
- * empty strings or `false`—override `existing`.
+ * before an account username is recorded). Protocol-scoped fields (such as
+ * `signAPIAddress`) are only inherited when the target protocol matches
+ * `existing.protocol` so switching protocols never pairs a stale sign server
+ * with a different QQ version. Explicitly provided values—including empty
+ * strings or `false`—override `existing`.
  */
 export function mergeLoginFormPreservingExisting(incoming: LoginForm, existing?: Partial<LoginForm> | null): LoginForm {
     if (!existing) return { ...incoming }
@@ -75,9 +76,18 @@ export function mergeLoginFormPreservingExisting(incoming: LoginForm, existing?:
     }
 
     const merged: LoginForm = { ...incoming }
-    for (const field of PRESERVED_OPTIONAL_LOGIN_FIELDS) {
+    for (const field of GENERAL_OPTIONAL_LOGIN_FIELDS) {
         if (merged[field] === undefined && existing[field] !== undefined) {
             ;(merged as Record<string, unknown>)[field] = existing[field]
+        }
+    }
+
+    const sameProtocol = existing.protocol === undefined || Number(incoming.protocol) === Number(existing.protocol)
+    if (sameProtocol) {
+        for (const field of PROTOCOL_SCOPED_LOGIN_FIELDS) {
+            if (merged[field] === undefined && existing[field] !== undefined) {
+                ;(merged as Record<string, unknown>)[field] = existing[field]
+            }
         }
     }
     return merged
