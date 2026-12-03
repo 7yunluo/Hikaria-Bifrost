@@ -3,18 +3,41 @@ import fs from 'fs'
 import path from 'path'
 import os from 'os'
 
+const CHUNK_SIZE = 512 * 1024
+
 type UploadingFile = {
     fileName: string
     filePath: string
     size: number
     uploadedOffsets: Set<number>
-    fd: number
+    fd: number | null
     lastActivity: number
+    completed: boolean
+    verified: boolean
+    completedAt: number | null
+    activeRefs: number
+    deleteOnRelease: boolean
+    verifyPromise?: Promise<boolean>
 }
 
-type RequestUploadResponse = {
+export type RequestUploadResponse = {
     allSuccess: boolean
     uploaded: number[]
+    cached?: boolean
+}
+
+export type AcquiredUploadedFile = {
+    filePath: string
+    fileUri: string
+    fileName: string
+    size: number
+}
+
+export type UploadCacheOptions = {
+    maxBytes?: number
+    ttlMs?: number
+    maxEntries?: number
+    incompleteTimeoutMs?: number
 }
 
 const fileMap = new Map<string, UploadingFile>()
@@ -22,11 +45,47 @@ const fileMap = new Map<string, UploadingFile>()
 // 临时文件目录，可通过 setTempDir 配置
 let tempDir = path.join(os.tmpdir(), 'icalingua-uploads')
 
-// 超时时间：30 分钟
-const UPLOAD_TIMEOUT = 30 * 60 * 1000
+const DEFAULT_INCOMPLETE_TIMEOUT_MS = 30 * 60 * 1000
+const DEFAULT_COMPLETED_TTL_MS = 24 * 60 * 60 * 1000
+const DEFAULT_MAX_CACHE_BYTES = 512 * 1024 * 1024
+const DEFAULT_MAX_CACHE_ENTRIES = 128
+
+let incompleteTimeoutMs = DEFAULT_INCOMPLETE_TIMEOUT_MS
+let completedTtlMs = DEFAULT_COMPLETED_TTL_MS
+let maxCacheBytes = DEFAULT_MAX_CACHE_BYTES
+let maxCacheEntries = DEFAULT_MAX_CACHE_ENTRIES
 
 // 清理定时器
 let cleanupTimer: NodeJS.Timeout | null = null
+
+export const configureUploadCache = (opts: UploadCacheOptions) => {
+    if (typeof opts.maxBytes === 'number' && Number.isFinite(opts.maxBytes) && opts.maxBytes >= 0) {
+        maxCacheBytes = opts.maxBytes
+    }
+    if (typeof opts.ttlMs === 'number' && Number.isFinite(opts.ttlMs) && opts.ttlMs >= 0) {
+        completedTtlMs = opts.ttlMs
+    }
+    if (typeof opts.maxEntries === 'number' && Number.isFinite(opts.maxEntries) && opts.maxEntries >= 0) {
+        maxCacheEntries = opts.maxEntries
+    }
+    if (
+        typeof opts.incompleteTimeoutMs === 'number' &&
+        Number.isFinite(opts.incompleteTimeoutMs) &&
+        opts.incompleteTimeoutMs > 0
+    ) {
+        incompleteTimeoutMs = opts.incompleteTimeoutMs
+    }
+}
+
+export const resetUploadCacheForTest = () => {
+    for (const [hash, file] of fileMap.entries()) {
+        removeEntryAndFile(hash, file)
+    }
+    incompleteTimeoutMs = DEFAULT_INCOMPLETE_TIMEOUT_MS
+    completedTtlMs = DEFAULT_COMPLETED_TTL_MS
+    maxCacheBytes = DEFAULT_MAX_CACHE_BYTES
+    maxCacheEntries = DEFAULT_MAX_CACHE_ENTRIES
+}
 
 /**
  * 设置临时文件目录
@@ -50,6 +109,123 @@ const ensureTempDir = () => {
     }
 }
 
+const getTotalChunks = (size: number): number => {
+    if (size <= 0) return 0
+    return Math.ceil(size / CHUNK_SIZE)
+}
+
+const closeFdQuietly = (file: UploadingFile) => {
+    if (file.fd === null) return
+    try {
+        fs.closeSync(file.fd)
+    } catch {
+        // fd may already be closed
+    }
+    file.fd = null
+}
+
+const unlinkQuietly = (filePath: string) => {
+    try {
+        fs.unlinkSync(filePath)
+    } catch (e: any) {
+        if (e?.code !== 'ENOENT') {
+            console.error('Failed to delete uploaded file:', e)
+        }
+    }
+}
+
+const removeEntryAndFile = (hash: string, file: UploadingFile) => {
+    closeFdQuietly(file)
+    unlinkQuietly(file.filePath)
+    fileMap.delete(hash)
+}
+
+const touchEntry = (hash: string, file: UploadingFile, now = Date.now()) => {
+    file.lastActivity = now
+    if (fileMap.get(hash) === file) {
+        fileMap.delete(hash)
+        fileMap.set(hash, file)
+    }
+}
+
+const isDiskFileValid = (file: UploadingFile): boolean => {
+    try {
+        const stat = fs.statSync(file.filePath)
+        return stat.isFile() && stat.size === file.size
+    } catch {
+        return false
+    }
+}
+
+const computeFileSha256 = (filePath: string): Promise<string> =>
+    new Promise((resolve, reject) => {
+        const stream = fs.createReadStream(filePath)
+        const hashCompute = crypto.createHash('sha256')
+        stream.on('data', (chunk) => hashCompute.update(chunk))
+        stream.on('end', () => resolve(hashCompute.digest('hex')))
+        stream.on('error', reject)
+    })
+
+const verifyFileIntegrityOnce = (hash: string, file: UploadingFile): Promise<boolean> => {
+    if (file.verified) return Promise.resolve(true)
+    if (file.verifyPromise) return file.verifyPromise
+    file.verifyPromise = computeFileSha256(file.filePath)
+        .then((actualHash) => {
+            if (fileMap.get(hash) !== file) return false
+            if (actualHash === hash) {
+                file.verified = true
+                return true
+            }
+            file.verified = false
+            return false
+        })
+        .catch((e: any) => {
+            if (e?.code !== 'ENOENT' && fileMap.get(hash) === file) {
+                console.error('Failed to verify file:', e)
+            }
+            file.verified = false
+            return false
+        })
+        .finally(() => {
+            file.verifyPromise = undefined
+        })
+    return file.verifyPromise
+}
+
+export const evictCompletedCacheIfNeeded = (now = Date.now()) => {
+    for (const [hash, file] of Array.from(fileMap.entries())) {
+        if (!file.completed || file.activeRefs > 0) continue
+        if (!isDiskFileValid(file)) {
+            removeEntryAndFile(hash, file)
+            continue
+        }
+        if (file.completedAt !== null && now - file.completedAt > completedTtlMs) {
+            removeEntryAndFile(hash, file)
+        }
+    }
+
+    let totalBytes = 0
+    let completedCount = 0
+    for (const file of fileMap.values()) {
+        if (file.completed) {
+            totalBytes += file.size
+            completedCount += 1
+        }
+    }
+
+    if (totalBytes <= maxCacheBytes && completedCount <= maxCacheEntries) {
+        return
+    }
+
+    for (const [hash, file] of Array.from(fileMap.entries())) {
+        if (totalBytes <= maxCacheBytes && completedCount <= maxCacheEntries) break
+        if (!file.completed || file.activeRefs > 0) continue
+        removeEntryAndFile(hash, file)
+        totalBytes -= file.size
+        completedCount -= 1
+    }
+}
+
 /**
  * 启动时清理残留的临时文件
  */
@@ -59,40 +235,67 @@ export const cleanupOnStartup = () => {
         const files = fs.readdirSync(tempDir)
         for (const file of files) {
             if (file.startsWith('upload-')) {
-                const filePath = path.join(tempDir, file)
-                try {
-                    fs.unlinkSync(filePath)
-                } catch (e) {
-                    console.error('Failed to cleanup temp file:', filePath, e)
-                }
+                unlinkQuietly(path.join(tempDir, file))
             }
         }
     } catch (e) {
         console.error('Failed to cleanup temp directory:', e)
     }
 
-    // 启动定期清理
     if (!cleanupTimer) {
-        cleanupTimer = setInterval(cleanupStaleUploads, 5 * 60 * 1000) // 每 5 分钟检查一次
+        cleanupTimer = setInterval(cleanupStaleUploads, 5 * 60 * 1000)
+        cleanupTimer.unref?.()
     }
 }
 
 /**
- * 清理超时的上传
+ * 清理超时的未完成上传和过期缓存
  */
-const cleanupStaleUploads = () => {
-    const now = Date.now()
-    for (const [hash, file] of fileMap.entries()) {
-        if (now - file.lastActivity > UPLOAD_TIMEOUT) {
-            console.log('Cleaning up stale upload:', hash)
-            try {
-                fs.closeSync(file.fd)
-                fs.unlinkSync(file.filePath)
-            } catch (e) {
-                console.error('Failed to cleanup stale upload:', e)
+export const cleanupStaleUploads = (now = Date.now()) => {
+    for (const [hash, file] of Array.from(fileMap.entries())) {
+        if (file.activeRefs > 0) continue
+        if (!file.completed) {
+            if (now - file.lastActivity > incompleteTimeoutMs) {
+                console.log('Cleaning up stale incomplete upload:', hash)
+                removeEntryAndFile(hash, file)
             }
-            fileMap.delete(hash)
         }
+    }
+    evictCompletedCacheIfNeeded(now)
+}
+
+const createFreshUploadEntry = (fileName: string, hash: string, fileSize: number): RequestUploadResponse => {
+    const filePath = path.join(tempDir, `upload-${hash}`)
+    try {
+        const fd = fs.openSync(filePath, 'w+')
+        fs.ftruncateSync(fd, fileSize)
+
+        const entry: UploadingFile = {
+            fileName,
+            filePath,
+            size: fileSize,
+            uploadedOffsets: new Set(),
+            fd: fileSize === 0 ? null : fd,
+            lastActivity: Date.now(),
+            completed: fileSize === 0,
+            verified: false,
+            completedAt: fileSize === 0 ? Date.now() : null,
+            activeRefs: 0,
+            deleteOnRelease: false,
+        }
+        if (fileSize === 0) {
+            try {
+                fs.closeSync(fd)
+            } catch {
+                // ignore
+            }
+        }
+
+        fileMap.set(hash, entry)
+        return { allSuccess: false, uploaded: [] }
+    } catch (e) {
+        console.error('Failed to create temp file:', e)
+        return { allSuccess: false, uploaded: [] }
     }
 }
 
@@ -107,61 +310,73 @@ export const requestUpload = (
 ) => {
     ensureTempDir()
 
-    if (fileMap.has(hash)) {
-        const file = fileMap.get(hash)!
-        file.fileName = fileName
-        file.lastActivity = Date.now()
+    const existing = fileMap.get(hash)
+    if (existing) {
+        const diskValid = existing.size === fileSize && isDiskFileValid(existing)
+        if (!diskValid) {
+            if (existing.activeRefs === 0) {
+                removeEntryAndFile(hash, existing)
+                cb(createFreshUploadEntry(fileName, hash, fileSize))
+                return
+            }
+            cb({ allSuccess: false, uploaded: [] })
+            return
+        }
 
-        // 检查是否所有分片都已上传
-        const chunkSize = 512 * 1024
-        const totalChunks = Math.ceil(file.size / chunkSize)
-        const allUploaded = file.uploadedOffsets.size === totalChunks
+        const now = Date.now()
+        if (existing.completed && existing.completedAt !== null && now - existing.completedAt > completedTtlMs) {
+            if (existing.activeRefs === 0) {
+                removeEntryAndFile(hash, existing)
+                cb(createFreshUploadEntry(fileName, hash, fileSize))
+                return
+            }
+        }
 
-        if (allUploaded) {
-            // 验证文件完整性（流式计算 hash，避免一次性读入整个文件）
-            const stream = fs.createReadStream(file.filePath)
-            const hashCompute = crypto.createHash('sha256')
-            stream.on('data', (chunk) => hashCompute.update(chunk))
-            stream.on('end', () => {
-                const fileHash = hashCompute.digest('hex')
-                if (fileHash === hash) {
-                    cb({ allSuccess: true, uploaded: Array.from(file.uploadedOffsets) })
-                } else {
-                    cb({ allSuccess: false, uploaded: Array.from(file.uploadedOffsets) })
-                }
-            })
-            stream.on('error', (e) => {
-                console.error('Failed to verify file:', e)
-                cb({ allSuccess: false, uploaded: Array.from(file.uploadedOffsets) })
+        existing.fileName = fileName
+        touchEntry(hash, existing, now)
+
+        if (existing.completed && existing.verified) {
+            cb({
+                allSuccess: true,
+                uploaded: Array.from(existing.uploadedOffsets),
+                cached: true,
             })
             return
         }
 
-        cb({ allSuccess: false, uploaded: Array.from(file.uploadedOffsets) })
+        const totalChunks = getTotalChunks(existing.size)
+        const allUploaded = existing.uploadedOffsets.size === totalChunks
+
+        if (allUploaded) {
+            closeFdQuietly(existing)
+            existing.completed = true
+            existing.completedAt = existing.completedAt ?? now
+            void verifyFileIntegrityOnce(hash, existing).then((ok) => {
+                if (ok) {
+                    touchEntry(hash, existing)
+                    evictCompletedCacheIfNeeded()
+                    cb({
+                        allSuccess: true,
+                        uploaded: Array.from(existing.uploadedOffsets),
+                        cached: true,
+                    })
+                    return
+                }
+                if (fileMap.get(hash) === existing && existing.activeRefs === 0) {
+                    removeEntryAndFile(hash, existing)
+                    cb(createFreshUploadEntry(fileName, hash, fileSize))
+                    return
+                }
+                cb({ allSuccess: false, uploaded: Array.from(existing.uploadedOffsets) })
+            })
+            return
+        }
+
+        cb({ allSuccess: false, uploaded: Array.from(existing.uploadedOffsets) })
         return
     }
 
-    // 创建新的临时文件
-    const filePath = path.join(tempDir, `upload-${hash}`)
-    try {
-        // 创建指定大小的稀疏文件
-        const fd = fs.openSync(filePath, 'w+')
-        fs.ftruncateSync(fd, fileSize)
-
-        fileMap.set(hash, {
-            fileName,
-            filePath,
-            size: fileSize,
-            uploadedOffsets: new Set(),
-            fd,
-            lastActivity: Date.now(),
-        })
-
-        cb({ allSuccess: false, uploaded: [] })
-    } catch (e) {
-        console.error('Failed to create temp file:', e)
-        cb({ allSuccess: false, uploaded: [] })
-    }
+    cb(createFreshUploadEntry(fileName, hash, fileSize))
 }
 
 /**
@@ -181,8 +396,6 @@ export const uploadFile = (
     }
 
     try {
-        // 非 JavaScript 客户端可能把 Socket.IO 二进制分片编码成字节数组。
-        // 仅将 JSON 字节数组转换为 Buffer；Buffer/Uint8Array 原样复用，避免额外拷贝。
         const chunkData = Array.isArray(chunk) ? Buffer.from(chunk) : chunk
         const actualHash = crypto.createHash('sha256').update(chunkData).digest('hex')
         if (actualHash !== chunkHash) {
@@ -190,10 +403,29 @@ export const uploadFile = (
             return
         }
 
-        // 直接写入文件对应位置
+        if (file.completed && file.uploadedOffsets.has(offset)) {
+            touchEntry(fileHash, file)
+            cb(true)
+            return
+        }
+
+        if (file.fd === null) {
+            file.fd = fs.openSync(file.filePath, 'r+')
+        }
+
         fs.writeSync(file.fd, chunkData, 0, chunkData.length, offset)
         file.uploadedOffsets.add(offset)
-        file.lastActivity = Date.now()
+        const now = Date.now()
+        touchEntry(fileHash, file, now)
+
+        if (file.uploadedOffsets.size >= getTotalChunks(file.size)) {
+            closeFdQuietly(file)
+            file.completed = true
+            file.completedAt = file.completedAt ?? now
+            evictCompletedCacheIfNeeded(now)
+            void verifyFileIntegrityOnce(fileHash, file)
+        }
+
         cb(true)
     } catch (e) {
         console.error('Failed to write chunk:', e)
@@ -202,11 +434,53 @@ export const uploadFile = (
 }
 
 /**
+ * 获取并锁定已上传文件（引用计数 +1，防止发送期间被缓存淘汰或删除）
+ */
+export const acquireUploadedFile = (hash: string): AcquiredUploadedFile | undefined => {
+    const file = fileMap.get(hash)
+    if (!file) return undefined
+    if (!isDiskFileValid(file)) {
+        if (file.activeRefs === 0) {
+            removeEntryAndFile(hash, file)
+        }
+        return undefined
+    }
+    closeFdQuietly(file)
+    const now = Date.now()
+    file.completed = true
+    file.completedAt = file.completedAt ?? now
+    file.activeRefs += 1
+    touchEntry(hash, file, now)
+    return {
+        filePath: file.filePath,
+        fileUri: `file://${file.filePath}`,
+        fileName: file.fileName,
+        size: file.size,
+    }
+}
+
+/**
+ * 释放已锁定的已上传文件（引用计数 -1，不立即删除以供后续秒传复用）
+ */
+export const releaseUploadedFile = (hash: string): void => {
+    const file = fileMap.get(hash)
+    if (!file) return
+    file.activeRefs = Math.max(0, file.activeRefs - 1)
+    if (file.deleteOnRelease && file.activeRefs === 0) {
+        removeEntryAndFile(hash, file)
+        return
+    }
+    const now = Date.now()
+    touchEntry(hash, file, now)
+    evictCompletedCacheIfNeeded(now)
+}
+
+/**
  * 获取已上传文件的路径（供 onebot/milky 使用）
  */
 export const getUploadedFilePath = (hash: string): string | undefined => {
     const file = fileMap.get(hash)
-    if (!file) return undefined
+    if (!file || !isDiskFileValid(file)) return undefined
     return file.filePath
 }
 
@@ -228,23 +502,14 @@ export const getUploadedFileName = (hash: string): string | undefined => {
 }
 
 /**
- * 删除已上传的文件
+ * 显式删除已上传的文件（若正在使用则延迟到最后一个引用释放时删除）
  */
 export const deleteUploadedFile = (hash: string) => {
     const file = fileMap.get(hash)
     if (!file) return
-
-    try {
-        fs.closeSync(file.fd)
-    } catch (e) {
-        // fd 可能已经关闭
+    if (file.activeRefs > 0) {
+        file.deleteOnRelease = true
+        return
     }
-
-    try {
-        fs.unlinkSync(file.filePath)
-    } catch (e) {
-        console.error('Failed to delete uploaded file:', e)
-    }
-
-    fileMap.delete(hash)
+    removeEntryAndFile(hash, file)
 }

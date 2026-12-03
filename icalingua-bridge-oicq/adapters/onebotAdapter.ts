@@ -58,7 +58,7 @@ import createRoom from '../utils/createRoom'
 import md5 from 'md5'
 import path from 'path'
 import fsP from 'fs/promises'
-import { deleteUploadedFile, getUploadedFilePath, getUploadedFileName } from '../utils/uploadFileManager'
+import { acquireUploadedFile, releaseUploadedFile } from '../utils/uploadFileManager'
 
 let bot: OnebotClient
 let loginForm: LoginForm
@@ -962,47 +962,40 @@ const adapter: typeof oicqAdapter = {
         if (!room) room = await storage.getRoom(roomId)
         if (!roomId) roomId = room.roomId
         if (file && ((file.type && !file.type.includes('image')) || !file.type)) {
-            const filePath = getUploadedFilePath(file.path)
-            const fileName = getUploadedFileName(file.path)
-            if (!filePath || !fileName) {
+            const acquired = acquireUploadedFile(file.path)
+            if (!acquired) {
                 const errMsg = '文件上传失败：找不到已上传的文件'
                 clients.messageError(errMsg)
                 clients.sendMessageFailed({ roomId, fileHash: file.path, error: errMsg })
                 clients.closeLoading()
                 return
             }
-            if (roomId > 0) {
-                bot.sendPrivateFile(roomId, filePath, fileName)
-                    .then(() => {
-                        clients.messageSuccess('文件上传成功')
-                    })
-                    .catch((e) => {
-                        const errMsg = '文件上传失败 ' + e.message
-                        clients.messageError(errMsg)
-                        clients.sendMessageFailed({ roomId, fileHash: file.path, error: errMsg })
-                        console.error(e)
-                    })
-                    .finally(() => {
-                        clients.closeLoading()
-                        deleteUploadedFile(file.path)
-                    })
-            } else {
-                bot.gfsUpload(-roomId, filePath, fileName, '/')
-                    .then(() => {
-                        clients.messageSuccess('文件上传成功')
-                    })
-                    .catch((e) => {
-                        const errMsg = '文件上传失败 ' + e.message
-                        clients.messageError(errMsg)
-                        clients.sendMessageFailed({ roomId, fileHash: file.path, error: errMsg })
-                        console.error(e)
-                    })
-                    .finally(() => {
-                        clients.closeLoading()
-                        deleteUploadedFile(file.path)
-                    })
-            }
-            clients.message('文件上传中')
+            const filePath = acquired.filePath
+            const fileName = file.name || acquired.fileName
+            const isVideo = Boolean(file.asVideo && file.type?.toLowerCase().startsWith('video/'))
+            const sendPromise = isVideo
+                ? roomId > 0
+                    ? bot.sendPrivateMsg(roomId, [{ type: 'video', data: { file: `file://${filePath}` } }] as any)
+                    : bot.sendGroupMsg(-roomId, [{ type: 'video', data: { file: `file://${filePath}` } }] as any)
+                : roomId > 0
+                  ? bot.sendPrivateFile(roomId, filePath, fileName)
+                  : bot.gfsUpload(-roomId, filePath, fileName, '/')
+
+            sendPromise
+                .then(() => {
+                    clients.messageSuccess(isVideo ? '视频发送成功' : '文件上传成功')
+                })
+                .catch((e) => {
+                    const errMsg = (isVideo ? '视频发送失败 ' : '文件上传失败 ') + e.message
+                    clients.messageError(errMsg)
+                    clients.sendMessageFailed({ roomId, fileHash: file.path, error: errMsg })
+                    console.error(e)
+                })
+                .finally(() => {
+                    clients.closeLoading()
+                    releaseUploadedFile(file.path)
+                })
+            clients.message(isVideo ? '视频发送中' : '文件上传中')
             return
         }
 

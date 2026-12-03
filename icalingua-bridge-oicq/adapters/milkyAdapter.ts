@@ -56,7 +56,7 @@ import createRoom from '../utils/createRoom'
 import { encodeGroupMessageId, encodePrivateMessageId, decodeMessageId } from '../utils/milkyMessageId'
 import { milkySegmentsToOicq, oicqSegmentsToMilky, oicqToMilkySegment } from '../utils/milkySegmentConverter'
 import { OutgoingSegment } from '@saltify/milky-types'
-import { deleteUploadedFile, getUploadedFileUri, getUploadedFileName, getTempDir } from '../utils/uploadFileManager'
+import { acquireUploadedFile, releaseUploadedFile, getTempDir } from '../utils/uploadFileManager'
 import fs from 'fs'
 import path from 'path'
 import crypto from 'crypto'
@@ -1248,51 +1248,42 @@ const adapter: typeof oicqAdapter = {
             }
         }
 
-        // 文件上传
+        // 文件或原生视频上传
         if (file && ((file.type && !file.type.includes('image')) || !file.type)) {
-            const fileUri = getUploadedFileUri(file.path)
-            const fileName = getUploadedFileName(file.path)
-            if (!fileUri || !fileName) {
+            const acquired = acquireUploadedFile(file.path)
+            if (!acquired) {
                 const errMsg = '文件上传失败：找不到已上传的文件'
                 clients.messageError(errMsg)
                 clients.sendMessageFailed({ roomId, fileHash: file.path, error: errMsg })
                 clients.closeLoading()
                 return
             }
-            if (roomId > 0) {
-                // 私聊文件
-                bot.uploadPrivateFile(roomId, fileUri, fileName)
-                    .then(() => {
-                        clients.messageSuccess('文件上传成功')
-                    })
-                    .catch((e) => {
-                        const errMsg = '文件上传失败 ' + e.message
-                        clients.messageError(errMsg)
-                        clients.sendMessageFailed({ roomId, fileHash: file.path, error: errMsg })
-                        console.error(e)
-                    })
-                    .finally(() => {
-                        clients.closeLoading()
-                        deleteUploadedFile(file.path)
-                    })
-            } else {
-                // 群文件
-                bot.uploadGroupFile(-roomId, fileUri, fileName)
-                    .then(() => {
-                        clients.messageSuccess('文件上传成功')
-                    })
-                    .catch((e) => {
-                        const errMsg = '文件上传失败 ' + e.message
-                        clients.messageError(errMsg)
-                        clients.sendMessageFailed({ roomId, fileHash: file.path, error: errMsg })
-                        console.error(e)
-                    })
-                    .finally(() => {
-                        clients.closeLoading()
-                        deleteUploadedFile(file.path)
-                    })
-            }
-            clients.message('文件上传中')
+            const fileUri = acquired.fileUri
+            const fileName = file.name || acquired.fileName
+            const isVideo = Boolean(file.asVideo && file.type?.toLowerCase().startsWith('video/'))
+            const sendPromise = isVideo
+                ? roomId > 0
+                    ? bot.sendPrivateMessage(roomId, [{ type: 'video', data: { uri: fileUri } }])
+                    : bot.sendGroupMessage(-roomId, [{ type: 'video', data: { uri: fileUri } }])
+                : roomId > 0
+                  ? bot.uploadPrivateFile(roomId, fileUri, fileName)
+                  : bot.uploadGroupFile(-roomId, fileUri, fileName)
+
+            sendPromise
+                .then(() => {
+                    clients.messageSuccess(isVideo ? '视频发送成功' : '文件上传成功')
+                })
+                .catch((e) => {
+                    const errMsg = (isVideo ? '视频发送失败 ' : '文件上传失败 ') + e.message
+                    clients.messageError(errMsg)
+                    clients.sendMessageFailed({ roomId, fileHash: file.path, error: errMsg })
+                    console.error(e)
+                })
+                .finally(() => {
+                    clients.closeLoading()
+                    releaseUploadedFile(file.path)
+                })
+            clients.message(isVideo ? '视频发送中' : '文件上传中')
             return
         }
 

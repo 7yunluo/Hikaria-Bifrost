@@ -18,7 +18,13 @@ import gfsTokenManager from '../utils/gfsTokenManager'
 import sendImgTokenManager from '../utils/sendImgTokenManager'
 import { getStickerSyncManager } from '../utils/stickerSyncManager'
 import { config } from '../providers/configManager'
-import { deleteUploadedFile, getUploadedFilePath, requestUpload, uploadFile } from '../utils/uploadFileManager'
+import {
+    acquireUploadedFile,
+    deleteUploadedFile,
+    releaseUploadedFile,
+    requestUpload,
+    uploadFile,
+} from '../utils/uploadFileManager'
 
 const isMessagePaginationValid = (page: MessagePagination): boolean =>
     typeof page === 'number' ||
@@ -458,19 +464,19 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
             fileName: string,
             cb: (result: { ok: boolean; error?: string }) => void,
         ) => {
-            const filePath = getUploadedFilePath(fileHash)
-            if (!filePath) {
+            const acquired = acquireUploadedFile(fileHash)
+            if (!acquired) {
                 cb({ ok: false, error: '文件上传失败：找不到已上传的文件' })
                 return
             }
             try {
-                await adapter.acquireGfs(gid).upload(filePath, pid || '/', fileName)
+                await adapter.acquireGfs(gid).upload(acquired.filePath, pid || '/', fileName || acquired.fileName)
                 cb({ ok: true })
             } catch (error) {
                 console.error('group file upload error:', error)
                 cb({ ok: false, error: error instanceof Error ? error.message : String(error) })
             } finally {
-                deleteUploadedFile(fileHash)
+                releaseUploadedFile(fileHash)
             }
         },
     )
@@ -667,25 +673,26 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
         }
     })
     socket.on('setSelfAvatar', async (fileHash: string, resolve?: (result: SelfProfileActionResult) => void) => {
-        const filePath = getUploadedFilePath(fileHash)
-        if (!filePath) {
+        const acquired = acquireUploadedFile(fileHash)
+        if (!acquired) {
             resolve?.({ ok: false, error: '头像上传失败：找不到已上传的文件' })
             return
         }
         try {
             if (!adapter.setSelfAvatar) throw new Error('当前 Bridge 适配器不支持修改头像')
             const maxAvatarBytes = 10 * 1024 * 1024
-            const stat = await fs.promises.stat(filePath)
+            const stat = await fs.promises.stat(acquired.filePath)
             if (stat.size > maxAvatarBytes) {
                 resolve?.({ ok: false, error: '头像文件过大（最大支持 10MB）' })
                 return
             }
-            const buf = await fs.promises.readFile(filePath)
+            const buf = await fs.promises.readFile(acquired.filePath)
             const result = await adapter.setSelfAvatar(buf)
             resolve?.(result)
         } catch (error) {
             resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
         } finally {
+            releaseUploadedFile(fileHash)
             deleteUploadedFile(fileHash)
         }
     })
