@@ -21,6 +21,7 @@ const DEFAULT_VIDEO_THUMBNAIL_JPEG = Buffer.from(
 const BUF_EMPTY = Buffer.alloc(0)
 const VIDEO_PB_RESERVE = Buffer.from([0x80, 0x01, 0x00])
 const PREPARED_VIDEO_CACHE_MAX = 64
+const NT_HIGHWAY_BLOCK_SIZE = 1024 * 1024
 
 export class NTVideoSceneUnavailableError extends Error {
     constructor(message = '无法解析 QQNT 视频接收方场景信息') {
@@ -424,7 +425,7 @@ export function buildNTVideoHighwayExt(params: {
             })),
         },
         6: msgInfoBodies,
-        10: 1024 * 1024,
+        10: NT_HIGHWAY_BLOCK_SIZE,
         11: { 1: sha1Stream },
     })
 }
@@ -518,6 +519,14 @@ export async function uploadNTVideo(
     const rsp = await bot.sendOidbSvcTrpcTcp(service, reqBody, true)
     const parsed = parseNTVideoUploadResp(rsp, prepared.video.sha1Hex)
 
+    const rawA2 = bot?.sig?.tgt
+    const a2Buf = Buffer.isBuffer(rawA2) ? rawA2 : rawA2 instanceof Uint8Array ? Buffer.from(rawA2) : null
+    const httpLoginSigHead =
+        a2Buf && a2Buf.length > 0 ? { type: 8, sig: a2Buf, appid: Number(bot?.apk?.subid ?? 537067735) } : undefined
+    const preferTransport: 'http' | 'tcp' = httpPost ? 'http' : 'tcp'
+    let mainTransport: 'fast' | 'http' | 'tcp' = 'fast'
+    let thumbTransport: 'fast' | 'http' | 'tcp' = 'fast'
+
     if (parsed.mainUkey) {
         const mainExt = buildNTVideoHighwayExt({
             fileUuid: parsed.fileUuid,
@@ -526,14 +535,23 @@ export async function uploadNTVideo(
             msgInfoBodies: parsed.msgInfoBodies,
             sha1Stream: prepared.video.sha1Stream,
         })
-        await uploadViaHighwayReliable({
+        mainTransport = await uploadViaHighwayReliable({
             bot,
             cmd: c2c ? 1005 : 1001,
             source: filePath,
             size: prepared.video.size,
             md5: prepared.video.md5,
             ext: mainExt,
+            chunkSize: NT_HIGHWAY_BLOCK_SIZE,
             allowQuickFinish: false,
+            preferTransport,
+            fallbackOnServerError: true,
+            minimalSegHead: true,
+            includeRetryTimes: false,
+            httpDataFlag: 16,
+            httpTimestamp: 0,
+            includeLocaleIdOnHttp: false,
+            httpLoginSigHead,
             httpPost,
             sleepFn,
         })
@@ -547,14 +565,23 @@ export async function uploadNTVideo(
             msgInfoBodies: parsed.msgInfoBodies,
             sha1Stream: [prepared.video.sha1],
         })
-        await uploadViaHighwayReliable({
+        thumbTransport = await uploadViaHighwayReliable({
             bot,
             cmd: c2c ? 1006 : 1002,
             source: prepared.thumb.buffer,
             size: prepared.thumb.size,
             md5: prepared.thumb.md5,
             ext: thumbExt,
+            chunkSize: NT_HIGHWAY_BLOCK_SIZE,
             allowQuickFinish: false,
+            preferTransport,
+            fallbackOnServerError: true,
+            minimalSegHead: true,
+            includeRetryTimes: false,
+            httpDataFlag: 16,
+            httpTimestamp: 0,
+            includeLocaleIdOnHttp: false,
+            httpLoginSigHead,
             httpPost,
             sleepFn,
         })
@@ -571,6 +598,15 @@ export async function uploadNTVideo(
     } catch {
         // Non-fatal: message send can proceed without pre-resolved download URL
     }
+
+    console.info('[ntVideoUpload] completed', {
+        roomId,
+        c2c,
+        size: prepared.video.size,
+        mainUpload: mainTransport,
+        thumbUpload: thumbTransport,
+        hasPlayUrl: Boolean(playUrl),
+    })
 
     return {
         msgInfoBuf: parsed.msgInfoBuf,
