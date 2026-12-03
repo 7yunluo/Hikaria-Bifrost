@@ -1270,9 +1270,6 @@ const adapter: typeof oicqAdapter = {
                   : bot.uploadGroupFile(-roomId, fileUri, fileName)
 
             sendPromise
-                .then(() => {
-                    clients.messageSuccess(isVideo ? '视频发送成功' : '文件上传成功')
-                })
                 .catch((e) => {
                     const errMsg = (isVideo ? '视频发送失败 ' : '文件上传失败 ') + e.message
                     clients.messageError(errMsg)
@@ -1283,7 +1280,6 @@ const adapter: typeof oicqAdapter = {
                     clients.closeLoading()
                     releaseUploadedFile(file.path)
                 })
-            clients.message(isVideo ? '视频发送中' : '文件上传中')
             return
         }
 

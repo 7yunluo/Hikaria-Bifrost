@@ -109,6 +109,7 @@ import { encodeAudioBufferToSilk } from '../utils/silkEncode'
 import {
     OicqBotLifecycle,
     getOicqClientConfigKey,
+    mergeLoginFormPreservingExisting,
     shouldRecreateOicqBot,
     type OicqEventEntry,
 } from '../utils/oicqBotLifecycle'
@@ -1901,7 +1902,6 @@ const adapter = {
                         })
                         return
                     }
-                    clients.messageSuccess('文件上传成功')
                     if (!recentPrivateMessageDeduplicator.claim(data.data.message_id)) return
                     const message: Message = {
                         _id: data.data.message_id,
@@ -1970,8 +1970,6 @@ const adapter = {
                                 const errMsg = res.error.message || '视频发送失败'
                                 clients.notifyError({ title: '视频发送失败', message: errMsg })
                                 clients.sendMessageFailed({ roomId, fileHash: file.path, error: errMsg })
-                            } else {
-                                clients.messageSuccess('视频发送成功')
                             }
                             return
                         } catch (videoErr) {
@@ -1992,7 +1990,6 @@ const adapter = {
                     releaseUploadedFile(file.path)
                 }
             })()
-            clients.message(wantsNativeVideo && bot?.config?.useNT !== false ? '视频发送中' : '文件上传中')
             return
         }
 
@@ -2318,7 +2315,8 @@ const adapter = {
             return
         }
     },
-    createBot(form: LoginForm) {
+    createBot(rawForm: LoginForm) {
+        const form = mergeLoginFormPreservingExisting(rawForm, userConfig.account)
         const nextConfigKey = getOicqClientConfigKey(form)
         if (shouldRecreateOicqBot(bot, botLifecycle.getCurrentConfigKey(), form, loginError)) {
             loginError = false

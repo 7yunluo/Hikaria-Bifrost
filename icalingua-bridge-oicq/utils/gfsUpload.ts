@@ -156,6 +156,12 @@ export async function ensureHighwayChannel(bot: any): Promise<{ ip: string; port
     }
 }
 
+export interface HighwayLoginSigHead {
+    type: number
+    sig: Buffer
+    appid: number
+}
+
 export interface HighwayFrameParams {
     uin: number
     subid: number
@@ -168,37 +174,62 @@ export interface HighwayFrameParams {
     ticket: Buffer
     ext: Uint8Array | Buffer
     includeTimestamp?: boolean
+    dataFlag?: number
+    includeRetryTimes?: boolean
+    includeLocaleId?: boolean
+    minimalSegHead?: boolean
+    timestamp?: number
+    loginSigHead?: HighwayLoginSigHead
 }
 
 export function buildHighwayFrame(params: HighwayFrameParams): Buffer {
     const chunkMd5 = crypto.createHash('md5').update(params.chunk).digest()
+    const baseHead: Record<number, any> = {
+        1: 1,
+        2: String(params.uin),
+        3: 'PicUp.DataUp',
+        4: params.seq,
+        6: params.subid,
+        7: params.dataFlag ?? 4096,
+        8: params.cmd,
+    }
+    if (params.includeRetryTimes !== false) {
+        baseHead[5] = 0
+    }
+    if (params.includeLocaleId !== false) {
+        baseHead[10] = 2052
+    }
+
+    const segHead: Record<number, any> = {
+        2: params.size,
+        3: params.offset,
+        4: params.chunk.length,
+        6: params.ticket,
+        8: chunkMd5,
+        9: params.fileMd5,
+    }
+    if (!params.minimalSegHead) {
+        segHead[1] = 0
+        segHead[10] = 0
+        segHead[13] = 0
+    }
+
     const headObj: Record<number, any> = {
-        1: {
-            1: 1,
-            2: String(params.uin),
-            3: 'PicUp.DataUp',
-            4: params.seq,
-            5: 0,
-            6: params.subid,
-            7: 4096,
-            8: params.cmd,
-            10: 2052,
-        },
-        2: {
-            1: 0,
-            2: params.size,
-            3: params.offset,
-            4: params.chunk.length,
-            6: params.ticket,
-            8: chunkMd5,
-            9: params.fileMd5,
-            10: 0,
-            13: 0,
-        },
+        1: baseHead,
+        2: segHead,
         3: params.ext,
     }
-    if (params.includeTimestamp) {
+    if (params.timestamp !== undefined) {
+        headObj[4] = params.timestamp
+    } else if (params.includeTimestamp) {
         headObj[4] = Date.now()
+    }
+    if (params.loginSigHead && params.loginSigHead.sig.length > 0) {
+        headObj[5] = {
+            1: params.loginSigHead.type,
+            2: params.loginSigHead.sig,
+            3: params.loginSigHead.appid,
+        }
     }
     const head = Buffer.from(pb.encode(headObj))
     const prefix = Buffer.allocUnsafe(9)
@@ -206,6 +237,31 @@ export function buildHighwayFrame(params: HighwayFrameParams): Buffer {
     prefix.writeUInt32BE(head.length, 1)
     prefix.writeUInt32BE(params.chunk.length, 5)
     return Buffer.concat([prefix, head, params.chunk, Buffer.from([41])])
+}
+
+export function assertHighwayResponseOk(
+    rsp: any,
+    transport: 'http' | 'tcp',
+    meta: { cmd: number; offset: number; chunkLen: number },
+): void {
+    const errorCode = Number(rsp?.[3] ?? 0)
+    const segRetCode = Number(rsp?.[2]?.[5] ?? 0)
+    const isReset = Number(rsp?.[10] ?? 0)
+    if (errorCode !== 0 || segRetCode !== 0 || isReset !== 0) {
+        console.warn('[highway] chunk rejected', {
+            transport,
+            ...meta,
+            errorCode,
+            segRetCode,
+            isReset,
+            allowRetry: Number(rsp?.[4] ?? 0),
+        })
+        throw new GfsUploadError(
+            errorCode || segRetCode || -2,
+            `highway ${transport} upload failed (errorCode=${errorCode}, segRetCode=${segRetCode}, isReset=${isReset})`,
+            segRetCode || undefined,
+        )
+    }
 }
 
 export function decodeHighwayResponseFrame(respBuf: Buffer): any {
@@ -302,6 +358,12 @@ export async function uploadViaHighwayHttp(params: {
     onProgress?: (percentage: string) => void
     httpPost?: HighwayHttpPost
     sleepFn?: (ms: number) => Promise<void>
+    dataFlag?: number
+    includeRetryTimes?: boolean
+    includeLocaleId?: boolean
+    minimalSegHead?: boolean
+    timestamp?: number
+    loginSigHead?: HighwayLoginSigHead
 }): Promise<void> {
     const {
         bot,
@@ -315,6 +377,12 @@ export async function uploadViaHighwayHttp(params: {
         onProgress,
         httpPost = defaultHttpPost,
         sleepFn = defaultSleep,
+        dataFlag,
+        includeRetryTimes,
+        includeLocaleId,
+        minimalSegHead,
+        timestamp,
+        loginSigHead,
     } = params
     const { ip, port, ticket } = await ensureHighwayChannel(bot)
     const host = ip.includes(':') ? `[${ip}]` : ip
@@ -339,7 +407,13 @@ export async function uploadViaHighwayHttp(params: {
                 fileMd5: md5,
                 ticket,
                 ext,
-                includeTimestamp: true,
+                includeTimestamp: timestamp === undefined,
+                dataFlag,
+                includeRetryTimes,
+                includeLocaleId,
+                minimalSegHead,
+                timestamp,
+                loginSigHead,
             })
 
             let respBuf: Buffer | null = null
@@ -356,10 +430,7 @@ export async function uploadViaHighwayHttp(params: {
             }
 
             const rsp = decodeHighwayResponseFrame(respBuf)
-            const rspCode = Number(rsp?.[3] ?? 0)
-            if (rspCode !== 0) {
-                throw new GfsUploadError(rspCode, `highway http upload failed (code: ${rspCode})`)
-            }
+            assertHighwayResponseOk(rsp, 'http', { cmd, offset, chunkLen: len })
             offset += len
             if (allowQuickFinish && rsp?.[7]?.toBuffer?.()?.length > 0) {
                 onProgress?.('100.00')
@@ -402,6 +473,10 @@ export async function uploadViaHighwayTcp(params: {
     chunkSize?: number
     allowQuickFinish?: boolean
     onProgress?: (percentage: string) => void
+    dataFlag?: number
+    includeRetryTimes?: boolean
+    includeLocaleId?: boolean
+    minimalSegHead?: boolean
 }): Promise<void> {
     const {
         bot,
@@ -413,6 +488,10 @@ export async function uploadViaHighwayTcp(params: {
         chunkSize = 256 * 1024,
         allowQuickFinish = cmd === 71,
         onProgress,
+        dataFlag,
+        includeRetryTimes,
+        includeLocaleId,
+        minimalSegHead,
     } = params
     const { ip, port, ticket } = await ensureHighwayChannel(bot)
     const subid = Number(bot?.apk?.subid ?? 537067735)
@@ -504,6 +583,10 @@ export async function uploadViaHighwayTcp(params: {
                             ticket,
                             ext,
                             includeTimestamp: false,
+                            dataFlag,
+                            includeRetryTimes,
+                            includeLocaleId,
+                            minimalSegHead,
                         })
                         const rsp = await new Promise<any>((res, rej) => {
                             if (settled) {
@@ -518,10 +601,7 @@ export async function uploadViaHighwayTcp(params: {
                                 }
                             })
                         })
-                        const rspCode = Number(rsp?.[3] ?? 0)
-                        if (rspCode !== 0) {
-                            throw new GfsUploadError(rspCode, `highway tcp upload failed (code: ${rspCode})`)
-                        }
+                        assertHighwayResponseOk(rsp, 'tcp', { cmd, offset: chunkOffset, chunkLen: len })
                         chunkOffset += len
                         if (allowQuickFinish && rsp?.[7]?.toBuffer?.()?.length > 0) {
                             onProgress?.('100.00')
@@ -555,19 +635,91 @@ export async function uploadViaHighwayReliable(params: {
     onProgress?: (percentage: string) => void
     httpPost?: HighwayHttpPost
     sleepFn?: (ms: number) => Promise<void>
+    preferTransport?: 'http' | 'tcp'
+    fallbackOnServerError?: boolean
+    minimalSegHead?: boolean
+    includeRetryTimes?: boolean
+    httpDataFlag?: number
+    httpTimestamp?: number
+    includeLocaleIdOnHttp?: boolean
+    httpLoginSigHead?: HighwayLoginSigHead
 }): Promise<'http' | 'tcp'> {
+    const {
+        preferTransport = 'http',
+        fallbackOnServerError = false,
+        minimalSegHead,
+        includeRetryTimes,
+        httpDataFlag,
+        httpTimestamp,
+        includeLocaleIdOnHttp,
+        httpLoginSigHead,
+    } = params
+
+    const runHttp = () =>
+        uploadViaHighwayHttp({
+            bot: params.bot,
+            cmd: params.cmd,
+            source: params.source,
+            size: params.size,
+            md5: params.md5,
+            ext: params.ext,
+            chunkSize: params.chunkSize,
+            allowQuickFinish: params.allowQuickFinish,
+            onProgress: params.onProgress,
+            httpPost: params.httpPost,
+            sleepFn: params.sleepFn,
+            dataFlag: httpDataFlag,
+            includeRetryTimes,
+            includeLocaleId: includeLocaleIdOnHttp,
+            minimalSegHead,
+            timestamp: httpTimestamp,
+            loginSigHead: httpLoginSigHead,
+        })
+
+    const runTcp = () =>
+        uploadViaHighwayTcp({
+            bot: params.bot,
+            cmd: params.cmd,
+            source: params.source,
+            size: params.size,
+            md5: params.md5,
+            ext: params.ext,
+            chunkSize: params.chunkSize,
+            allowQuickFinish: params.allowQuickFinish,
+            onProgress: params.onProgress,
+            includeRetryTimes,
+            minimalSegHead,
+        })
+
+    if (preferTransport === 'tcp') {
+        try {
+            await runTcp()
+            return 'tcp'
+        } catch (tcpErr) {
+            if (!fallbackOnServerError && tcpErr instanceof GfsUploadError && tcpErr.code !== -1) {
+                throw tcpErr
+            }
+            console.warn('[highway] tcp upload failed, falling back to http:', {
+                cmd: params.cmd,
+                error: tcpErr instanceof Error ? tcpErr.message : String(tcpErr),
+            })
+            await runHttp()
+            return 'http'
+        }
+    }
+
     try {
-        await uploadViaHighwayHttp(params)
+        await runHttp()
         return 'http'
     } catch (httpErr) {
-        if (httpErr instanceof GfsUploadError && httpErr.code !== -1) {
+        if (!fallbackOnServerError && httpErr instanceof GfsUploadError && httpErr.code !== -1) {
             throw httpErr
         }
         console.warn('[highway] http upload failed, falling back to tcp:', {
             cmd: params.cmd,
             error: httpErr instanceof Error ? httpErr.message : String(httpErr),
         })
-        await uploadViaHighwayTcp(params)
+        await runTcp()
         return 'tcp'
     }
 }
