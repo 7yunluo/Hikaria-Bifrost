@@ -5,7 +5,15 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { pb } from 'oicq-icalingua-plus-plus'
-import { GfsUploadError, parseFeedResponse, uploadGroupFileReliable, type HighwayHttpPost } from './gfsUpload'
+import {
+    GfsUploadError,
+    parseFeedResponse,
+    uploadGroupFileReliable,
+    uploadViaHighwayHttp,
+    uploadViaHighwayReliable,
+    uploadViaHighwayTcp,
+    type HighwayHttpPost,
+} from './gfsUpload'
 
 const buildHighwayAckFrame = (code = 0, quickUploadTicket?: Buffer): Buffer => {
     const headObj: Record<number, any> = {
@@ -480,5 +488,227 @@ test('uploadGroupFileReliable falls back to TCP Highway and rejects if TCP close
     } finally {
         await new Promise<void>((r) => badTcp.server.close(() => r()))
         cleanupTempFile(filePath)
+    }
+})
+
+test('uploadViaHighwayHttp and uploadViaHighwayTcp reject non-zero MsgSegHead.RetCode and IsReset', async () => {
+    const buildDetailedAck = (opts: { errorCode?: number; segRetCode?: number; isReset?: number }) => {
+        const headObj: Record<number, any> = {
+            3: opts.errorCode ?? 0,
+        }
+        if (opts.segRetCode !== undefined) {
+            headObj[2] = { 5: opts.segRetCode }
+        }
+        if (opts.isReset !== undefined) {
+            headObj[10] = opts.isReset
+        }
+        const head = Buffer.from(pb.encode(headObj))
+        const prefix = Buffer.allocUnsafe(9)
+        prefix.writeUInt8(40, 0)
+        prefix.writeUInt32BE(head.length, 1)
+        prefix.writeUInt32BE(0, 5)
+        return Buffer.concat([prefix, head, Buffer.from([41])])
+    }
+
+    const buf = Buffer.alloc(16 * 1024, 0x55)
+    const md5 = Buffer.alloc(16, 0x11)
+    const ext = Buffer.from('ext')
+
+    await assert.rejects(
+        () =>
+            uploadViaHighwayHttp({
+                bot: {
+                    uin: 123456,
+                    apk: { subid: 537067735 },
+                    storage: { sig_session: Buffer.from('t'), ip: '127.0.0.1', port: 8080 },
+                },
+                cmd: 1005,
+                source: buf,
+                size: buf.length,
+                md5,
+                ext,
+                httpPost: async () => buildDetailedAck({ errorCode: 0, segRetCode: 1001 }),
+                sleepFn: async () => {},
+            }),
+        (err: any) => err instanceof GfsUploadError && /segRetCode=1001/.test(err.message),
+    )
+
+    const resetTcp = await new Promise<{ server: net.Server; port: number }>((resolve) => {
+        const server = net.createServer((socket) => {
+            let rx = Buffer.alloc(0)
+            socket.on('data', (chunk) => {
+                rx = Buffer.concat([rx, chunk])
+                while (rx.length >= 9) {
+                    const frameLen = 10 + rx.readUInt32BE(1) + rx.readUInt32BE(5)
+                    if (rx.length < frameLen) break
+                    rx = rx.subarray(frameLen)
+                    socket.write(buildDetailedAck({ errorCode: 0, isReset: 1 }))
+                }
+            })
+        })
+        server.listen(0, '127.0.0.1', () => {
+            resolve({ server, port: (server.address() as net.AddressInfo).port })
+        })
+    })
+    try {
+        await assert.rejects(
+            () =>
+                uploadViaHighwayTcp({
+                    bot: {
+                        uin: 123456,
+                        apk: { subid: 537067735 },
+                        storage: { sig_session: Buffer.from('t'), ip: '127.0.0.1', port: resetTcp.port },
+                    },
+                    cmd: 1005,
+                    source: buf,
+                    size: buf.length,
+                    md5,
+                    ext,
+                }),
+            (err: any) => err instanceof GfsUploadError && /isReset=1/.test(err.message),
+        )
+    } finally {
+        await new Promise<void>((r) => resetTcp.server.close(() => r()))
+    }
+})
+
+test('uploadViaHighwayReliable supports tcp-first 1 MiB minimal frames and falls back to http with LoginSigHead', async () => {
+    const payload = Buffer.alloc(1024 * 1024 + 64 * 1024, 0x6a)
+    const md5 = Buffer.alloc(16, 0x22)
+    const ext = Buffer.from('nt-ext')
+
+    // 1. TCP-first with 1 MiB chunking and minimal SegHead
+    const tcpChunks: Array<{
+        bodyLen: number
+        dataFlag: number
+        hasRetry: boolean
+        hasTimestamp: boolean
+        segKeys: string[]
+    }> = []
+    const okTcp = await new Promise<{ server: net.Server; port: number }>((resolve) => {
+        const server = net.createServer((socket) => {
+            let rx = Buffer.alloc(0)
+            socket.on('data', (chunk) => {
+                rx = Buffer.concat([rx, chunk])
+                while (rx.length >= 9) {
+                    const headLen = rx.readUInt32BE(1)
+                    const bodyLen = rx.readUInt32BE(5)
+                    const frameLen = 10 + headLen + bodyLen
+                    if (rx.length < frameLen) break
+                    const head = pb.decode(rx.subarray(9, 9 + headLen))
+                    rx = rx.subarray(frameLen)
+                    tcpChunks.push({
+                        bodyLen,
+                        dataFlag: Number(head[1][7]),
+                        hasRetry: head[1][5] !== undefined,
+                        hasTimestamp: head[4] !== undefined,
+                        segKeys: [1, 2, 3, 4, 5, 6, 8, 9, 10, 13]
+                            .filter((tag) => head[2][tag] !== undefined)
+                            .map(String),
+                    })
+                    socket.write(buildHighwayAckFrame(0))
+                }
+            })
+        })
+        server.listen(0, '127.0.0.1', () => {
+            resolve({ server, port: (server.address() as net.AddressInfo).port })
+        })
+    })
+    try {
+        const transport = await uploadViaHighwayReliable({
+            bot: {
+                uin: 123456,
+                apk: { subid: 537067735 },
+                storage: { sig_session: Buffer.from('ticket'), ip: '127.0.0.1', port: okTcp.port },
+            },
+            cmd: 1005,
+            source: payload,
+            size: payload.length,
+            md5,
+            ext,
+            chunkSize: 1024 * 1024,
+            allowQuickFinish: false,
+            preferTransport: 'tcp',
+            fallbackOnServerError: true,
+            minimalSegHead: true,
+            includeRetryTimes: false,
+        })
+        assert.equal(transport, 'tcp')
+        assert.deepEqual(
+            tcpChunks.map((c) => c.bodyLen),
+            [1024 * 1024, 64 * 1024],
+        )
+        assert.equal(tcpChunks[0].dataFlag, 4096)
+        assert.equal(tcpChunks[0].hasRetry, false)
+        assert.equal(tcpChunks[0].hasTimestamp, false)
+        assert.deepEqual(tcpChunks[0].segKeys, ['2', '3', '4', '6', '8', '9'])
+    } finally {
+        await new Promise<void>((r) => okTcp.server.close(() => r()))
+    }
+
+    // 2. TCP fails -> fallback to HTTP with DataFlag=16, Timestamp=0, LoginSigHead
+    const rejectTcp = await new Promise<{ server: net.Server; port: number }>((resolve) => {
+        const server = net.createServer((socket) => {
+            let rx = Buffer.alloc(0)
+            socket.on('data', (chunk) => {
+                rx = Buffer.concat([rx, chunk])
+                if (rx.length >= 9) {
+                    const frameLen = 10 + rx.readUInt32BE(1) + rx.readUInt32BE(5)
+                    if (rx.length >= frameLen) {
+                        socket.write(buildHighwayAckFrame(199))
+                    }
+                }
+            })
+        })
+        server.listen(0, '127.0.0.1', () => {
+            resolve({ server, port: (server.address() as net.AddressInfo).port })
+        })
+    })
+    try {
+        const httpFrames: Array<{ dataFlag: number; timestamp: number; loginType: number; loginSigHex: string }> = []
+        const a2 = Buffer.from('a2-sig-bytes')
+        const transport = await uploadViaHighwayReliable({
+            bot: {
+                uin: 123456,
+                apk: { subid: 537067735 },
+                sig: { tgt: a2 },
+                storage: { sig_session: Buffer.from('ticket'), ip: '127.0.0.1', port: rejectTcp.port },
+            },
+            cmd: 1005,
+            source: payload.subarray(0, 8192),
+            size: 8192,
+            md5,
+            ext,
+            chunkSize: 1024 * 1024,
+            allowQuickFinish: false,
+            preferTransport: 'tcp',
+            fallbackOnServerError: true,
+            minimalSegHead: true,
+            includeRetryTimes: false,
+            httpDataFlag: 16,
+            httpTimestamp: 0,
+            includeLocaleIdOnHttp: false,
+            httpLoginSigHead: { type: 8, sig: a2, appid: 537067735 },
+            httpPost: async (_url, body) => {
+                const headLen = body.readUInt32BE(1)
+                const head = pb.decode(body.subarray(9, 9 + headLen))
+                httpFrames.push({
+                    dataFlag: Number(head[1][7]),
+                    timestamp: Number(head[4] ?? -1),
+                    loginType: Number(head[5]?.[1] ?? 0),
+                    loginSigHex: Buffer.from(head[5][2].toBuffer()).toString('hex'),
+                })
+                return buildHighwayAckFrame(0)
+            },
+            sleepFn: async () => {},
+        })
+        assert.equal(transport, 'http')
+        assert.equal(httpFrames.length, 1)
+        assert.equal(httpFrames[0].dataFlag, 16)
+        assert.equal(httpFrames[0].timestamp, 0)
+        assert.equal(httpFrames[0].loginType, 8)
+        assert.equal(httpFrames[0].loginSigHex, a2.toString('hex'))
+    } finally {
+        await new Promise<void>((r) => rejectTcp.server.close(() => r()))
     }
 })

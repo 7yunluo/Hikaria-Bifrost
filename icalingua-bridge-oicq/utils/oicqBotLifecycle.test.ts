@@ -2,7 +2,13 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import test from 'node:test'
 import type LoginForm from '@icalingua/types/LoginForm'
-import { OicqBotLifecycle, getOicqClientConfigKey, shouldRecreateOicqBot, type OicqBotLike } from './oicqBotLifecycle'
+import {
+    OicqBotLifecycle,
+    getOicqClientConfigKey,
+    mergeLoginFormPreservingExisting,
+    shouldRecreateOicqBot,
+    type OicqBotLike,
+} from './oicqBotLifecycle'
 
 class MockOicqBot extends EventEmitter implements OicqBotLike {
     readonly uin: number
@@ -165,4 +171,49 @@ test('shouldRecreateOicqBot detects loginError, uin changes, and client config c
         shouldRecreateOicqBot(bot, customProtoKey, makeForm({ protocol: -1, apkInfo: '{"ver":"2"}' }), false),
         true,
     )
+})
+
+test('mergeLoginFormPreservingExisting keeps omitted optional fields for the same account', () => {
+    const existing: Partial<LoginForm> = {
+        username: 762300446,
+        password: 'old',
+        protocol: 66,
+        signAPIAddress: 'https://qsignexp.dml.moe/9.3.50',
+        signAPIKey: 'icalingua',
+        forceAlgoT544: true,
+        forceWt: true,
+        apkInfo: '{"ver":"custom"}',
+        rdsHost: 'redis://localhost',
+    }
+    const incomingFromThinClient: LoginForm = {
+        username: 762300446,
+        password: 'new',
+        protocol: 66,
+        autologin: true,
+        onlineStatus: 11,
+        storageType: 'sqlite',
+        mdbConnStr: 'mongodb://localhost',
+        useNT: true,
+    }
+
+    const merged = mergeLoginFormPreservingExisting(incomingFromThinClient, existing)
+    assert.equal(merged.signAPIAddress, 'https://qsignexp.dml.moe/9.3.50')
+    assert.equal(merged.signAPIKey, 'icalingua')
+    assert.equal(merged.forceAlgoT544, true)
+    assert.equal(merged.forceWt, true)
+    assert.equal(merged.apkInfo, '{"ver":"custom"}')
+    assert.equal(merged.rdsHost, 'redis://localhost')
+    assert.equal(merged.password, 'new')
+
+    // Explicit empty string overrides preserved value instead of resurrecting it
+    const explicitClear = mergeLoginFormPreservingExisting(
+        { ...incomingFromThinClient, signAPIAddress: '', signAPIKey: '' },
+        existing,
+    )
+    assert.equal(explicitClear.signAPIAddress, '')
+    assert.equal(explicitClear.signAPIKey, '')
+
+    // Different account does not inherit previous account's advanced fields
+    const otherAccount = mergeLoginFormPreservingExisting({ ...incomingFromThinClient, username: 123456 }, existing)
+    assert.equal(otherAccount.signAPIAddress, undefined)
 })

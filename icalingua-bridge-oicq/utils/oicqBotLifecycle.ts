@@ -42,6 +42,47 @@ export function shouldRecreateOicqBot(
     return currentConfigKey !== getOicqClientConfigKey(form)
 }
 
+const PRESERVED_OPTIONAL_LOGIN_FIELDS = [
+    'autologin',
+    'onlineStatus',
+    'rdsHost',
+    'sqlHost',
+    'sqlUsername',
+    'sqlPassword',
+    'sqlDatabase',
+    'signAPIAddress',
+    'signAPIKey',
+    'forceAlgoT544',
+    'useNT',
+    'forceWt',
+    'apkInfo',
+] as const
+
+/**
+ * Preserves optional or advanced `LoginForm` fields from `existing` when an
+ * incoming login payload omits them (`undefined`) for the same account (or
+ * before an account username is recorded). Explicitly provided values—including
+ * empty strings or `false`—override `existing`.
+ */
+export function mergeLoginFormPreservingExisting(incoming: LoginForm, existing?: Partial<LoginForm> | null): LoginForm {
+    if (!existing) return { ...incoming }
+    const existingUsername = Number(existing.username)
+    const incomingUsername = Number(incoming.username)
+    const sameOrUnboundAccount =
+        !existing.username || (Number.isFinite(incomingUsername) && incomingUsername === existingUsername)
+    if (!sameOrUnboundAccount) {
+        return { ...incoming }
+    }
+
+    const merged: LoginForm = { ...incoming }
+    for (const field of PRESERVED_OPTIONAL_LOGIN_FIELDS) {
+        if (merged[field] === undefined && existing[field] !== undefined) {
+            ;(merged as Record<string, unknown>)[field] = existing[field]
+        }
+    }
+    return merged
+}
+
 /**
  * Tracks the active oicq `Client` instance and adapter-owned event listeners
  * across re-logins and reconnects without disturbing oicq's internal listeners.
