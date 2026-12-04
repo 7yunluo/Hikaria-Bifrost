@@ -58,7 +58,7 @@ import createRoom from '../utils/createRoom'
 import md5 from 'md5'
 import path from 'path'
 import fsP from 'fs/promises'
-import { acquireUploadedFile, releaseUploadedFile } from '../utils/uploadFileManager'
+import { acquireUploadedFile, isValidUploadHash, releaseUploadedFile } from '../utils/uploadFileManager'
 
 let bot: OnebotClient
 let loginForm: LoginForm
@@ -189,10 +189,15 @@ const attachEventHandler = () => {
             } catch (e) {
                 console.log('无法 getStrangerInfo', e)
             }
-            senderName = info.remark || (data.sender as FriendInfo).remark || info.nickname || data.sender.nickname
+            senderName =
+                info?.remark ||
+                (data.sender as FriendInfo).remark ||
+                info?.nickname ||
+                data.sender.nickname ||
+                String(senderId)
         }
         const group = groupId ? await bot.getGroupInfo(groupId) : null
-        let roomName = groupId ? group.group_name : senderName
+        let roomName = groupId ? group?.group_name || String(groupId) : senderName
 
         const message: Message = {
             senderId: senderId,
@@ -210,9 +215,9 @@ const attachEventHandler = () => {
 
         let room = await storage.getRoom(roomId)
         if (!room) {
-            if (data.post_type === 'message_sent') {
-                const info = await adapter.getFriendInfo(data.user_id)
-                roomName = info.remark || info.nickname
+            if (!groupId && data.post_type === 'message_sent') {
+                const info = await adapter.getFriendInfo(nonSelfId)
+                roomName = info?.remark || info?.nickname || roomName || String(roomId)
             }
             // create room
             room = createRoom(roomId, roomName)
@@ -557,7 +562,7 @@ const attachEventHandler = () => {
         room.lastMessage = {
             content: message.content,
             username: '',
-            timestamp: formatDate('hh:mm', new Date(data.time)),
+            timestamp: formatDate('hh:mm', now),
             userId: data.operator_id,
         }
         clients.addMessage(roomId, message)
@@ -601,7 +606,7 @@ const attachEventHandler = () => {
         room.lastMessage = {
             content: message.content,
             username: '',
-            timestamp: formatDate('hh:mm', new Date(data.time)),
+            timestamp: formatDate('hh:mm', now),
             userId: data.user_id,
         }
         clients.addMessage(roomId, message)
@@ -961,7 +966,28 @@ const adapter: typeof oicqAdapter = {
         }
         if (!room) room = await storage.getRoom(roomId)
         if (!roomId) roomId = room.roomId
-        if (file && ((file.type && !file.type.includes('image')) || !file.type)) {
+        const hasMediaPayload = Boolean(media && media.length)
+        const isChunkedFile = Boolean(
+            file &&
+            ((file.type && !file.type.includes('image') && !file.type.startsWith('audio')) ||
+                !file.type ||
+                (isValidUploadHash(file.path) && !hasMediaPayload)),
+        )
+        if (!isChunkedFile && file?.type?.startsWith('audio') && hasMediaPayload && media?.[0]?.b64) {
+            const rawB64 = media[0].b64.replace(/^data:.+;base64,/, '')
+            const recordChain = [{ type: 'record', data: { file: 'base64://' + rawB64 } }] as any
+            try {
+                if (roomId > 0) await bot.sendPrivateMessage(roomId, recordChain)
+                else await bot.sendGroupMessage(-roomId, recordChain)
+            } catch (e) {
+                const msg = e instanceof Error ? e.message : String(e)
+                clients.notifyError({ title: '语音发送失败', message: msg })
+            } finally {
+                clients.closeLoading()
+            }
+            return
+        }
+        if (isChunkedFile) {
             const acquired = acquireUploadedFile(file.path)
             if (!acquired) {
                 const errMsg = '文件上传失败：找不到已上传的文件'
@@ -973,25 +999,28 @@ const adapter: typeof oicqAdapter = {
             const filePath = acquired.filePath
             const fileName = file.name || acquired.fileName
             const isVideo = Boolean(file.asVideo && file.type?.toLowerCase().startsWith('video/'))
-            const sendPromise = isVideo
-                ? roomId > 0
-                    ? bot.sendPrivateMsg(roomId, [{ type: 'video', data: { file: `file://${filePath}` } }] as any)
-                    : bot.sendGroupMsg(-roomId, [{ type: 'video', data: { file: `file://${filePath}` } }] as any)
-                : roomId > 0
-                  ? bot.sendPrivateFile(roomId, filePath, fileName)
-                  : bot.gfsUpload(-roomId, filePath, fileName, '/')
-
-            sendPromise
-                .catch((e) => {
-                    const errMsg = (isVideo ? '视频发送失败 ' : '文件上传失败 ') + e.message
+            void (async () => {
+                try {
+                    if (isVideo) {
+                        const videoChain = [{ type: 'video', data: { file: `file://${filePath}` } }] as any
+                        if (roomId > 0) await bot.sendPrivateMessage(roomId, videoChain)
+                        else await bot.sendGroupMessage(-roomId, videoChain)
+                    } else if (roomId > 0) {
+                        await bot.sendPrivateFile(roomId, filePath, fileName)
+                    } else {
+                        await bot.gfsUpload(-roomId, filePath, fileName, '/')
+                    }
+                } catch (e) {
+                    const msg = e instanceof Error ? e.message : String(e)
+                    const errMsg = (isVideo ? '视频发送失败 ' : '文件上传失败 ') + msg
                     clients.messageError(errMsg)
                     clients.sendMessageFailed({ roomId, fileHash: file.path, error: errMsg })
                     console.error(e)
-                })
-                .finally(() => {
+                } finally {
                     clients.closeLoading()
                     releaseUploadedFile(file.path)
-                })
+                }
+            })()
             return
         }
 
@@ -1001,7 +1030,15 @@ const adapter: typeof oicqAdapter = {
             const img = media?.[index]
             if (!img || consumedMedia.has(index)) return
             const rawB64 = img.b64 ? img.b64.replace(/^data:.+;base64,/, '') : null
-            if (img.b64) {
+            if (img.type?.startsWith('audio/')) {
+                const recordFile = img.fid || (rawB64 ? 'base64://' + rawB64 : img.url)
+                if (recordFile) {
+                    chain.push({
+                        type: 'record',
+                        data: { file: recordFile },
+                    })
+                }
+            } else if (img.b64) {
                 chain.push({
                     type: 'image',
                     data: {
@@ -1344,6 +1381,7 @@ const adapter: typeof oicqAdapter = {
                 title: '未实现',
                 message: '未实现',
             })
+            return
         }
         if (!isArrayLike(fakes)) {
             fakes = [fakes as FakeMessage]
@@ -1622,9 +1660,11 @@ const adapter: typeof oicqAdapter = {
                     break
                 }
                 try {
+                    const parsedSeq = Number(cursorMessageId)
+                    const seqArg = Number.isFinite(parsedSeq) && parsedSeq > 0 ? parsedSeq : undefined
                     const history = await (roomId > 0
-                        ? bot.getPrivateMessageHistory(roomId, Number(cursorMessageId))
-                        : bot.getGroupMessageHistory(-roomId, Number(cursorMessageId)))
+                        ? bot.getPrivateMessageHistory(roomId, seqArg)
+                        : bot.getGroupMessageHistory(-roomId, seqArg))
                     pages++
                     const batchMessages: Message[] = []
                     let batchBestLastMessage: Room['lastMessage'] | null = null
@@ -1633,7 +1673,7 @@ const adapter: typeof oicqAdapter = {
                         const data = history.messages[i]
                         if (minDate && data.time * 1000 < minDate) {
                             reachedMinDate = true
-                            break
+                            continue
                         }
                         const message: Message = {
                             senderId: data.sender.user_id,
@@ -1686,7 +1726,7 @@ const adapter: typeof oicqAdapter = {
                     }
 
                     scannedCount += batchMessages.length
-                    const firstOwnMsg = roomId < 0 ? batchMessages[0] : batchMessages.find((e) => e.senderId == uin)
+                    const firstOwnMsg = batchMessages[0]
                     const firstMsgExists = firstOwnMsg && (await storage.getMessage(roomId, firstOwnMsg._id as string))
 
                     if (batchMessages.length > 0) {
@@ -2146,17 +2186,25 @@ const adapter: typeof oicqAdapter = {
                     await fsP.writeFile(p, file as any)
                     file = p
                 }
-                await bot.gfsUpload(gid, file, pid, name)
-                if (file.startsWith('/app/.config/QQ/NapCat/temp')) {
-                    await fsP.unlink(file)
+                try {
+                    await bot.gfsUpload(gid, file, name || path.basename(file), pid || '/')
+                } finally {
+                    if (typeof file === 'string' && file.startsWith('/app/.config/QQ/NapCat/temp')) {
+                        await fsP.unlink(file).catch(() => {})
+                    }
                 }
             },
             download,
         } as any
     },
-    getPrivateFileUrl: async (fileId: string, cb) => {
-        const { url } = await bot.getPrivateFileUrl(fileId)
-        cb(url)
+    getPrivateFileUrl: async (fileId: string, cb?: (url: string) => void) => {
+        try {
+            const { url } = await bot.getPrivateFileUrl(fileId)
+            cb?.(url || '')
+        } catch (error) {
+            console.error('getPrivateFileUrl error:', error)
+            cb?.('')
+        }
     },
 
     // 未支持动作
