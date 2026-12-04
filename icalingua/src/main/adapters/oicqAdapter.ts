@@ -286,9 +286,11 @@ const eventHandlers = {
             room.priority = groupId ? 2 : 4
         }
 
+        const win = getMainWindow()
+        const isMainActive = Boolean(win && !win.isDestroyed() && win.isFocused() && win.isVisible())
         if (
             !isAppLocked() &&
-            (!getMainWindow().isFocused() || !getMainWindow().isVisible() || roomId !== ui.getSelectedRoomId()) &&
+            (!isMainActive || roomId !== ui.getSelectedRoomId()) &&
             (room.priority >= getConfig().priority || at === true || (at && !getConfig().disableAtAll)) &&
             !isSelfMsg &&
             !getConfig().disableNotification
@@ -403,7 +405,7 @@ const eventHandlers = {
             }
         }
 
-        if (room.roomId === ui.getSelectedRoomId() && getMainWindow().isFocused()) {
+        if (room.roomId === ui.getSelectedRoomId() && isMainActive) {
             //当前处于此会话界面
             adapter.reportRead(data.message_id)
             room.at = room.at && !isSelfMsg
@@ -1533,9 +1535,9 @@ const adapter: OicqAdapter = {
     setGroupKick(gin: number, uin: number): any {
         bot.setGroupKick(gin, uin)
     },
-    setGroupLeave(gin: number): any {
-        bot.setGroupLeave(gin)
-        if (ui.getSelectedRoomId() === gin) ui.setShutUp(true)
+    setGroupLeave(gin: number, isDismiss?: boolean): any {
+        bot.setGroupLeave(gin, Boolean(isDismiss))
+        if (ui.getSelectedRoomId() === -Math.abs(gin)) ui.setShutUp(true)
     },
     setGroupBan(gin: number, uin: number, duration?: number): any {
         if (uin === 0) bot.setGroupWholeBan(gin, duration > 0)

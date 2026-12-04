@@ -370,8 +370,8 @@ const ipc = {
     setGroupKick(gin: number, uin: number) {
         ipcRenderer.send('setGroupKick', gin, uin)
     },
-    setGroupLeave(gin: number) {
-        ipcRenderer.send('setGroupLeave', gin)
+    setGroupLeave(gin: number, isDismiss: boolean = false) {
+        ipcRenderer.send('setGroupLeave', gin, isDismiss)
     },
     setGroupBan(gin: number, uin: number, duration?: number) {
         ipcRenderer.send('setGroupBan', gin, uin, duration)
