@@ -86,11 +86,12 @@ export default {
             else this.$emit('close-forward-panel')
         },
         recallMsgs() {
+            const targetRoomId = this.roomId
             this.msgsToForward.forEach((msg, index) => {
                 const waitTime = Math.floor(index / 5) * 1000
                 setTimeout(
                     () => {
-                        ipc.deleteMessage(this.roomId, msg._id)
+                        ipc.deleteMessage(targetRoomId, msg._id)
                     },
                     index * 200 + waitTime,
                 )
@@ -125,6 +126,7 @@ export default {
             }
         },
         async batchPlusOne() {
+            const targetRoomId = this.roomId
             const msgsToForward = this.msgsToForward.slice()
             this.stopForward(false)
             let count = 0
@@ -132,7 +134,7 @@ export default {
                 const type = msg.file?.type
                 if (!msg.flash && !msg.markdown && (!type || type.startsWith('image/') || type.startsWith('audio/'))) {
                     const msgToSend = createPlusOneMessage(msg, {
-                        roomId: this.roomId,
+                        roomId: targetRoomId,
                     })
                     ipc.sendMessage(msgToSend)
                     count++
