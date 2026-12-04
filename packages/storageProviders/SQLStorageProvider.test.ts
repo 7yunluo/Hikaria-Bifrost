@@ -375,7 +375,7 @@ test('does not auto-migrate legacy At messages and supports manual migration', a
         const metadata = await provider.db('dbMetadata').where('name', 'messageAtMarkupVersion').first()
 
         const version = await provider.db('dbVersion').first()
-        assert.equal(Number(version?.dbVersion), 26)
+        assert.equal(Number(version?.dbVersion), 27)
         assert.equal(metadata?.value, '1')
         const migratedMessageCount = await provider.db('messages').where('time', 100).count({ count: '*' }).first()
         assert.equal(Number(migratedMessageCount?.count), 601)
@@ -791,6 +791,55 @@ test('removeMessages deletes normal, recalled, system and time-drifted messages 
         const searchKeep = await provider.searchMessages(roomId, 'keep-this', 0, 20)
         assert.equal(searchKeep.length, 1)
         assert.ok(rebuildCalls.length >= 2)
+    } finally {
+        await provider.close()
+        fs.rmSync(directory, { recursive: true, force: true })
+    }
+})
+
+test('SQLStorageProvider.getFirstUnreadRoom returns deserialized Room object', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'icalingua-sql-unread-'))
+    const factory: MessageSearchIndexFactory = () =>
+        ({
+            isReady: false,
+            async open() {},
+            async close() {},
+            async requestRebuild() {},
+            async searchTimes() {
+                return []
+            },
+            async syncMessages() {},
+            async markDirty() {},
+            async validate() {},
+        }) as any
+    const provider = new SQLStorageProvider(
+        'unread-room-test',
+        'sqlite3',
+        { dataPath: directory },
+        (error) => {
+            throw error
+        },
+        factory,
+    )
+    try {
+        await provider.connect()
+        await provider.addRoom({
+            roomId: -2001,
+            roomName: 'Unread Group',
+            index: 0,
+            unreadCount: 3,
+            priority: 4,
+            utime: 2000,
+            users: [{ _id: 1, username: 'Alice' }],
+            lastMessage: { content: 'hi', timestamp: '10:00', username: 'Alice' },
+            at: false,
+        } as any)
+        const firstUnread = await provider.getFirstUnreadRoom(2)
+        assert.ok(firstUnread)
+        assert.equal(firstUnread.roomId, -2001)
+        assert.equal(typeof firstUnread.roomId, 'number')
+        assert.deepEqual(firstUnread.lastMessage, { content: 'hi', timestamp: '10:00', username: 'Alice' })
+        assert.equal(firstUnread.at, false)
     } finally {
         await provider.close()
         fs.rmSync(directory, { recursive: true, force: true })
