@@ -54,7 +54,6 @@ export const userConfig: UserConfig = fs.existsSync(USER_CONFIG_PATH)
     : { account: emptyLoginForm }
 if (!userConfig.account) userConfig.account = Object.assign({}, emptyLoginForm)
 Object.keys(emptyLoginForm).forEach((key) => {
-    console.log(key, userConfig.account[key], emptyLoginForm[key])
     if (userConfig.account[key] === undefined) userConfig.account[key] = emptyLoginForm[key]
 })
 export const saveUserConfig = () => {

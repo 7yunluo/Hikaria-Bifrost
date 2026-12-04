@@ -4,8 +4,12 @@ export type OicqEventEntry = readonly [event: string, listener: (...args: any[])
 
 export interface OicqBotLike {
     readonly uin: number
+    config?: { reconn_interval?: number; kickoff?: boolean }
     on(event: string, listener: (...args: any[]) => void): any
     off(event: string, listener: (...args: any[]) => void): any
+    removeAllListeners?: (event?: string) => any
+    login?: (...args: any[]) => any
+    _connect?: (...args: any[]) => any
     terminate?: () => void
 }
 
@@ -164,6 +168,18 @@ export class OicqBotLifecycle<T extends OicqBotLike> {
         }
 
         if (options.terminate !== false) {
+            if (target.config) {
+                target.config.reconn_interval = 0
+                target.config.kickoff = false
+            }
+            target.removeAllListeners?.('internal.network')
+            target.removeAllListeners?.('internal.kickoff')
+            if (typeof target.login === 'function') {
+                target.login = () => {}
+            }
+            if (typeof target._connect === 'function') {
+                target._connect = () => {}
+            }
             try {
                 target.terminate?.()
             } catch {

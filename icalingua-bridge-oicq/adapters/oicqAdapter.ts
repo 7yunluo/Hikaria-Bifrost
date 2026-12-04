@@ -100,7 +100,7 @@ import { convertLegacyIcalinguaAt, decodeIcalinguaAtName, findIcalinguaAtMarkup 
 import ChatGroup from '@icalingua/types/ChatGroup'
 import SpecialFeature from '@icalingua/types/SpecialFeature'
 import formatDuration from '../utils/formatDuration'
-import { acquireUploadedFile, releaseUploadedFile } from '../utils/uploadFileManager'
+import { acquireUploadedFile, isValidUploadHash, releaseUploadedFile } from '../utils/uploadFileManager'
 import { uploadGroupFileReliable } from '../utils/gfsUpload'
 import { NTVideoSceneUnavailableError, uploadNTVideo } from '../utils/ntVideoUpload'
 import { cleanProfileText } from '../utils/cleanProfileText'
@@ -142,6 +142,12 @@ let storageUin: number | null = null
 let sendOnlineDataInterval: ReturnType<typeof setInterval> | null = null
 let offlineCheckInterval: ReturnType<typeof setInterval> | null = null
 let offlineNotifyTimeout: ReturnType<typeof setTimeout> | null = null
+const clearSendOnlineDataInterval = () => {
+    if (sendOnlineDataInterval) {
+        clearInterval(sendOnlineDataInterval)
+        sendOnlineDataInterval = null
+    }
+}
 const clearOfflineCheckInterval = () => {
     if (offlineCheckInterval) {
         clearInterval(offlineCheckInterval)
@@ -506,7 +512,7 @@ const eventHandlers = {
             }
             await storage.addRoom(room)
         } else {
-            if (!room.roomName.startsWith(roomName) && data.post_type === 'message') {
+            if (roomName && !String(room.roomName || '').startsWith(roomName) && data.post_type === 'message') {
                 room.roomName = roomName
             }
         }
@@ -968,7 +974,7 @@ const eventHandlers = {
         room.lastMessage = {
             content: message.content,
             username: '',
-            timestamp: formatDate('hh:mm', new Date(data.time)),
+            timestamp: formatDate('hh:mm', now),
             userId: data.operator_id,
         }
         clients.addMessage(roomId, message)
@@ -1041,7 +1047,7 @@ const eventHandlers = {
         room.lastMessage = {
             content: message.content,
             username: '',
-            timestamp: formatDate('hh:mm', new Date(data.time)),
+            timestamp: formatDate('hh:mm', now),
         }
         clients.addMessage(roomId, message)
         clients.updateRoom(room)
@@ -1122,7 +1128,7 @@ const eventHandlers = {
         room.lastMessage = {
             content: message.content,
             username: '',
-            timestamp: formatDate('hh:mm', new Date(data.time)),
+            timestamp: formatDate('hh:mm', now),
         }
         clients.addMessage(roomId, message)
         clients.updateRoom(room)
@@ -1167,7 +1173,7 @@ const eventHandlers = {
         room.lastMessage = {
             content: message.content,
             username: '',
-            timestamp: formatDate('hh:mm', new Date(data.time)),
+            timestamp: formatDate('hh:mm', now),
             userId: data.operator_id,
         }
         clients.addMessage(roomId, message)
@@ -1293,7 +1299,9 @@ const loginHandlers = {
             }
         }
         if (!botLifecycle.isCurrentBot(targetBot)) return
-        botLifecycle.ensureEventHandlersAttached(targetBot, getEventHandlerEntries())
+        if (!botLifecycle.ensureEventHandlersAttached(targetBot, getEventHandlerEntries())) {
+            return
+        }
         clearOfflineCheckInterval()
         if (!adapter.loggedIn) {
             adapter.loggedIn = true
@@ -1734,7 +1742,8 @@ const adapter = {
         }
     },
     reportRead(messageId: string): any {
-        bot.reportReaded(messageId)
+        if (!bot || typeof messageId !== 'string' || !messageId) return
+        void Promise.resolve(bot.reportReaded(messageId)).catch(() => {})
     },
     async getGroupMembers(group: number, resolve) {
         const groupId = normalizeGroupId(group)
@@ -1877,7 +1886,14 @@ const adapter = {
         }
         if (!room) room = await storage.getRoom(roomId)
         if (!roomId) roomId = room.roomId
-        if (file && ((file.type && !file.type.includes('image') && !file.type.startsWith('audio')) || !file.type)) {
+        const hasMediaPayload = Boolean(media && media.length)
+        const isChunkedFile = Boolean(
+            file &&
+            ((file.type && !file.type.includes('image') && !file.type.startsWith('audio')) ||
+                !file.type ||
+                (isValidUploadHash(file.path) && !hasMediaPayload)),
+        )
+        if (isChunkedFile) {
             const acquired = acquireUploadedFile(file.path)
             if (!acquired) {
                 const errMsg = '文件上传失败：找不到已上传的文件'
@@ -2020,6 +2036,8 @@ const adapter = {
                     clients.closeLoading()
                     return false
                 }
+            } else if (img.type?.startsWith('audio/')) {
+                console.warn('跳过缺少 fid/base64 数据的音频媒体项:', img.url || img.type)
             } else if (img.b64) {
                 chain.push({
                     type: 'image',
@@ -2319,7 +2337,30 @@ const adapter = {
         const form = mergeLoginFormPreservingExisting(rawForm, userConfig.account)
         const nextConfigKey = getOicqClientConfigKey(form)
         if (shouldRecreateOicqBot(bot, botLifecycle.getCurrentConfigKey(), form, loginError)) {
+            let apkInfo: Record<string, any> | undefined
+            if (Number(form.protocol) === -1 && form.apkInfo) {
+                try {
+                    const parsedApkInfo = JSON.parse(form.apkInfo)
+                    if (!parsedApkInfo || typeof parsedApkInfo !== 'object' || Array.isArray(parsedApkInfo)) {
+                        throw new Error('apkInfo 必须是 JSON 对象')
+                    }
+                    if (parsedApkInfo.sign !== undefined) {
+                        if (typeof parsedApkInfo.sign !== 'string') {
+                            throw new Error('apkInfo.sign 必须是 hex 字符串')
+                        }
+                        parsedApkInfo.sign = Buffer.from(parsedApkInfo.sign, 'hex')
+                    }
+                    apkInfo = parsedApkInfo
+                } catch (err) {
+                    const msg = err instanceof Error ? err.message : String(err)
+                    broadcast('login-error', `自定义 APK Info JSON 格式错误: ${msg}`)
+                    if (!bot) loginError = true
+                    return
+                }
+            }
             loginError = false
+            adapter.loggedIn = false
+            clearSendOnlineDataInterval()
             clearOfflineCheckInterval()
             lastCheckedGroupSeq.clear()
             latestHistorySyncProgress = null
@@ -2329,20 +2370,6 @@ const adapter = {
             const filepath = path.join(require.main ? require.main.path : process.cwd(), 'data', String(form.username))
             const devicepath = path.join(filepath, `device-${String(form.username)}.json`)
             if (!fs.existsSync(devicepath)) adapter.randomDevice(Number(form.username))
-            let apkInfo: Record<string, any> | undefined
-            if (Number(form.protocol) === -1 && form.apkInfo) {
-                try {
-                    apkInfo = JSON.parse(form.apkInfo)
-                } catch (err) {
-                    const msg = err instanceof Error ? err.message : String(err)
-                    broadcast('login-error', `自定义 APK Info JSON 格式错误: ${msg}`)
-                    loginError = true
-                    return
-                }
-            }
-            if (apkInfo && apkInfo.sign) {
-                apkInfo.sign = Buffer.from(apkInfo.sign, 'hex')
-            }
             const createdBot = createClient(Number(form.username), {
                 platform: Number(form.protocol),
                 ignore_self: false,
@@ -2577,6 +2604,7 @@ const adapter = {
         callback(messages)
     },
     reLogin() {
+        if (!bot || !botLifecycle.isCurrentBot(bot)) return
         bot.login()
     },
     updateRoom(roomId: number, room: Partial<Room>) {
@@ -2960,7 +2988,7 @@ const adapter = {
                         const data = rawList[i]
                         if (minDate && data.time * 1000 < minDate) {
                             reachedMinDate = true
-                            break
+                            continue
                         }
                         activeRawList.push(data)
                     }
@@ -3549,6 +3577,7 @@ const adapter = {
         return result
     },
     async sendOnlineData(target?: Socket) {
+        if (!bot || !botLifecycle.isCurrentBot(bot)) return
         sendOnlineState(target)
         await clients.sendRoomSnapshot(storage, target)
     },
@@ -3656,8 +3685,13 @@ const adapter = {
         else bot.submitSMSCode(smsCode)
     },
     randomDevice(username: number) {
-        const filepath = path.join(require.main ? require.main.path : process.cwd(), 'data', String(username))
-        const devicepath = path.join(filepath, `device-${String(username)}.json`)
+        const uin = Number(username)
+        if (!Number.isSafeInteger(uin) || uin <= 0) return
+        const uinStr = String(uin)
+        const dataRoot = path.resolve(require.main ? require.main.path : process.cwd(), 'data')
+        const filepath = path.resolve(dataRoot, uinStr)
+        if (!filepath.startsWith(dataRoot + path.sep)) return
+        const devicepath = path.join(filepath, `device-${uinStr}.json`)
         const randomString = (length: number, num: boolean = false) => {
             let result = ''
             const map = num ? '0123456789' : '0123456789abcdef'
@@ -3683,7 +3717,7 @@ const adapter = {
         const imei = _genIMEI()
         const md5 = (data: string) => crypto.createHash('md5').update(data).digest()
         const device = `{
-        "--begin--":    "该设备文件为尝试解决${username}的风控时随机生成。",
+        "--begin--":    "该设备文件为尝试解决${uinStr}的风控时随机生成。",
         "--version--":  2,
         "product":      "M2012K11AC",
         "device":       "alioth",
@@ -3707,6 +3741,9 @@ const adapter = {
         }
         fs.mkdirSync(filepath, { recursive: true, mode: 0o755 })
         fs.writeFileSync(devicepath, device, { mode: 0o600 })
+        if (bot && bot.uin === uin) {
+            loginError = true
+        }
     },
     async sendPacket(type: string, cmd: string, body: any, cb) {
         if (type === 'Uni') cb(await bot.sendUni(cmd, pb.encode(body)))
@@ -3762,6 +3799,7 @@ const adapter = {
         if (devices.error) {
             console.error(devices.error)
             cb([])
+            return
         }
         cb(devices.data)
     },
@@ -3769,8 +3807,21 @@ const adapter = {
         return await bot.delDevLoginInfo(flag)
     },
 
-    getPrivateFileUrl(fileId: string, cb): any {
-        throw new Error('Not implemented')
+    async getPrivateFileUrl(fileId: string, cb?: (url: string) => void): Promise<string> {
+        if (!fileId || !bot || typeof (bot as any).getC2CFileUrl !== 'function') {
+            cb?.('')
+            return ''
+        }
+        try {
+            const res = await (bot as any).getC2CFileUrl(fileId)
+            const url = !res?.error && typeof res?.data === 'string' ? res.data : ''
+            cb?.(url)
+            return url
+        } catch (error) {
+            console.error('getPrivateFileUrl error:', error)
+            cb?.('')
+            return ''
+        }
     },
 
     async getSelfProfile(): Promise<SelfProfileResponse> {
