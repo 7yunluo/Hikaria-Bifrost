@@ -56,7 +56,7 @@ import createRoom from '../utils/createRoom'
 import { encodeGroupMessageId, encodePrivateMessageId, decodeMessageId } from '../utils/milkyMessageId'
 import { milkySegmentsToOicq, oicqSegmentsToMilky, oicqToMilkySegment } from '../utils/milkySegmentConverter'
 import { OutgoingSegment } from '@saltify/milky-types'
-import { acquireUploadedFile, releaseUploadedFile, getTempDir } from '../utils/uploadFileManager'
+import { acquireUploadedFile, isValidUploadHash, releaseUploadedFile, getTempDir } from '../utils/uploadFileManager'
 import fs from 'fs'
 import path from 'path'
 import crypto from 'crypto'
@@ -321,6 +321,29 @@ const processMessageRkey = async (message: Message): Promise<void> => {
     }
 }
 
+const normalizeMilkyOicqSegments = (
+    oicqMessage: MessageElem[],
+    roomId: number,
+    isGroup: boolean,
+    peerId: number,
+): MessageElem[] => {
+    for (let i = 0; i < oicqMessage.length; i++) {
+        const seg = oicqMessage[i]
+        if (seg.type === 'reply') {
+            const replySeq = Number(seg.data.id)
+            if (isGroup) {
+                seg.data.id = encodeGroupMessageId(peerId, 0, replySeq, 0)
+            } else {
+                seg.data.id = encodePrivateMessageId(peerId, replySeq, 0, false)
+            }
+        } else if (seg.type === 'file' && !isGroup && seg.data.fid) {
+            // 私聊文件：在 fid 前面加上 user_id，格式变为 user_id|file_id|file_hash
+            seg.data.fid = `${roomId}|${seg.data.fid}`
+        }
+    }
+    return oicqMessage
+}
+
 const initStorage = async () => {
     try {
         switch (loginForm.storageType) {
@@ -463,26 +486,13 @@ const attachEventHandler = () => {
 
         // 转换消息段并处理
         debug('segments', data.segments)
-        const oicqMessage = milkySegmentsToOicq(data.segments)
+        const oicqMessage = normalizeMilkyOicqSegments(
+            milkySegmentsToOicq(data.segments),
+            roomId,
+            isGroup,
+            isGroup ? groupId : Number(data.peer_id),
+        )
         debug('oicqMessage', oicqMessage)
-
-        // 处理 reply 消息段中的 message_seq 转换为完整的 messageId
-        // 以及私聊文件消息段补充 user_id
-        for (let i = 0; i < oicqMessage.length; i++) {
-            const seg = oicqMessage[i]
-            if (seg.type === 'reply') {
-                const replySeq = Number(seg.data.id)
-                // 构造回复消息的 ID
-                if (isGroup) {
-                    seg.data.id = encodeGroupMessageId(groupId, 0, replySeq, 0)
-                } else {
-                    seg.data.id = encodePrivateMessageId(Number(data.peer_id), replySeq, 0, false)
-                }
-            } else if (seg.type === 'file' && !isGroup && seg.data.fid) {
-                // 私聊文件：在 fid 前面加上 user_id，格式变为 user_id|file_id|file_hash
-                seg.data.fid = `${roomId}|${seg.data.fid}`
-            }
-        }
 
         const lastMessage = {
             content: '',
@@ -1187,11 +1197,14 @@ const adapter: typeof oicqAdapter = {
         if (!room) room = await storage.getRoom(roomId)
         if (!roomId) roomId = room.roomId
 
-        // 语音消息处理
-        if (file && file.type && file.type.startsWith('audio')) {
+        const hasMediaPayload = Boolean(media && media.length)
+        const isChunkedHash = Boolean(file && isValidUploadHash(file.path) && !hasMediaPayload)
+
+        // 语音消息处理（不含按 SHA-256 分片上传的普通音频文件）
+        if (file && file.type && file.type.startsWith('audio') && !isChunkedHash) {
+            let tempFilePath: string | null = null
             try {
                 let audioUri: string
-                let tempFilePath: string | null = null
 
                 if (media && media.length && media[0].b64) {
                     // 从 base64 数据创建临时文件
@@ -1227,7 +1240,14 @@ const adapter: typeof oicqAdapter = {
                     await bot.sendGroupMessage(-roomId, chain)
                 }
 
-                // 清理临时文件
+                return
+            } catch (e) {
+                clients.notifyError({
+                    title: '语音发送失败',
+                    message: e.message,
+                })
+                return
+            } finally {
                 if (tempFilePath && fs.existsSync(tempFilePath)) {
                     try {
                         fs.unlinkSync(tempFilePath)
@@ -1235,21 +1255,12 @@ const adapter: typeof oicqAdapter = {
                         console.error('清理临时语音文件失败:', e)
                     }
                 }
-
                 clients.closeLoading()
-                return
-            } catch (e) {
-                clients.notifyError({
-                    title: '语音发送失败',
-                    message: e.message,
-                })
-                clients.closeLoading()
-                return
             }
         }
 
         // 文件或原生视频上传
-        if (file && ((file.type && !file.type.includes('image')) || !file.type)) {
+        if (file && ((file.type && !file.type.includes('image')) || !file.type || isChunkedHash)) {
             const acquired = acquireUploadedFile(file.path)
             if (!acquired) {
                 const errMsg = '文件上传失败：找不到已上传的文件'
@@ -1288,7 +1299,21 @@ const adapter: typeof oicqAdapter = {
         const appendMedia = (index: number) => {
             const img = media?.[index]
             if (!img || consumedMedia.has(index)) return
-            if (img.b64) {
+            if (img.type?.startsWith('audio/')) {
+                const audioUri = img.b64
+                    ? 'base64://' + img.b64.replace(/^data:.+;base64,/, '')
+                    : img.url
+                      ? img.url.startsWith('http')
+                          ? img.url
+                          : `file://${img.url}`
+                      : undefined
+                if (audioUri) {
+                    chain.push({
+                        type: 'record',
+                        data: { uri: audioUri },
+                    })
+                }
+            } else if (img.b64) {
                 chain.push({
                     type: 'image',
                     data: {
@@ -1460,7 +1485,15 @@ const adapter: typeof oicqAdapter = {
             const peerId = decoded.type === 'group' ? decoded.groupId : decoded.peerId
             const result = await bot.getMessage(scene, peerId, decoded.messageSeq)
             const msg = result.message
-            const oicqMessage = milkySegmentsToOicq(msg.segments)
+            const msgIsGroup = msg.message_scene === 'group'
+            const msgPeerId = Number(msg.peer_id)
+            const msgRoomId = msgIsGroup ? -msgPeerId : msgPeerId
+            const oicqMessage = normalizeMilkyOicqSegments(
+                milkySegmentsToOicq(msg.segments),
+                msgRoomId,
+                msgIsGroup,
+                msgPeerId,
+            )
             return {
                 data: {
                     message: oicqMessage,
@@ -1526,7 +1559,7 @@ const adapter: typeof oicqAdapter = {
             let startSeq: number | undefined
             if (messageId) {
                 const decoded = decodeMessageId(messageId)
-                if (decoded) {
+                if (decoded && decoded.messageSeq > 0) {
                     startSeq = decoded.messageSeq
                 }
             }
@@ -1554,13 +1587,14 @@ const adapter: typeof oicqAdapter = {
                         break
                     }
                     const batchMessages: Message[] = []
+                    let firstRetainedRawMsg: (typeof history.messages)[number] | undefined
                     let batchBestLastMessage: Room['lastMessage'] | null = null
                     let batchBestTime = 0
                     for (const msg of history.messages) {
                         if (minDate && msg.time * 1000 < minDate) {
-                            console.log('reached minDate, stopping')
+                            console.log('reached minDate, skipping older message')
                             reachedMinDate = true
-                            break
+                            continue
                         }
                         const senderId = Number(msg.sender_id)
                         const isSelfMsg = senderId === uin
@@ -1587,12 +1621,18 @@ const adapter: typeof oicqAdapter = {
                             title: isGroup && msg.group_member ? msg.group_member.title : undefined,
                             files: [],
                         }
-                        const oicqMessage = milkySegmentsToOicq(msg.segments)
+                        const oicqMessage = normalizeMilkyOicqSegments(
+                            milkySegmentsToOicq(msg.segments),
+                            roomId,
+                            isGroup,
+                            peerId,
+                        )
                         const lastMsgDraft: { content?: string } = { content: '' }
                         try {
                             await processMessage(oicqMessage, message, lastMsgDraft, roomId, true)
                             await processMessageRkey(message)
                             if (await storage.isChatIgnored(senderId)) message.hide = true
+                            if (!firstRetainedRawMsg) firstRetainedRawMsg = msg
                             batchMessages.push(message)
                             const preview = buildRoomLastMessageFromMessage(
                                 message,
@@ -1610,7 +1650,7 @@ const adapter: typeof oicqAdapter = {
 
                     scannedCount += batchMessages.length
                     const firstMsg = batchMessages[0]
-                    const firstRawMsg = history.messages[0]
+                    const firstRawMsg = firstRetainedRawMsg
                     let firstMsgExists = false
                     if (firstMsg && firstRawMsg) {
                         const msgIdWithTime = isGroup
@@ -2548,7 +2588,11 @@ const adapter: typeof oicqAdapter = {
     async getRoamingStamp(no_cache, cb) {
         try {
             const result = await bot.getCustomFaceUrlList()
-            cb(result.urls || [])
+            const stamps = (result.urls || []).map((url, index) => ({
+                id: index,
+                url,
+            }))
+            cb(stamps)
         } catch (e) {
             debug('获取收藏表情失败:', e.message)
             cb([])
