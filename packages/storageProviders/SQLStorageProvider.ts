@@ -1176,7 +1176,7 @@ export default class SQLStorageProvider implements StorageProvider {
                 .orderBy('utime', 'desc')
                 .select('*')
                 .first()
-            return unreadRoom || null
+            return unreadRoom ? this.roomConFromDB(unreadRoom) : null
         } catch (e) {
             this.errorHandle(e)
         }

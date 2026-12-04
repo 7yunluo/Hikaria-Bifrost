@@ -492,10 +492,12 @@ export default class RedisStorageProvider implements StorageProvider {
         const roomKeys = await this.redis.zrevrange(`${this.qid}:rooms:keyList`, 0, -1)
         const roomsPAry = roomKeys.map(async (key) => {
             const room = await this.redis.hget(`${this.qid}:rooms:rooms`, key)
-            const pRoom = JSON.parse(room) as Room
+            if (!room) return null
+            const pRoom = JSON.parse(room) as Room | null
+            if (!pRoom) return null
             return { ...pRoom, roomId: Number(pRoom.roomId) }
         })
-        const rooms = (await Promise.all(roomsPAry)) as Room[]
+        const rooms = (await Promise.all(roomsPAry)).filter((room): room is Room => room !== null)
         return rooms
     }
 
@@ -508,8 +510,13 @@ export default class RedisStorageProvider implements StorageProvider {
         const raw = await this.redis.hget(`${this.qid}:chatGroups:rooms`, `${name}`)
         const chatGroupInDB = raw ? (JSON.parse(raw) as ChatGroup) : {}
         const chatGroupToUpdate = { ...chatGroupInDB, ...chatGroup }
-        await this.redis.hset(`${this.qid}:chatGroups:rooms`, `${name}`, JSON.stringify(chatGroupToUpdate))
-        await this.redis.zadd(`${this.qid}:rooms:keyList`, Number(chatGroupToUpdate.index || 0), `${name}`)
+        const targetName = chatGroupToUpdate.name || name
+        if (targetName !== name) {
+            await this.redis.hdel(`${this.qid}:chatGroups:rooms`, `${name}`)
+            await this.redis.zrem(`${this.qid}:chatGroups:keyList`, `${name}`)
+        }
+        await this.redis.hset(`${this.qid}:chatGroups:rooms`, `${targetName}`, JSON.stringify(chatGroupToUpdate))
+        await this.redis.zadd(`${this.qid}:chatGroups:keyList`, Number(chatGroupToUpdate.index || 0), `${targetName}`)
     }
 
     /** 实现 {@link StorageProvider} 类的 `addChatGroup` 方法，
@@ -519,8 +526,7 @@ export default class RedisStorageProvider implements StorageProvider {
      */
     async addChatGroup(chatGroup: ChatGroup): Promise<void> {
         await this.redis.hset(`${this.qid}:chatGroups:rooms`, `${chatGroup.name}`, JSON.stringify(chatGroup))
-        if (chatGroup.index)
-            await this.redis.zadd(`${this.qid}:chatGroups:keyList`, chatGroup.index, `${chatGroup.name}`)
+        await this.redis.zadd(`${this.qid}:chatGroups:keyList`, Number(chatGroup.index ?? 0), `${chatGroup.name}`)
     }
 
     /** 实现 {@link StorageProvider} 类的 `removeChatGroup` 方法，
@@ -539,13 +545,13 @@ export default class RedisStorageProvider implements StorageProvider {
      * 在登录成功后调用。
      */
     async getAllChatGroups(): Promise<ChatGroup[]> {
-        const chatGroupsKeys = await this.redis.zrevrange(`${this.qid}:chatGroups:keyList`, 0, -1)
+        const chatGroupsKeys = await this.redis.zrange(`${this.qid}:chatGroups:keyList`, 0, -1)
         const chatGroupsPAry = chatGroupsKeys.map(async (key) => {
             const chatGroup = await this.redis.hget(`${this.qid}:chatGroups:rooms`, key)
-            const pChatGroup = JSON.parse(chatGroup) as ChatGroup
-            return pChatGroup
+            if (!chatGroup) return null
+            return JSON.parse(chatGroup) as ChatGroup | null
         })
-        const chatGroups = (await Promise.all(chatGroupsPAry)) as ChatGroup[]
+        const chatGroups = (await Promise.all(chatGroupsPAry)).filter((group): group is ChatGroup => group !== null)
         return chatGroups
     }
 
@@ -1039,12 +1045,13 @@ export default class RedisStorageProvider implements StorageProvider {
      * 在登录成功与每次收到消息后调用。
      */
     async getUnreadCount(priority: number): Promise<number> {
-        const keyAry = await this.redis.zrangebyscore(`${this.qid}:rooms:priority`, priority, priority)
+        const keyAry = await this.redis.zrangebyscore(`${this.qid}:rooms:priority`, priority, '+inf')
         const roomsUnreadAry = await Promise.all(
             keyAry.map(async (key) => {
                 const room = await this.redis.hget(`${this.qid}:rooms:rooms`, key)
-                const pRoom = JSON.parse(room) as Room
-                return pRoom.unreadCount
+                if (!room) return 0
+                const pRoom = JSON.parse(room) as Room | null
+                return pRoom?.unreadCount || 0
             }),
         )
         return compact(roomsUnreadAry).length
@@ -1056,12 +1063,24 @@ export default class RedisStorageProvider implements StorageProvider {
      * 调用情况未知。
      */
     async getFirstUnreadRoom(priority: number): Promise<Room> {
-        const keyAry = await this.redis.zrangebyscore(`${this.qid}:rooms:priority`, priority, priority)
+        const keyAry = await this.redis.zrangebyscore(`${this.qid}:rooms:priority`, priority, '+inf')
         if (keyAry.length === 0) {
-            return undefined
+            return null
         }
-        const room = await this.redis.hget(`${this.qid}:rooms:rooms`, keyAry[0])
-        const pRoom = JSON.parse(room) as Room
-        return pRoom
+        const candidates = (
+            await Promise.all(
+                keyAry.map(async (key) => {
+                    const raw = await this.redis.hget(`${this.qid}:rooms:rooms`, key)
+                    if (!raw) return null
+                    const pRoom = JSON.parse(raw) as Room | null
+                    return pRoom ? { ...pRoom, roomId: Number(pRoom.roomId) } : null
+                }),
+            )
+        ).filter((room): room is Room => room !== null && Number(room.unreadCount || 0) > 0)
+        if (!candidates.length) {
+            return null
+        }
+        candidates.sort((a, b) => Number(b.utime || 0) - Number(a.utime || 0))
+        return candidates[0]
     }
 }
