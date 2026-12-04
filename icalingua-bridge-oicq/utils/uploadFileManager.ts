@@ -4,6 +4,9 @@ import path from 'path'
 import os from 'os'
 
 const CHUNK_SIZE = 512 * 1024
+const VALID_HASH_RE = /^[a-f0-9]{64}$/i
+
+export const isValidUploadHash = (hash: unknown): hash is string => typeof hash === 'string' && VALID_HASH_RE.test(hash)
 
 type UploadingFile = {
     fileName: string
@@ -192,14 +195,14 @@ const verifyFileIntegrityOnce = (hash: string, file: UploadingFile): Promise<boo
     return file.verifyPromise
 }
 
-export const evictCompletedCacheIfNeeded = (now = Date.now()) => {
+export const evictCompletedCacheIfNeeded = (now = Date.now(), protectedHash?: string) => {
     for (const [hash, file] of Array.from(fileMap.entries())) {
         if (!file.completed || file.activeRefs > 0) continue
         if (!isDiskFileValid(file)) {
             removeEntryAndFile(hash, file)
             continue
         }
-        if (file.completedAt !== null && now - file.completedAt > completedTtlMs) {
+        if (hash !== protectedHash && file.completedAt !== null && now - file.completedAt > completedTtlMs) {
             removeEntryAndFile(hash, file)
         }
     }
@@ -219,7 +222,7 @@ export const evictCompletedCacheIfNeeded = (now = Date.now()) => {
 
     for (const [hash, file] of Array.from(fileMap.entries())) {
         if (totalBytes <= maxCacheBytes && completedCount <= maxCacheEntries) break
-        if (!file.completed || file.activeRefs > 0) continue
+        if (!file.completed || file.activeRefs > 0 || hash === protectedHash) continue
         removeEntryAndFile(hash, file)
         totalBytes -= file.size
         completedCount -= 1
@@ -266,8 +269,9 @@ export const cleanupStaleUploads = (now = Date.now()) => {
 
 const createFreshUploadEntry = (fileName: string, hash: string, fileSize: number): RequestUploadResponse => {
     const filePath = path.join(tempDir, `upload-${hash}`)
+    let fd: number | null = null
     try {
-        const fd = fs.openSync(filePath, 'w+')
+        fd = fs.openSync(filePath, 'w+')
         fs.ftruncateSync(fd, fileSize)
 
         const entry: UploadingFile = {
@@ -289,11 +293,20 @@ const createFreshUploadEntry = (fileName: string, hash: string, fileSize: number
             } catch {
                 // ignore
             }
+            fd = null
         }
 
         fileMap.set(hash, entry)
         return { allSuccess: false, uploaded: [] }
     } catch (e) {
+        if (fd !== null) {
+            try {
+                fs.closeSync(fd)
+            } catch {
+                // ignore
+            }
+        }
+        unlinkQuietly(filePath)
         console.error('Failed to create temp file:', e)
         return { allSuccess: false, uploaded: [] }
     }
@@ -308,6 +321,10 @@ export const requestUpload = (
     fileSize: number,
     cb: (response: RequestUploadResponse) => void,
 ) => {
+    if (!isValidUploadHash(hash) || !Number.isSafeInteger(fileSize) || fileSize < 0) {
+        cb({ allSuccess: false, uploaded: [] })
+        return
+    }
     ensureTempDir()
 
     const existing = fileMap.get(hash)
@@ -354,7 +371,7 @@ export const requestUpload = (
             void verifyFileIntegrityOnce(hash, existing).then((ok) => {
                 if (ok) {
                     touchEntry(hash, existing)
-                    evictCompletedCacheIfNeeded()
+                    evictCompletedCacheIfNeeded(Date.now(), hash)
                     cb({
                         allSuccess: true,
                         uploaded: Array.from(existing.uploadedOffsets),
@@ -389,6 +406,10 @@ export const uploadFile = (
     chunkHash: string,
     cb: (success: boolean) => void,
 ) => {
+    if (!isValidUploadHash(fileHash) || !Number.isSafeInteger(offset) || offset < 0) {
+        cb(false)
+        return
+    }
     const file = fileMap.get(fileHash)
     if (!file) {
         cb(false)
@@ -397,6 +418,10 @@ export const uploadFile = (
 
     try {
         const chunkData = Array.isArray(chunk) ? Buffer.from(chunk) : chunk
+        if (offset + chunkData.length > file.size) {
+            cb(false)
+            return
+        }
         const actualHash = crypto.createHash('sha256').update(chunkData).digest('hex')
         if (actualHash !== chunkHash) {
             cb(false)
@@ -422,7 +447,7 @@ export const uploadFile = (
             closeFdQuietly(file)
             file.completed = true
             file.completedAt = file.completedAt ?? now
-            evictCompletedCacheIfNeeded(now)
+            evictCompletedCacheIfNeeded(now, fileHash)
             void verifyFileIntegrityOnce(fileHash, file)
         }
 
@@ -437,8 +462,14 @@ export const uploadFile = (
  * 获取并锁定已上传文件（引用计数 +1，防止发送期间被缓存淘汰或删除）
  */
 export const acquireUploadedFile = (hash: string): AcquiredUploadedFile | undefined => {
+    if (!isValidUploadHash(hash)) return undefined
     const file = fileMap.get(hash)
     if (!file) return undefined
+    const totalChunks = getTotalChunks(file.size)
+    const isComplete = file.completed || file.size === 0 || file.uploadedOffsets.size >= totalChunks
+    if (!isComplete) {
+        return undefined
+    }
     if (!isDiskFileValid(file)) {
         if (file.activeRefs === 0) {
             removeEntryAndFile(hash, file)
