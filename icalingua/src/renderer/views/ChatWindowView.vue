@@ -208,6 +208,7 @@ export default {
             messageIndex: new Map(),
             deferredIncomingMessages: [],
             deferredIncomingIds: new Set(),
+            dissolvingMessageIds: new Set(),
             messageLoadGeneration: 0,
             lastUnreadCount: 0,
             lastUnreadCheck: 0,
@@ -433,23 +434,36 @@ export default {
                 return
             }
             const targetRoomId = roomId || this.roomId
+            const res = await ipc.removeMessages(targetRoomId, ids)
+            if (!res || res.ok === false) {
+                this.$message.error(res?.error || '删除消息失败')
+                return
+            }
+            if (targetRoomId !== this.roomId) return
             const targetDomIds = this.messages
-                .filter((msg) => msg && ids.some((id) => messageIdsEquivalent(msg._id, id)))
+                .filter(
+                    (msg) =>
+                        msg &&
+                        ids.some((id) => messageIdsEquivalent(msg._id, id)) &&
+                        !this.dissolvingMessageIds.has(`${targetRoomId}:${messageIdKey(msg._id)}`),
+                )
                 .map((msg) => msg._id)
             const commitLocal = () => {
+                if (this.roomId !== targetRoomId) return
                 this.removeMessagesLocally(ids)
                 if (this.$refs.room?.showForwardPanel) {
                     this.$refs.room.closeForwardPanel()
                 }
             }
-            if (targetRoomId === this.roomId && targetDomIds.length && this.$refs.room?.dissolveMessages) {
-                this.$refs.room.dissolveMessages(targetDomIds, commitLocal)
-            } else {
-                commitLocal()
-            }
-            const res = await ipc.removeMessages(targetRoomId, ids)
-            if (res && res.ok === false) {
-                this.$message.error(res.error || '删除消息失败')
+            if (targetDomIds.length && this.$refs.room?.dissolveMessages) {
+                const dissolveKeys = targetDomIds.map((id) => `${targetRoomId}:${messageIdKey(id)}`)
+                for (const key of dissolveKeys) this.dissolvingMessageIds.add(key)
+                this.$refs.room.dissolveMessages(targetDomIds, () => {
+                    for (const key of dissolveKeys) this.dissolvingMessageIds.delete(key)
+                    commitLocal()
+                })
+            } else if (this.$refs.room?.showForwardPanel) {
+                this.$refs.room.closeForwardPanel()
             }
         },
         openGroupMemberPanel() {
@@ -624,18 +638,42 @@ export default {
             })
 
             this.lifecycleScope.onIpc('removeMessages', (_, { roomId, messageIds }) => {
-                if (roomId && roomId !== this.roomId) return
+                const targetRoomId = roomId || this.roomId
+                if (targetRoomId !== this.roomId) return
                 const ids = Array.isArray(messageIds) ? messageIds : []
                 if (!ids.length) return
                 const visibleMatchedIds = this.messages
-                    .filter((msg) => msg && ids.some((id) => messageIdsEquivalent(msg._id, id)))
+                    .filter(
+                        (msg) =>
+                            msg &&
+                            ids.some((id) => messageIdsEquivalent(msg._id, id)) &&
+                            !this.dissolvingMessageIds.has(`${targetRoomId}:${messageIdKey(msg._id)}`),
+                    )
                     .map((msg) => msg._id)
                 if (visibleMatchedIds.length && this.$refs.room?.dissolveMessages) {
+                    const dissolveKeys = visibleMatchedIds.map((id) => `${targetRoomId}:${messageIdKey(id)}`)
+                    for (const key of dissolveKeys) this.dissolvingMessageIds.add(key)
                     this.$refs.room.dissolveMessages(visibleMatchedIds, () => {
-                        this.removeMessagesLocally(ids)
+                        for (const key of dissolveKeys) this.dissolvingMessageIds.delete(key)
+                        if (this.roomId === targetRoomId) {
+                            this.removeMessagesLocally(ids)
+                        }
                     })
                 } else {
-                    this.removeMessagesLocally(ids)
+                    const stillHasUnanimated = ids.some((id) =>
+                        this.messages.some(
+                            (msg) =>
+                                msg &&
+                                messageIdsEquivalent(msg._id, id) &&
+                                !this.dissolvingMessageIds.has(`${targetRoomId}:${messageIdKey(msg._id)}`),
+                        ),
+                    )
+                    if (
+                        stillHasUnanimated ||
+                        !this.messages.some((msg) => msg && ids.some((id) => messageIdsEquivalent(msg._id, id)))
+                    ) {
+                        this.removeMessagesLocally(ids)
+                    }
                 }
             })
 

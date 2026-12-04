@@ -934,6 +934,10 @@ export default {
             if (!oldLen || this.optimizeMethod === 'none') {
                 this.visibleViewport.head = 0
                 this.visibleViewport.tail = newLen
+            } else if (newLen < oldLen) {
+                const wasAtTail = this.visibleViewport.tail >= oldLen
+                this.visibleViewport.tail = wasAtTail ? newLen : Math.min(this.visibleViewport.tail, newLen)
+                this.visibleViewport.head = Math.min(this.visibleViewport.head, this.visibleViewport.tail)
             }
 
             // 向后加载完成不能依赖消息数组一定有变化：空页和随后到达的单条新消息
@@ -2722,6 +2726,7 @@ export default {
             const { roomId } = this.room
             if (roomId < 0) {
                 const group = await ipc.getGroup(-roomId)
+                if (roomId !== this.room.roomId) return
                 if (!group) {
                     // 退了的群获取不到成员数和成员列表
                     this.membersCount = 0
