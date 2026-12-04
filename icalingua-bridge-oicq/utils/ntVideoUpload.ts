@@ -331,7 +331,7 @@ export function buildNTVideoUploadReq(params: {
             2: 1,
             3: 0,
             4: randomId,
-            5: c2c ? 1 : 2,
+            5: 2,
             6: {
                 1: { 1: 0, 2: '' },
                 2: { 1: 0, 2: 0, 3: VIDEO_PB_RESERVE },
@@ -354,14 +354,16 @@ export type ParsedNTVideoUploadResp = {
     msgInfoBuf: Buffer
     msgInfoBodies: any[]
     videoBody: any
+    thumbBody?: any
     fileUuid: string
+    thumbFileUuid: string
     mainUkey: string
     mainServers: any[]
     thumbUkey: string
     thumbServers: any[]
 }
 
-export function parseNTVideoUploadResp(rsp: any, videoSha1Hex: string): ParsedNTVideoUploadResp {
+export function parseNTVideoUploadResp(rsp: any, videoSha1Hex: string, thumbSha1Hex?: string): ParsedNTVideoUploadResp {
     const head = rsp?.[1]
     if (head?.[2]) {
         throw new Error(`QQNT 视频上传申请失败 (${head[2]}): ${head[3] || ''}`)
@@ -385,6 +387,13 @@ export function parseNTVideoUploadResp(rsp: any, videoSha1Hex: string): ParsedNT
     }
 
     const fileUuid = String(videoBody[1][2])
+    const thumbBody =
+        (thumbSha1Hex
+            ? msgInfoBodies.find((b) => String(b?.[1]?.[1]?.[3] ?? '').toLowerCase() === thumbSha1Hex.toLowerCase())
+            : undefined) ||
+        msgInfoBodies.find((b) => Number(b?.[1]?.[6] ?? 0) === 100) ||
+        msgInfoBodies.find((b) => b !== videoBody)
+    const thumbFileUuid = String(thumbBody?.[1]?.[2] ?? fileUuid)
     const mainUkey = String(upload?.[1] ?? '')
     const mainServers = normalizeProtoArray(upload?.[3])
 
@@ -399,7 +408,9 @@ export function parseNTVideoUploadResp(rsp: any, videoSha1Hex: string): ParsedNT
         msgInfoBuf,
         msgInfoBodies,
         videoBody,
+        thumbBody,
         fileUuid,
+        thumbFileUuid,
         mainUkey,
         mainServers,
         thumbUkey,
@@ -517,13 +528,15 @@ export async function uploadNTVideo(
 
     const service = c2c ? 'OidbSvcTrpcTcp.0x11e9_100' : 'OidbSvcTrpcTcp.0x11ea_100'
     const rsp = await bot.sendOidbSvcTrpcTcp(service, reqBody, true)
-    const parsed = parseNTVideoUploadResp(rsp, prepared.video.sha1Hex)
+    const parsed = parseNTVideoUploadResp(rsp, prepared.video.sha1Hex, prepared.thumb.sha1Hex)
 
     const rawA2 = bot?.sig?.tgt
     const a2Buf = Buffer.isBuffer(rawA2) ? rawA2 : rawA2 instanceof Uint8Array ? Buffer.from(rawA2) : null
     const httpLoginSigHead =
         a2Buf && a2Buf.length > 0 ? { type: 8, sig: a2Buf, appid: Number(bot?.apk?.subid ?? 537067735) } : undefined
     const preferTransport: 'http' | 'tcp' = httpPost ? 'http' : 'tcp'
+    const mainCmd = c2c ? 1001 : 1005
+    const thumbCmd = c2c ? 1002 : 1006
     let mainTransport: 'fast' | 'http' | 'tcp' = 'fast'
     let thumbTransport: 'fast' | 'http' | 'tcp' = 'fast'
 
@@ -537,7 +550,7 @@ export async function uploadNTVideo(
         })
         mainTransport = await uploadViaHighwayReliable({
             bot,
-            cmd: c2c ? 1005 : 1001,
+            cmd: mainCmd,
             source: filePath,
             size: prepared.video.size,
             md5: prepared.video.md5,
@@ -559,15 +572,15 @@ export async function uploadNTVideo(
 
     if (parsed.thumbUkey) {
         const thumbExt = buildNTVideoHighwayExt({
-            fileUuid: parsed.fileUuid,
+            fileUuid: parsed.thumbFileUuid,
             ukey: parsed.thumbUkey,
             servers: parsed.thumbServers,
             msgInfoBodies: parsed.msgInfoBodies,
-            sha1Stream: [prepared.video.sha1],
+            sha1Stream: [prepared.thumb.sha1],
         })
         thumbTransport = await uploadViaHighwayReliable({
             bot,
-            cmd: c2c ? 1006 : 1002,
+            cmd: thumbCmd,
             source: prepared.thumb.buffer,
             size: prepared.thumb.size,
             md5: prepared.thumb.md5,
@@ -602,6 +615,8 @@ export async function uploadNTVideo(
     console.info('[ntVideoUpload] completed', {
         roomId,
         c2c,
+        mainCmd,
+        thumbCmd,
         size: prepared.video.size,
         mainUpload: mainTransport,
         thumbUpload: thumbTransport,
