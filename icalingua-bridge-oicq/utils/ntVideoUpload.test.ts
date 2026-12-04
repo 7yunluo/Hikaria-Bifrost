@@ -91,6 +91,7 @@ test('buildNTVideoUploadReq encodes dual UploadInfo entries and VideoExtBizInfo'
 
     assert.equal(decoded[2][2], 1)
     assert.equal(decoded[2][4], 987654)
+    assert.equal(decoded[2][5], 2)
     assert.deepEqual(Buffer.from(decoded[2][6][2][3].toBuffer()), Buffer.from([0x80, 0x01, 0x00]))
 })
 
@@ -126,7 +127,7 @@ test('parseNTVideoUploadResp reads SubFileInfos from field 10 and preserves raw 
                         7: 1280,
                         8: 0,
                     },
-                    2: '/file-uuid-main',
+                    2: '/file-uuid-thumb',
                     6: 100,
                 },
                 2: { 1: 1, 2: 2 },
@@ -154,8 +155,9 @@ test('parseNTVideoUploadResp reads SubFileInfos from field 10 and preserves raw 
     )
 
     const rsp = pb.decode(blob)
-    const parsed = parseNTVideoUploadResp(rsp, 'bb'.repeat(20))
+    const parsed = parseNTVideoUploadResp(rsp, 'bb'.repeat(20), 'dd'.repeat(20))
     assert.equal(parsed.fileUuid, '/file-uuid-main')
+    assert.equal(parsed.thumbFileUuid, '/file-uuid-thumb')
     assert.equal(parsed.mainUkey, 'main_ukey_hex')
     assert.equal(parsed.thumbUkey, 'thumb_ukey_hex')
     assert.equal(parsed.mainServers.length, 1)
@@ -288,7 +290,7 @@ test('uploadNTVideo skips Highway on fast-upload hit and uploads video+thumb via
         assert.equal(fastRes.height, 360)
         assert.equal(fastRes.durationSec, 5)
 
-        // Case B: Group non-fast upload (uploads main cmd=1001 and thumb cmd=1002 via Highway)
+        // Case B: Group non-fast upload (uploads main cmd=1005 and thumb cmd=1006 via Highway)
         httpCalls = []
         const groupBot: any = {
             ...fastBot,
@@ -317,6 +319,22 @@ test('uploadNTVideo skips Highway on fast-upload hit and uploads video+thumb via
                                                     },
                                                     2: '/uuid-grp',
                                                     6: 0,
+                                                },
+                                            },
+                                            {
+                                                1: {
+                                                    1: {
+                                                        1: 128,
+                                                        2: 'cc'.repeat(16),
+                                                        3: 'dd'.repeat(20),
+                                                        4: 'thumb.jpg',
+                                                        5: { 1: 1, 2: 1000 },
+                                                        6: 640,
+                                                        7: 360,
+                                                        8: 0,
+                                                    },
+                                                    2: '/uuid-grp-thumb',
+                                                    6: 100,
                                                 },
                                             },
                                         ],
@@ -359,13 +377,17 @@ test('uploadNTVideo skips Highway on fast-upload hit and uploads video+thumb via
         assert.equal(grpRes.fastUploaded, false)
         assert.deepEqual(
             httpCalls.map((c) => c.cmd),
-            [1001, 1002],
+            [1005, 1006],
         )
+        assert.equal(String(httpCalls[0].ext[1]), '/uuid-grp')
+        assert.equal(String(httpCalls[1].ext[1]), '/uuid-grp-thumb')
         assert.equal(httpCalls[0].dataFlag, 16)
         assert.equal(httpCalls[0].timestamp, 0)
         assert.equal(httpCalls[0].loginSigType, 8)
         assert.equal(httpCalls[0].loginSigHex, a2Sig.toString('hex'))
         assert.deepEqual(httpCalls[0].segKeys, ['2', '3', '4', '6', '8', '9'])
+        const thumbSha1InExt = Buffer.from(httpCalls[1].ext[11][1].toBuffer()).toString('hex')
+        assert.notEqual(thumbSha1InExt, fileSha1Hex)
         assert.equal(grpRes.playUrl, 'https://v.qq.com/dl?file=grp&rkey=grp')
     } finally {
         resetPreparedNTVideoCacheForTest()
@@ -455,6 +477,22 @@ test('uploadNTVideo defaults to TCP Highway with 1 MiB chunks and fails on MsgSe
                                                     6: 0,
                                                 },
                                             },
+                                            {
+                                                1: {
+                                                    1: {
+                                                        1: 128,
+                                                        2: 'cc'.repeat(16),
+                                                        3: 'dd'.repeat(20),
+                                                        4: 'thumb.jpg',
+                                                        5: { 1: 1, 2: 1000 },
+                                                        6: 720,
+                                                        7: 1280,
+                                                        8: 0,
+                                                    },
+                                                    2: '/uuid-c2c-thumb',
+                                                    6: 100,
+                                                },
+                                            },
                                         ],
                                     },
                                     10: [{ 1: 100, 2: 'ukey-c2c-thumb', 3: 3600, 4: [{ 1: 0x0100007f, 2: port }] }],
@@ -481,11 +519,13 @@ test('uploadNTVideo defaults to TCP Highway with 1 MiB chunks and fails on MsgSe
         })
         assert.equal(res.fastUploaded, false)
         assert.equal(okTcp.frames.length, 3)
-        assert.equal(okTcp.frames[0].cmd, 1005)
+        assert.equal(okTcp.frames[0].cmd, 1001)
         assert.equal(okTcp.frames[0].bodyLen, 1024 * 1024)
-        assert.equal(okTcp.frames[1].cmd, 1005)
+        assert.equal(String(okTcp.frames[0].ext[1]), '/uuid-c2c')
+        assert.equal(okTcp.frames[1].cmd, 1001)
         assert.equal(okTcp.frames[1].bodyLen, 200 * 1024)
-        assert.equal(okTcp.frames[2].cmd, 1006)
+        assert.equal(okTcp.frames[2].cmd, 1002)
+        assert.equal(String(okTcp.frames[2].ext[1]), '/uuid-c2c-thumb')
 
         assert.equal(okTcp.frames[0].dataFlag, 4096)
         assert.equal(okTcp.frames[0].hasRetryTimes, false)
