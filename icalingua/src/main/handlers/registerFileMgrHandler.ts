@@ -11,8 +11,11 @@ export default (io: Server, socket: Socket, gin: number, adapter: typeof oicqAda
             const MAX_ITERATIONS = 50 // 防止无限循环
             let iterations = 0
             while (start === 0 && res.length > 0 && res.length % 100 === 0 && iterations < MAX_ITERATIONS) {
-                res = res.concat(await gfs.ls(fid, res.length))
+                const nextPage = await gfs.ls(fid, res.length)
+                if (!Array.isArray(nextPage) || nextPage.length === 0) break
+                res = res.concat(nextPage)
                 iterations++
+                if (nextPage.length < 100) break
             }
             for (let i = 0; i < res.length; i++) {
                 try {

@@ -148,8 +148,9 @@ class GroupMemberCache {
      * 清除指定群的缓存
      */
     clearGroup(groupId: number): void {
-        this.cache.delete(groupId)
-        this.lastUpdate.delete(groupId)
+        const normalized = Math.abs(groupId)
+        this.cache.delete(normalized)
+        this.lastUpdate.delete(normalized)
     }
 
     /**

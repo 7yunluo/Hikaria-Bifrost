@@ -40,7 +40,7 @@ export default {
             if (this.$route.params.action === 'kick') {
                 ipc.setGroupKick(this.gin, this.uin)
             } else {
-                ipc.setGroupLeave(this.gin)
+                ipc.setGroupLeave(this.gin, this.$route.params.action === 'dismiss')
             }
             window.close()
         },

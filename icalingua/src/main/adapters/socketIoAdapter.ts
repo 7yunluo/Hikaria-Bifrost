@@ -144,7 +144,13 @@ const reconcileRoomPreviewFromMessages = (roomId: number, messages: Message[] = 
     ui.updateRoom(updated)
 }
 
+const isMainWindowActive = () => {
+    const win = getMainWindow()
+    return Boolean(win && !win.isDestroyed() && win.isFocused() && win.isVisible())
+}
+
 const reloadSelectedRoomOnReconnect = () => {
+    if (isAppLocked() || !isMainWindowActive()) return
     const selectedRoomId = ui.getSelectedRoomId()
     if (!selectedRoomId) return
     void adapter
@@ -317,8 +323,8 @@ const attachSocketEvents = () => {
         if (
             typeof message._id === 'string' &&
             roomId === ui.getSelectedRoomId() &&
-            getMainWindow().isFocused() &&
-            getMainWindow().isVisible()
+            !isAppLocked() &&
+            isMainWindowActive()
         )
             adapter.reportRead(message._id)
     })
@@ -486,10 +492,7 @@ const attachSocketEvents = () => {
         }) => {
             if (
                 !isAppLocked() &&
-                (!getMainWindow().isFocused() ||
-                    !getMainWindow().isVisible() ||
-                    data.roomId !== ui.getSelectedRoomId() ||
-                    isSteamVrRunning) &&
+                (!isMainWindowActive() || data.roomId !== ui.getSelectedRoomId() || isSteamVrRunning) &&
                 (data.priority >= getConfig().priority || data.at === true || (data.at && !getConfig().disableAtAll)) &&
                 !data.isSelfMsg &&
                 !getConfig().disableNotification
@@ -766,6 +769,8 @@ const adapter: Adapter = {
             remoteMessageSearchIndexReady = false
             return new Promise<void>((resolve, reject) => {
                 socket.emit('validateMessageSearchIndex', (result?: { ok?: boolean; error?: string }) => {
+                    remoteMessageSearchIndexReady = true
+                    void updateAppMenu()
                     if (result?.ok === false) {
                         reject(new Error(result.error || '消息搜索索引校验失败'))
                         return
@@ -781,6 +786,8 @@ const adapter: Adapter = {
             remoteMessageSearchIndexReady = false
             return new Promise<void>((resolve, reject) => {
                 socket.emit('migrateLegacyAtMessages', (result?: { ok?: boolean; error?: string }) => {
+                    remoteMessageSearchIndexReady = true
+                    void updateAppMenu()
                     if (result?.ok === false) {
                         reject(new Error(result.error || '旧版 @ 消息迁移失败'))
                         return
@@ -821,8 +828,8 @@ const adapter: Adapter = {
     setGroupKick(gin: number, uin: number): any {
         socket.emit('setGroupKick', gin, uin)
     },
-    setGroupLeave(gin: number): any {
-        socket.emit('setGroupLeave', gin)
+    setGroupLeave(gin: number, isDismiss?: boolean): any {
+        socket.emit('setGroupLeave', gin, Boolean(isDismiss))
     },
     setGroupBan(gin: number, uin: number, duration?: number): any {
         socket.emit('setGroupBan', gin, uin, duration)
@@ -1340,7 +1347,7 @@ const adapter: Adapter = {
                     })
                     .catch((e) => {
                         errorHandler(e, true)
-                        if (e.response.status === 413) {
+                        if (e?.response?.status === 413) {
                             ui.messageError('语音过大，无法发送')
                         } else {
                             ui.messageError('语音上传失败，请检查日志')
@@ -1357,7 +1364,7 @@ const adapter: Adapter = {
                     })
                     .catch((e) => {
                         errorHandler(e, true)
-                        if (e.response.status === 413) {
+                        if (e?.response?.status === 413) {
                             ui.messageError('图片过大，无法发送')
                         } else {
                             ui.messageError('图片上传失败，请检查日志')
