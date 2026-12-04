@@ -153,3 +153,41 @@ test('TTL expiry removes stale completed entries and missing disk files recover 
         assert.deepEqual(reinit.uploaded, [])
     })
 })
+
+test('oversized upload or maxBytes=0 stays acquirable after final chunk and evicts on release', async () => {
+    await withTempCache(async () => {
+        configureUploadCache({ maxBytes: 0, maxEntries: 0 })
+        const buf = Buffer.alloc(1024, 0x77)
+        const h = sha256(buf)
+
+        await requestUploadAsync('oversized.bin', h, buf.length)
+        assert.equal(await uploadChunkAsync(h, 0, buf, h), true)
+
+        const acq = acquireUploadedFile(h)
+        assert.ok(acq, 'just-completed upload must not self-evict before send acquires it')
+        assert.equal(fs.existsSync(acq.filePath), true)
+
+        releaseUploadedFile(h)
+        assert.equal(fs.existsSync(acq.filePath), false)
+        assert.equal(getUploadedFilePath(h), undefined)
+    })
+})
+
+test('acquireUploadedFile rejects incomplete multi-chunk uploads and invalid hashes', async () => {
+    await withTempCache(async (dir) => {
+        const buf = Buffer.alloc(600 * 1024, 0x22)
+        const h = sha256(buf)
+        await requestUploadAsync('partial.bin', h, buf.length)
+        const chunk0 = buf.subarray(0, 512 * 1024)
+        assert.equal(await uploadChunkAsync(h, 0, chunk0, sha256(chunk0)), true)
+
+        assert.equal(acquireUploadedFile(h), undefined)
+
+        const evilHash = '../escape-target'
+        const evilInit = await requestUploadAsync('evil.bin', evilHash, 16)
+        assert.equal(evilInit.allSuccess, false)
+        assert.deepEqual(evilInit.uploaded, [])
+        assert.equal(fs.existsSync(path.join(dir, '..', 'escape-target')), false)
+        assert.equal(acquireUploadedFile(evilHash), undefined)
+    })
+})
