@@ -212,6 +212,11 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
     })
     socket.on('sendGroupPoke', adapter.sendGroupPoke)
     socket.on('sendGroupSign', adapter.sendGroupSign)
+    socket.on('reportRead', (messageId: string) => {
+        if (typeof messageId === 'string' && messageId) {
+            adapter.reportRead?.(messageId)
+        }
+    })
     socket.on('sendMessage', adapter.sendMessage)
     socket.on('setOnlineStatus', adapter.setOnlineStatus)
     socket.on('setRoomAutoDownload', adapter.setRoomAutoDownload)
@@ -648,7 +653,14 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
     })
     socket.on('getLoginDevices', adapter.getLoginDevices)
     socket.on('deleteLoginDevice', adapter.deleteLoginDevice)
-    socket.on('getPrivateFileUrl', adapter.getPrivateFileUrl)
+    socket.on('getPrivateFileUrl', async (fileId: string, cb?: (url: string) => void) => {
+        try {
+            await adapter.getPrivateFileUrl(fileId, cb)
+        } catch (error) {
+            console.error('getPrivateFileUrl error:', error)
+            if (typeof cb === 'function') cb('')
+        }
+    })
     socket.on('getNTPicURLbyFileid', adapter.getNTPicURLbyFileid)
     socket.on('getSelfProfile', async (resolve?: (result: SelfProfileResponse) => void) => {
         if (typeof resolve !== 'function') return

@@ -272,21 +272,22 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                         lastMessage.username = ''
                         break
                     }
-                    case 'file':
+                    case 'file': {
+                        const rawFileId = m.data.fid || (m.data as any).file_id || (m.data as any).fileid
                         lastMessage.content += '[File]' + (m.data.name || (m.data as any).file)
                         message.content += m.data.name || (m.data as any).file
                         url = m.data.url
-                        if (!url && !isHistory) {
+                        if (!url && !isHistory && rawFileId) {
                             if (roomId < 0) {
                                 const meta = await new Promise<FileElem['data']>((resolve) => {
-                                    adapter.getGroupFileMeta(-roomId, m.data.fid || (m.data as any).file_id, resolve)
+                                    adapter.getGroupFileMeta(-roomId, rawFileId, resolve)
                                 })
-                                url = meta.url
+                                url = meta?.url
                             } else {
                                 url = await new Promise<string>((resolve) => {
                                     // 貌似会和 downloadPrivateFileWithoutUrl 冲突，downloadPrivateFileWithoutUrl 写了等于没写
                                     // 不知道 nt 的私聊文件 url 有效期多久，不行的话写个判断 adapter 吧
-                                    adapter.getPrivateFileUrl(m.data.fid || (m.data as any).file_id, resolve)
+                                    adapter.getPrivateFileUrl(rawFileId, resolve)
                                 })
                             }
                         }
@@ -295,10 +296,11 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                             size: m.data.size || (m.data as any).file_size,
                             url,
                             name: m.data.name || (m.data as any).file,
-                            fid: m.data.fid || (m.data as any).file_id,
+                            fid: rawFileId,
                         }
                         message.files.push(message.file)
                         break
+                    }
                     case 'share':
                         lastMessage.content += '[Link]' + m.data.title
                         message.content += m.data.url
@@ -413,7 +415,7 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                                 replyMessage = {
                                     _id: '',
                                     date: '',
-                                    senderId: 0,
+                                    senderId: Number(data.sender?.user_id ?? user_id ?? 0),
                                     timestamp: '',
                                     username: senderName,
                                     content: '',
