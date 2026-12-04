@@ -225,3 +225,29 @@ test('mergeLoginFormPreservingExisting keeps omitted optional fields for the sam
     const otherAccount = mergeLoginFormPreservingExisting({ ...incomingFromThinClient, username: 123456 }, existing)
     assert.equal(otherAccount.signAPIAddress, undefined)
 })
+
+test('detachBot disables auto-reconnect and neutralizes login/_connect on detached bot', () => {
+    const lifecycle = new OicqBotLifecycle<
+        MockOicqBot & { config: { reconn_interval: number; kickoff: boolean }; login: () => void; _connect: () => void }
+    >()
+    let loginCalls = 0
+    let connectCalls = 0
+    const bot = Object.assign(new MockOicqBot(762300446), {
+        config: { reconn_interval: 5, kickoff: true },
+        login: () => {
+            loginCalls += 1
+        },
+        _connect: () => {
+            connectCalls += 1
+        },
+    })
+    lifecycle.setCurrentBot(bot, getOicqClientConfigKey(makeForm()))
+    lifecycle.detachBot(bot)
+
+    assert.equal(bot.config.reconn_interval, 0)
+    assert.equal(bot.config.kickoff, false)
+    bot.login()
+    bot._connect()
+    assert.equal(loginCalls, 0)
+    assert.equal(connectCalls, 0)
+})

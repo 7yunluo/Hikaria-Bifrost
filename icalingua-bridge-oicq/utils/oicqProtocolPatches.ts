@@ -102,7 +102,10 @@ export const installOicqProtocolPatches = (): void => {
                     flag = 1
                 }
                 const message_id = common.genC2CMessageId(uid, seq, random, time, flag)
-                const sender = Object.assign({ user_id: from_uin }, this?.fl?.get?.(from_uin))
+                const sender = Object.assign(
+                    { user_id: from_uin, nickname: String(from_uin) },
+                    this?.fl?.get?.(from_uin),
+                )
                 const sub_type = this?.fl?.has?.(from_uin) ? 'friend' : 'single'
                 const noticeText = formatFileReceiptNotice(receipt.kind, receipt.fileName, isSelf)
                 return {
