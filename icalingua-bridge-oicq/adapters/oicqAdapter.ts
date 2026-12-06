@@ -1,4 +1,5 @@
 import '../utils/oicqProtocolPatches'
+import { normalizeImageSummary } from '../utils/oicqProtocolPatches'
 import type {
     FlashTransferProtocolClient,
     FlashTransferRequest,
@@ -1880,6 +1881,7 @@ const adapter = {
         at,
         sticker,
         messageType,
+        imageSummary,
     }: SendMessageParams) {
         if (!messageType) {
             messageType = 'text'
@@ -2039,22 +2041,26 @@ const adapter = {
             } else if (img.type?.startsWith('audio/')) {
                 console.warn('跳过缺少 fid/base64 数据的音频媒体项:', img.url || img.type)
             } else if (img.b64) {
+                const summary = normalizeImageSummary(img.summary) ?? normalizeImageSummary(imageSummary)
                 chain.push({
                     type: 'image',
                     data: {
                         file: 'base64://' + rawB64,
                         type: sticker ? 'face' : 'image',
                         ...(img.url ? { url: img.url } : {}),
-                    },
+                        ...(summary ? { summary } : {}),
+                    } as any,
                 })
             } else if (img.url) {
+                const summary = normalizeImageSummary(img.summary) ?? normalizeImageSummary(imageSummary)
                 chain.push({
                     type: 'image',
                     data: {
                         file: img.url,
                         type: sticker ? 'face' : 'image',
                         url: img.url.replace(/\\/g, '/'),
-                    },
+                        ...(summary ? { summary } : {}),
+                    } as any,
                 })
             }
             consumedMedia.add(index)
@@ -2265,13 +2271,15 @@ const adapter = {
                 }
             }
         } else if (file) {
+            const summary = normalizeImageSummary(imageSummary)
             chain.push({
                 type: 'image',
                 data: {
                     file: file.path,
                     type: sticker ? 'face' : 'image',
                     url: file.path,
-                },
+                    ...(summary ? { summary } : {}),
+                } as any,
             })
         }
         if (messageType === 'text') {

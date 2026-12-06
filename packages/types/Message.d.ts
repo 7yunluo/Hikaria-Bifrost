@@ -15,6 +15,7 @@ interface MessageFile {
     height?: number
     width?: number
     duration?: number
+    summary?: string
 }
 
 export interface MessageButton {

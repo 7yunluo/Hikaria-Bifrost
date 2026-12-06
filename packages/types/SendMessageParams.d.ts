@@ -13,6 +13,8 @@ export interface ImageAttachment {
     fid?: string
     /** Attachment position in the message text. */
     order?: number
+    /** 自定义图片/表情外显文案 */
+    summary?: string
 }
 
 type SendMessageParams = {
@@ -35,5 +37,7 @@ type SendMessageParams = {
     at: AtCacheItem[]
     sticker?: boolean
     messageType?: string
+    /** 发送图片/表情时的默认自定义外显文案 */
+    imageSummary?: string
 }
 export default SendMessageParams
