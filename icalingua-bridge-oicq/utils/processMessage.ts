@@ -12,6 +12,7 @@ import { ImgPttElemPlus, MessageElemPlus } from '../types/MessageElemPlus'
 import sleep from './sleep'
 import { encodeIcalinguaAt } from './icalinguaAt'
 import { decodeNTVideoMsgInfoMeta } from './ntVideoUpload'
+import { normalizeImageSummary } from './oicqProtocolPatches'
 
 type LastMessageLike = {
     content?: string
@@ -209,8 +210,9 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                     // noinspection FallThroughInSwitchStatementJS 确信
                     case 'image':
                         const data = m.data as ImgPttElemPlus['data']
-                        if (data.prompt) {
-                            lastMessage.content += data.prompt
+                        const imagePrompt = normalizeImageSummary(data.prompt || (data as any).summary)
+                        if (imagePrompt) {
+                            lastMessage.content += imagePrompt
                         } else {
                             lastMessage.content += '[Image]'
                         }
@@ -243,6 +245,7 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                             isFace: m.data.type === 'face',
                             height: data.height,
                             width: data.width,
+                            ...(imagePrompt ? { summary: imagePrompt } : {}),
                         }
                         message.files.push(message.file)
                         break

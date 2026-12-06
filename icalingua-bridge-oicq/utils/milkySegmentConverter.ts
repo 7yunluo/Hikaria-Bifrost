@@ -6,6 +6,7 @@ import { IncomingSegment, OutgoingSegment } from '@saltify/milky-types'
 import type { MessageElem } from 'oicq-icalingua-plus-plus'
 import { MessageElemPlus } from '../types/MessageElemPlus'
 import { buildMilkyForwardJson } from './forwardMessageMeta'
+import { normalizeImageSummary } from './oicqProtocolPatches'
 
 type MilkyReplySegmentData = {
     readonly message_seq: number
@@ -230,11 +231,13 @@ export function oicqToMilkySegment(elem: MessageElem): OutgoingSegment | null {
             } else {
                 imgUri = String(imgFile)
             }
+            const summary = normalizeImageSummary((elem.data as any).summary ?? (elem.data as any).prompt)
             return {
                 type: 'image',
                 data: {
                     uri: imgUri,
-                    sub_type: 'normal',
+                    sub_type: (elem.data as any).type === 'face' ? 'sticker' : 'normal',
+                    ...(summary ? { summary } : {}),
                 },
             }
         }

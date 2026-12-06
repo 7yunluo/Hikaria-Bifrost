@@ -297,7 +297,7 @@ export const buildRoomLastMessageFromMessage = (
         if (firstFile) {
             const mime = (firstFile.type || '').toLowerCase()
             if (mime.startsWith('image/')) {
-                content = firstFile.isFace ? '[Sticker]' : '[Image]'
+                content = firstFile.summary?.trim() || (firstFile.isFace ? '[Sticker]' : '[Image]')
             } else if (mime.startsWith('video/')) {
                 content = '[Video]'
             } else if (mime.startsWith('audio/')) {

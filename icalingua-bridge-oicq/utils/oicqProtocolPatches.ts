@@ -63,6 +63,98 @@ export const formatFileReceiptNotice = (kind: FileReceiptKind, fileName: string,
     return quotedName ? `对方已拒绝接收文件${quotedName}` : '对方已拒绝接收文件'
 }
 
+const MAX_IMAGE_SUMMARY_LENGTH = 60
+
+export const normalizeImageSummary = (raw: unknown): string | undefined => {
+    if (typeof raw !== 'string') return undefined
+    const clean = raw
+        .replace(/[\r\n]+/g, ' ')
+        .trim()
+        .slice(0, MAX_IMAGE_SUMMARY_LENGTH)
+        .trim()
+    return clean.length > 0 ? clean : undefined
+}
+
+export const cloneProtoFields = (node: any): Record<number, any> => {
+    const out: Record<number, any> = {}
+    if (!node || typeof node !== 'object') return out
+    const visited = new Set<object>()
+    let cur: any = node
+    while (cur && cur !== Object.prototype && !visited.has(cur)) {
+        visited.add(cur)
+        for (const key of Object.keys(cur)) {
+            if (!/^\d+$/.test(key)) continue
+            const tag = Number(key)
+            if (!(tag in out)) {
+                out[tag] = cur[key]
+            }
+        }
+        cur = Object.getPrototypeOf(cur)
+    }
+    return out
+}
+
+export const applyNtImageSummary = (
+    extBizInfo: any,
+    summary: string,
+    c2c: boolean,
+    asFace: boolean,
+): Record<number, any> => {
+    const extObj = cloneProtoFields(extBizInfo)
+    const picExt = cloneProtoFields(extObj[1])
+    if (picExt[1] === undefined) {
+        picExt[1] = asFace ? 1 : 0
+    }
+    picExt[2] = summary
+    const reserveTag = c2c ? 11 : 12
+    const summaryTag = c2c ? 8 : 9
+    const reserve = cloneProtoFields(picExt[reserveTag])
+    reserve[summaryTag] = summary
+    picExt[reserveTag] = reserve
+    extObj[1] = picExt
+    return extObj
+}
+
+const extractProtoText = (raw: any): string | undefined => {
+    if (raw == null) return undefined
+    return normalizeImageSummary(decodeProtoString(raw))
+}
+
+export const enrichParsedImageMessage = (rawElems: any, parsedMessage: any): void => {
+    if (!rawElems || !Array.isArray(parsedMessage)) return
+    const elems = Array.isArray(rawElems) ? rawElems : [rawElems]
+    const hasNtRichMedia = elems.some((wrapper) => wrapper?.[53]?.[1] === 48)
+    const ntPrompts: (string | undefined)[] = []
+    const legacyPrompts: (string | undefined)[] = []
+    for (const wrapper of elems) {
+        if (!wrapper || typeof wrapper !== 'object') continue
+        const common = wrapper?.[53]
+        if (common?.[1] === 48 && [10, 20].includes(common?.[3])) {
+            const dm = common[3] === 10
+            const picExt = common?.[2]?.[2]?.[1]
+            const extra = picExt ? picExt[dm ? 11 : 12] : undefined
+            ntPrompts.push(extractProtoText(picExt?.[2]) ?? extractProtoText(extra?.[dm ? 8 : 9]))
+            continue
+        }
+        const legacy4 = wrapper?.[4]
+        const legacy8 = wrapper?.[8]
+        if (legacy4) {
+            legacyPrompts.push(extractProtoText(legacy4?.[29]?.[8]))
+        } else if (legacy8) {
+            legacyPrompts.push(extractProtoText(legacy8?.[34]?.[9]))
+        }
+    }
+    let idx = 0
+    for (const seg of parsedMessage) {
+        if (seg?.type !== 'image' || !seg.data) continue
+        const p = hasNtRichMedia ? (ntPrompts[idx] ?? legacyPrompts[idx]) : legacyPrompts[idx]
+        idx++
+        if (p && !seg.data.prompt) {
+            seg.data.prompt = p
+        }
+    }
+}
+
 let installed = false
 
 export const installOicqProtocolPatches = (): void => {
@@ -73,6 +165,8 @@ export const installOicqProtocolPatches = (): void => {
     const parserMod = require('oicq-icalingua-plus-plus/lib/message/parser')
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const builderMod = require('oicq-icalingua-plus-plus/lib/message/builder')
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const imageMod = require('oicq-icalingua-plus-plus/lib/message/image')
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const common = require('oicq-icalingua-plus-plus/lib/common')
 
@@ -135,7 +229,23 @@ export const installOicqProtocolPatches = (): void => {
             }
         }
 
-        return originalParseC2CMsg.call(this, msg, realtime, nt)
+        const parsed = await originalParseC2CMsg.call(this, msg, realtime, nt)
+        if (parsed?.message && body?.[1]?.[2]) {
+            enrichParsedImageMessage(body[1][2], parsed.message)
+        }
+        return parsed
+    }
+
+    const originalParseGroupMsg = parserMod.parseGroupMsg
+    if (typeof originalParseGroupMsg === 'function') {
+        parserMod.parseGroupMsg = async function patchedParseGroupMsg(msg: any, realtime = false, nt = false) {
+            const parsed = await originalParseGroupMsg.call(this, msg, realtime, nt)
+            const rawElems = msg?.[3]?.[1]?.[2]
+            if (parsed?.message && rawElems) {
+                enrichParsedImageMessage(rawElems, parsed.message)
+            }
+            return parsed
+        }
     }
 
     const Builder = builderMod?.Builder
@@ -156,6 +266,50 @@ export const installOicqProtocolPatches = (): void => {
                 return
             }
             return originalBuildVideoElem.call(this, cq)
+        }
+    }
+
+    const ImageBuilder = imageMod?.ImageBuilder
+    if (ImageBuilder?.prototype) {
+        if (typeof ImageBuilder.prototype.buildNested === 'function') {
+            const originalBuildNested = ImageBuilder.prototype.buildNested
+            ImageBuilder.prototype.buildNested = async function patchedBuildNested(cq: any) {
+                this.summary = normalizeImageSummary(cq?.summary ?? cq?.prompt)
+                return originalBuildNested.call(this, cq)
+            }
+        }
+        if (typeof ImageBuilder.prototype.setNested === 'function') {
+            const originalSetNested = ImageBuilder.prototype.setNested
+            ImageBuilder.prototype.setNested = function patchedSetNested() {
+                originalSetNested.call(this)
+                if (this.summary && this.nested) {
+                    if (this.c2c) {
+                        const prev = cloneProtoFields(this.nested[29])
+                        if (prev[1] === undefined) prev[1] = this.as_face ? 1 : 0
+                        prev[8] = this.summary
+                        this.nested[29] = prev
+                    } else {
+                        const prev = cloneProtoFields(this.nested[34])
+                        if (prev[1] === undefined) prev[1] = this.as_face ? 1 : 0
+                        prev[9] = this.summary
+                        this.nested[34] = prev
+                    }
+                }
+            }
+        }
+        if (typeof ImageBuilder.prototype.uploadNT === 'function') {
+            const originalUploadNT = ImageBuilder.prototype.uploadNT
+            ImageBuilder.prototype.uploadNT = async function patchedUploadNT(scene: any) {
+                await originalUploadNT.call(this, scene)
+                if (this.summary && this.elem?.[53]?.[2]) {
+                    this.elem[53][2][2] = applyNtImageSummary(
+                        this.elem[53][2][2],
+                        this.summary,
+                        Boolean(this.c2c),
+                        Boolean(this.as_face),
+                    )
+                }
+            }
         }
     }
 }

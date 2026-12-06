@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import './oicqProtocolPatches'
-import { classifyNotOnlineFile, formatFileReceiptNotice } from './oicqProtocolPatches'
+import {
+    applyNtImageSummary,
+    classifyNotOnlineFile,
+    cloneProtoFields,
+    enrichParsedImageMessage,
+    formatFileReceiptNotice,
+    normalizeImageSummary,
+} from './oicqProtocolPatches'
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { pb } = require('oicq-icalingua-plus-plus')
@@ -9,6 +16,10 @@ const { pb } = require('oicq-icalingua-plus-plus')
 const parserMod = require('oicq-icalingua-plus-plus/lib/message/parser')
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { Builder } = require('oicq-icalingua-plus-plus/lib/message/builder')
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const { ImageBuilder } = require('oicq-icalingua-plus-plus/lib/message/image')
+import { oicqToMilkySegment } from './milkySegmentConverter'
+import createProcessMessage from './processMessage'
 
 test('classifyNotOnlineFile distinguishes normal sends from received/refused receipts', () => {
     const normal = pb.decode(
@@ -178,4 +189,232 @@ test('patched Builder.buildVideoElem embeds NT CommonElem(48, 11|21) without leg
     await grpBuilder.buildVideoElem({ file: 'protobuf://dummy', ntMsgInfo: rawMsgInfo })
     assert.equal(grpBuilder.elems2.length, 1)
     assert.deepEqual(grpBuilder.elems2[0], [{ 53: { 1: 48, 2: rawMsgInfo, 3: 21 } }])
+})
+
+test('normalizeImageSummary trims, flattens newlines, caps length, and drops blanks', () => {
+    assert.equal(normalizeImageSummary(undefined), undefined)
+    assert.equal(normalizeImageSummary(null), undefined)
+    assert.equal(normalizeImageSummary('   \r\n  '), undefined)
+    assert.equal(normalizeImageSummary('  [外显]\r\n测试  '), '[外显] 测试')
+    const over = 'a'.repeat(80)
+    assert.equal(normalizeImageSummary(over)?.length, 60)
+})
+
+test('patched ImageBuilder.setNested writes legacy C2C/group summary tags only when present', async () => {
+    const fakeClient: any = {
+        uin: 100001,
+        config: { useNTImage: false },
+        logger: { warn: () => {}, debug: () => {}, info: () => {}, error: () => {} },
+    }
+    const png1x1 = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        'base64',
+    )
+
+    const c2cBuilder = new ImageBuilder(fakeClient, true, 731766106)
+    await c2cBuilder.buildNested({ file: png1x1, type: 'face', summary: ' [自定义表情] ' })
+    assert.equal(c2cBuilder.nested[29][1], 1)
+    assert.equal(c2cBuilder.nested[29][8], '[自定义表情]')
+
+    const grpBuilder = new ImageBuilder(fakeClient, false, 888999)
+    await grpBuilder.buildNested({ file: png1x1, type: 'image', summary: '自定义图片' })
+    assert.equal(grpBuilder.nested[34][1], 0)
+    assert.equal(grpBuilder.nested[34][9], '自定义图片')
+
+    const plainBuilder = new ImageBuilder(fakeClient, false, 888999)
+    await plainBuilder.buildNested({ file: png1x1, type: 'image', summary: '   ' })
+    assert.equal(plainBuilder.nested[34][9], undefined)
+})
+
+test('applyNtImageSummary clones Proto ExtBizInfo and preserves server fields after pb round-trip', () => {
+    const rawExtBizInfo = pb.decode(
+        pb.encode({
+            1: {
+                1: 0,
+                11: {
+                    1: 0,
+                    30: '/download?appid=1406&fileid=abc',
+                },
+                12: {
+                    1: 0,
+                    30: '/download?appid=1407&fileid=xyz',
+                },
+                1001: 1,
+                1002: 1,
+                1003: 'old-fid',
+            },
+        }),
+    )
+
+    const updatedC2c = applyNtImageSummary(rawExtBizInfo, '[C2C外显]', true, false)
+    const encodedC2c = pb.encode(updatedC2c)
+    const decodedC2c = pb.decode(Buffer.from(encodedC2c))
+    assert.equal(String(decodedC2c[1][2]), '[C2C外显]')
+    assert.equal(String(decodedC2c[1][11][8]), '[C2C外显]')
+    assert.equal(String(decodedC2c[1][11][30]), '/download?appid=1406&fileid=abc')
+    assert.equal(decodedC2c[1][1001], 1)
+    assert.equal(String(decodedC2c[1][1003]), 'old-fid')
+
+    const updatedGrp = applyNtImageSummary(rawExtBizInfo, '[群图外显]', false, true)
+    const decodedGrp = pb.decode(Buffer.from(pb.encode(updatedGrp)))
+    assert.equal(String(decodedGrp[1][2]), '[群图外显]')
+    assert.equal(String(decodedGrp[1][12][9]), '[群图外显]')
+    assert.equal(String(decodedGrp[1][12][30]), '/download?appid=1407&fileid=xyz')
+    assert.deepEqual(Object.keys(cloneProtoFields(rawExtBizInfo)), ['1'])
+})
+
+test('patched parseC2CMsg / parseGroupMsg and enrichParsedImageMessage read custom summary into data.prompt', async () => {
+    const ntRawElems = [
+        pb.decode(
+            pb.encode({
+                53: {
+                    1: 48,
+                    2: {
+                        2: {
+                            1: {
+                                1: 1,
+                                2: '[NT外显]',
+                                12: { 1: 1, 9: '[NT外显]', 30: '/download?a=1' },
+                            },
+                        },
+                    },
+                    3: 20,
+                },
+            }),
+        ),
+    ]
+    const ntParsedMsg: any[] = [{ type: 'image', data: { file: 'abc', url: 'https://gchat.qpic.cn/a' } }]
+    enrichParsedImageMessage(ntRawElems, ntParsedMsg)
+    assert.equal(ntParsedMsg[0].data.prompt, '[NT外显]')
+
+    const legacyRawElems = [
+        pb.decode(
+            pb.encode({
+                4: { 29: { 1: 1, 8: '[私聊传统外显]' } },
+            }),
+        ),
+        pb.decode(
+            pb.encode({
+                8: { 34: { 1: 0, 9: '[群聊传统外显]' } },
+            }),
+        ),
+    ]
+    const legacyParsedMsg: any[] = [
+        { type: 'image', data: { file: 'a', url: 'https://gchat.qpic.cn/1' } },
+        { type: 'image', data: { file: 'b', url: 'https://gchat.qpic.cn/2' } },
+    ]
+    enrichParsedImageMessage(legacyRawElems, legacyParsedMsg)
+    assert.equal(legacyParsedMsg[0].data.prompt, '[私聊传统外显]')
+    assert.equal(legacyParsedMsg[1].data.prompt, '[群聊传统外显]')
+
+    const fakeClient: any = {
+        uin: 100001,
+        config: { brief: true },
+        fl: new Map([[731766106, { user_id: 731766106, nickname: '金蛋', remark: '金蛋' }]]),
+        sl: new Map(),
+        gml: new Map([[888999, new Map([[731766106, { user_id: 731766106, nickname: '金蛋' }]])]]),
+        gl: new Map([[888999, { group_id: 888999, group_name: '测试群' }]]),
+        msgExists: () => false,
+        getGroupInfo: async () => {},
+        getGroupMemberInfo: async () => ({ data: null }),
+        getStrangerInfo: async () => ({ data: null }),
+        sendUni: async () => pb.encode({ 3: { 11: '/gchatpic_new/0/0-0-0123456789ABCDEF0123456789ABCDEF/0' } }),
+    }
+    const c2cImgMsg = pb.decode(
+        pb.encode({
+            1: { 1: 731766106, 2: 100001, 3: 166, 4: 0, 5: 123, 6: 1764664736, 7: 72057594037927936n },
+            2: { 9: 999888 },
+            3: {
+                1: {
+                    1: { 2: 1764664736, 9: 'font' },
+                    2: [
+                        {
+                            4: {
+                                1: 'test.jpg',
+                                2: 123,
+                                5: 1000,
+                                7: Buffer.from('0123456789abcdef0123456789abcdef', 'hex'),
+                                8: 10,
+                                9: 10,
+                                15: '/gchatpic_new/0/0-0-0123456789ABCDEF0123456789ABCDEF/0',
+                                29: { 1: 0, 8: '[C2C外显测试]', 30: '/download?appid=1406&fileid=abc' },
+                            },
+                        },
+                    ],
+                },
+            },
+        }),
+    )
+    const c2cParsed = await parserMod.parseC2CMsg.call(fakeClient, c2cImgMsg, false, false)
+    assert.equal(c2cParsed.message[0].data.prompt, '[C2C外显测试]')
+})
+
+test('oicqToMilkySegment preserves image summary and sub_type', () => {
+    const seg = oicqToMilkySegment({
+        type: 'image',
+        data: {
+            file: 'https://example.com/a.png',
+            type: 'face',
+            summary: '自定义外显',
+        } as any,
+    })
+    assert.deepEqual(seg, {
+        type: 'image',
+        data: {
+            uri: 'https://example.com/a.png',
+            sub_type: 'sticker',
+            summary: '自定义外显',
+        },
+    })
+})
+
+test('enrichParsedImageMessage prioritizes NT prompts when compat elem[8] coexists and processMessage persists summary', async () => {
+    const mixedRawElems = [
+        pb.decode(
+            pb.encode({
+                8: { 34: { 1: 0 } },
+            }),
+        ),
+        pb.decode(
+            pb.encode({
+                53: {
+                    1: 48,
+                    2: {
+                        2: {
+                            1: {
+                                1: 0,
+                                2: '我是小猫',
+                                12: { 1: 0, 9: '我是小猫' },
+                            },
+                        },
+                    },
+                    3: 20,
+                },
+            }),
+        ),
+    ]
+    const mixedParsedMsg: any[] = [{ type: 'image', data: { file: 'abc', url: 'https://gchat.qpic.cn/a' } }]
+    enrichParsedImageMessage(mixedRawElems, mixedParsedMsg)
+    assert.equal(mixedParsedMsg[0].data.prompt, '我是小猫')
+
+    const processMessage = createProcessMessage({} as any)
+    const msg: any = { content: '', files: [] }
+    const lastMessage: any = { content: '' }
+    await processMessage(
+        [
+            {
+                type: 'image',
+                data: {
+                    file: 'abc.jpg',
+                    url: 'https://gchat.qpic.cn/a.jpg',
+                    prompt: '我是小猫',
+                } as any,
+            },
+        ],
+        msg,
+        lastMessage,
+    )
+    assert.equal(lastMessage.content, '我是小猫')
+    assert.equal(msg.file.summary, '我是小猫')
+    assert.equal(msg.files[0].summary, '我是小猫')
 })

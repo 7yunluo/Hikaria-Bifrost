@@ -57,6 +57,7 @@ import { encodeGroupMessageId, encodePrivateMessageId, decodeMessageId } from '.
 import { milkySegmentsToOicq, oicqSegmentsToMilky, oicqToMilkySegment } from '../utils/milkySegmentConverter'
 import { OutgoingSegment } from '@saltify/milky-types'
 import { acquireUploadedFile, isValidUploadHash, releaseUploadedFile, getTempDir } from '../utils/uploadFileManager'
+import { normalizeImageSummary } from '../utils/oicqProtocolPatches'
 import fs from 'fs'
 import path from 'path'
 import crypto from 'crypto'
@@ -1190,6 +1191,7 @@ const adapter: typeof oicqAdapter = {
         at,
         sticker,
         messageType,
+        imageSummary,
     }: SendMessageParams) {
         if (!messageType) {
             messageType = 'text'
@@ -1314,19 +1316,23 @@ const adapter: typeof oicqAdapter = {
                     })
                 }
             } else if (img.b64) {
+                const summary = normalizeImageSummary(img.summary) ?? normalizeImageSummary(imageSummary)
                 chain.push({
                     type: 'image',
                     data: {
                         uri: 'base64://' + img.b64.replace(/^data:.+;base64,/, ''),
                         sub_type: sticker ? 'sticker' : 'normal',
+                        ...(summary ? { summary } : {}),
                     },
                 })
             } else if (img.url) {
+                const summary = normalizeImageSummary(img.summary) ?? normalizeImageSummary(imageSummary)
                 chain.push({
                     type: 'image',
                     data: {
                         uri: img.url.startsWith('http') ? img.url : `file://${img.url}`,
                         sub_type: sticker ? 'sticker' : 'normal',
+                        ...(summary ? { summary } : {}),
                     },
                 })
             }
@@ -1420,11 +1426,13 @@ const adapter: typeof oicqAdapter = {
         if (media && media.length) {
             media.forEach((_, index) => appendMedia(index))
         } else if (file) {
+            const summary = normalizeImageSummary(imageSummary)
             chain.push({
                 type: 'image',
                 data: {
                     uri: file.path.startsWith('http') ? file.path : `file://${file.path}`,
                     sub_type: sticker ? 'sticker' : 'normal',
+                    ...(summary ? { summary } : {}),
                 },
             })
         }

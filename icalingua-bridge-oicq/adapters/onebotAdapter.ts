@@ -59,6 +59,7 @@ import md5 from 'md5'
 import path from 'path'
 import fsP from 'fs/promises'
 import { acquireUploadedFile, isValidUploadHash, releaseUploadedFile } from '../utils/uploadFileManager'
+import { normalizeImageSummary } from '../utils/oicqProtocolPatches'
 
 let bot: OnebotClient
 let loginForm: LoginForm
@@ -960,6 +961,7 @@ const adapter: typeof oicqAdapter = {
         at,
         sticker,
         messageType,
+        imageSummary,
     }: SendMessageParams) {
         if (!messageType) {
             messageType = 'text'
@@ -1039,6 +1041,7 @@ const adapter: typeof oicqAdapter = {
                     })
                 }
             } else if (img.b64) {
+                const summary = normalizeImageSummary(img.summary) ?? normalizeImageSummary(imageSummary)
                 chain.push({
                     type: 'image',
                     data: {
@@ -1046,9 +1049,11 @@ const adapter: typeof oicqAdapter = {
                         type: sticker ? 'face' : 'image',
                         // @ts-ignore
                         sub_type: sticker ? 1 : 0,
+                        ...(summary ? { summary } : {}),
                     },
                 })
             } else if (img.url) {
+                const summary = normalizeImageSummary(img.summary) ?? normalizeImageSummary(imageSummary)
                 chain.push({
                     type: 'image',
                     data: {
@@ -1057,6 +1062,7 @@ const adapter: typeof oicqAdapter = {
                         // @ts-ignore
                         sub_type: sticker ? 1 : 0,
                         url: img.url.replace(/\\/g, '/'),
+                        ...(summary ? { summary } : {}),
                     },
                 })
             }
@@ -1227,6 +1233,7 @@ const adapter: typeof oicqAdapter = {
         if (media && media.length) {
             media.forEach((_, index) => appendMedia(index))
         } else if (file) {
+            const summary = normalizeImageSummary(imageSummary)
             chain.push({
                 type: 'image',
                 data: {
@@ -1235,6 +1242,7 @@ const adapter: typeof oicqAdapter = {
                     // @ts-ignore
                     sub_type: sticker ? 1 : 0,
                     url: file.path,
+                    ...(summary ? { summary } : {}),
                 },
             })
         }
