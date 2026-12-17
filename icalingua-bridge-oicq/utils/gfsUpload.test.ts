@@ -9,6 +9,7 @@ import {
     GfsUploadError,
     parseFeedResponse,
     uploadGroupFileReliable,
+    uploadPrivateFileReliable,
     uploadViaHighwayHttp,
     uploadViaHighwayReliable,
     uploadViaHighwayTcp,
@@ -710,5 +711,96 @@ test('uploadViaHighwayReliable supports tcp-first 1 MiB minimal frames and falls
         assert.equal(httpFrames[0].loginSigHex, a2.toString('hex'))
     } finally {
         await new Promise<void>((r) => rejectTcp.server.close(() => r()))
+    }
+})
+
+test('uploadPrivateFileReliable uploads via HTTP Highway, falls back to TCP on segRetCode, and returns fid', async () => {
+    const payload = Buffer.alloc(600 * 1024, 0x5a)
+    const filePath = createTempFile(payload)
+    const tcpChunks: number[] = []
+    const okTcp = await new Promise<{ server: net.Server; port: number }>((resolve) => {
+        const server = net.createServer((socket) => {
+            let rx = Buffer.alloc(0)
+            socket.on('data', (chunk) => {
+                rx = Buffer.concat([rx, chunk])
+                while (rx.length >= 9) {
+                    const headLen = rx.readUInt32BE(1)
+                    const bodyLen = rx.readUInt32BE(5)
+                    const frameLen = 10 + headLen + bodyLen
+                    if (rx.length < frameLen) break
+                    rx = rx.subarray(frameLen)
+                    tcpChunks.push(bodyLen)
+                    socket.write(buildHighwayAckFrame(0))
+                }
+            })
+        })
+        server.listen(0, '127.0.0.1', () => {
+            resolve({ server, port: (server.address() as net.AddressInfo).port })
+        })
+    })
+
+    try {
+        const uniCalls: string[] = []
+        const mockBot = {
+            uin: 123456,
+            apk: { subid: 537067735 },
+            storage: {
+                sig_session: Buffer.from('session-ticket'),
+                ip: '127.0.0.1',
+                port: okTcp.port,
+            },
+            async sendUni(cmd: string) {
+                uniCalls.push(cmd)
+                if (cmd === 'OfflineFilleHandleSvr.pb_ftn_CMD_REQ_APPLY_UPLOAD_V3-1700') {
+                    return Buffer.from(
+                        pb.encode({
+                            19: {
+                                10: 0,
+                                90: Buffer.from('/private-video-fid'),
+                                110: 0,
+                                220: Buffer.from('check-key-priv'),
+                            },
+                        }),
+                    )
+                }
+                if (cmd === 'OfflineFilleHandleSvr.pb_ftn_CMD_REQ_UPLOAD_SUCC-800') {
+                    return Buffer.alloc(0)
+                }
+                throw new Error(`unexpected cmd: ${cmd}`)
+            },
+        }
+
+        let capturedProto3: any = null
+        const res = await uploadPrivateFileReliable(mockBot, 731766106, filePath, 'original.mp4', undefined, {
+            httpPost: async () => {
+                const head = Buffer.from(pb.encode({ 2: { 5: 1001 }, 3: 0 }))
+                const prefix = Buffer.allocUnsafe(9)
+                prefix.writeUInt8(40, 0)
+                prefix.writeUInt32BE(head.length, 1)
+                prefix.writeUInt32BE(0, 5)
+                return Buffer.concat([prefix, head, Buffer.from([41])])
+            },
+            sleepFn: async () => {},
+            sendFileMessage: async (_bot, _userId, proto3) => {
+                capturedProto3 = proto3
+                return { result: 0, data: { message_id: 'c2c-msg-id-1' } }
+            },
+        })
+
+        assert.equal(res.message_id, 'c2c-msg-id-1')
+        assert.equal(res.fid, '/private-video-fid')
+        assert.equal(res.size, payload.length)
+        assert.equal(
+            tcpChunks.reduce((a, b) => a + b, 0),
+            payload.length,
+        )
+        assert.deepEqual(uniCalls, [
+            'OfflineFilleHandleSvr.pb_ftn_CMD_REQ_APPLY_UPLOAD_V3-1700',
+            'OfflineFilleHandleSvr.pb_ftn_CMD_REQ_UPLOAD_SUCC-800',
+        ])
+        assert.equal(String(capturedProto3[2][1][5]), 'original.mp4')
+    } finally {
+        await new Promise<void>((r) => okTcp.server.close(() => r()))
+        cleanupTempFile(filePath)
     }
 })

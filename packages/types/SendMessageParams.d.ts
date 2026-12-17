@@ -15,6 +15,8 @@ export interface ImageAttachment {
     order?: number
     /** 自定义图片/表情外显文案 */
     summary?: string
+    /** 是否以原图标记发送 */
+    original?: boolean
 }
 
 type SendMessageParams = {

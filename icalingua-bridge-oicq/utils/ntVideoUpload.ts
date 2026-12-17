@@ -4,9 +4,10 @@ import fs from 'fs'
 import { promisify } from 'util'
 import { pb } from 'oicq-icalingua-plus-plus'
 import { int32IpToStr, uploadViaHighwayReliable, type HighwayHttpPost } from './gfsUpload'
+import { hashNTMediaBufferReliable, hashNTMediaReliable, NT_MEDIA_BLOCK_SIZE } from './ntMediaHash'
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { hashNTMedia, getNTMediaScene } = require('oicq-icalingua-plus-plus/lib/message/nt-media')
+const { getNTMediaScene } = require('oicq-icalingua-plus-plus/lib/message/nt-media')
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { getOffNTVideoUrl, getGroupNTVideoUrl } = require('oicq-icalingua-plus-plus/lib/message/ptt')
 
@@ -21,7 +22,7 @@ const DEFAULT_VIDEO_THUMBNAIL_JPEG = Buffer.from(
 const BUF_EMPTY = Buffer.alloc(0)
 const VIDEO_PB_RESERVE = Buffer.from([0x80, 0x01, 0x00])
 const PREPARED_VIDEO_CACHE_MAX = 64
-const NT_HIGHWAY_BLOCK_SIZE = 1024 * 1024
+const NT_HIGHWAY_BLOCK_SIZE = NT_MEDIA_BLOCK_SIZE
 
 export class NTVideoSceneUnavailableError extends Error {
     constructor(message = '无法解析 QQNT 视频接收方场景信息') {
@@ -55,6 +56,7 @@ export type PreparedNTVideo = {
         md5Hex: string
         sha1: Buffer
         sha1Hex: string
+        sha1Stream: Buffer[]
         width: number
         height: number
     }
@@ -173,7 +175,22 @@ async function extractVideoThumbnail(
     try {
         const { stdout } = await execFileAsync(
             ffmpegPath,
-            ['-y', '-i', filePath, '-frames:v', '1', '-q:v', '4', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1'],
+            [
+                '-y',
+                '-i',
+                filePath,
+                '-frames:v',
+                '1',
+                '-vf',
+                "scale='min(720,iw)':'min(720,ih)':force_original_aspect_ratio=decrease",
+                '-q:v',
+                '4',
+                '-f',
+                'image2pipe',
+                '-vcodec',
+                'mjpeg',
+                'pipe:1',
+            ],
             { encoding: 'buffer', timeout: 15_000, maxBuffer: 8 * 1024 * 1024 },
         )
         const buf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout)
@@ -228,12 +245,12 @@ export async function prepareVideoForNTVideo(
 
     const md5Hash = crypto.createHash('md5')
     const stream = fs.createReadStream(filePath, { highWaterMark: 256 * 1024 })
-    const { sha1, sha1Stream } = await hashNTMedia(tapMd5(stream, md5Hash), stat.size)
+    const { sha1, sha1Stream } = await hashNTMediaReliable(tapMd5(stream, md5Hash), stat.size)
     const videoMd5 = md5Hash.digest()
     const videoSha1 = Buffer.from(sha1)
 
     const thumbMd5 = crypto.createHash('md5').update(thumb.buffer).digest()
-    const thumbSha1 = crypto.createHash('sha1').update(thumb.buffer).digest()
+    const { sha1: thumbSha1, sha1Stream: thumbSha1Stream } = hashNTMediaBufferReliable(thumb.buffer)
 
     const prepared: PreparedNTVideo = {
         video: {
@@ -242,7 +259,7 @@ export async function prepareVideoForNTVideo(
             md5Hex: videoMd5.toString('hex'),
             sha1: videoSha1,
             sha1Hex: videoSha1.toString('hex'),
-            sha1Stream: (sha1Stream as Buffer[]).map((b) => Buffer.from(b)),
+            sha1Stream: sha1Stream.map((b) => Buffer.from(b)),
             width: meta.width,
             height: meta.height,
             durationSec: meta.durationSec,
@@ -254,6 +271,7 @@ export async function prepareVideoForNTVideo(
             md5Hex: thumbMd5.toString('hex'),
             sha1: thumbSha1,
             sha1Hex: thumbSha1.toString('hex'),
+            sha1Stream: thumbSha1Stream.map((b) => Buffer.from(b)),
             width: thumb.width,
             height: thumb.height,
         },
@@ -576,7 +594,7 @@ export async function uploadNTVideo(
             ukey: parsed.thumbUkey,
             servers: parsed.thumbServers,
             msgInfoBodies: parsed.msgInfoBodies,
-            sha1Stream: [prepared.thumb.sha1],
+            sha1Stream: prepared.thumb.sha1Stream,
         })
         thumbTransport = await uploadViaHighwayReliable({
             bot,
