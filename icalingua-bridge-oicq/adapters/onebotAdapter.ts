@@ -1425,6 +1425,23 @@ const adapter: typeof oicqAdapter = {
     setFriendRemark(uin: number, remark: string): any {
         bot.setFriendRemark(uin, remark)
     },
+    async addFriend(_gin = 0, _uin: number, _comment = ''): Promise<{ ok: boolean; error?: string }> {
+        return { ok: false, error: '当前 OneBot 适配器暂不支持主动发送好友申请' }
+    },
+    async deleteFriend(memberUin: number, block = false): Promise<{ ok: boolean; error?: string }> {
+        const cleanUin = Number.isFinite(Number(memberUin)) ? Math.trunc(Number(memberUin)) : 0
+        if (cleanUin <= 0) return { ok: false, error: '无效的好友 QQ 号' }
+        try {
+            await bot.deleteFriend(cleanUin, Boolean(block))
+            await adapter.removeChat(cleanUin).catch(() => {})
+            return { ok: true }
+        } catch (error) {
+            return { ok: false, error: error instanceof Error ? error.message : String(error) }
+        }
+    },
+    async inviteFriend(_gin: number, _memberUin: number): Promise<{ ok: boolean; error?: string }> {
+        return { ok: false, error: '当前 OneBot 适配器暂不支持主动邀请好友进群' }
+    },
     async setGroupKick(
         gin: number,
         memberUin: number,

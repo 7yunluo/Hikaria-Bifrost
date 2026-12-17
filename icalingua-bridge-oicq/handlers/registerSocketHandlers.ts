@@ -426,6 +426,52 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
     socket.on('sendButtonCallback', adapter.sendButtonCallback)
     socket.on('setGroupRemark', adapter.setGroupRemark)
     socket.on('setFriendRemark', adapter.setFriendRemark)
+    socket.on(
+        'addFriend',
+        async (
+            gin: number,
+            uin: number,
+            commentOrResolve?: string | ((res: { ok: boolean; error?: string }) => void),
+            maybeResolve?: (res: { ok: boolean; error?: string }) => void,
+        ) => {
+            const resolve = typeof commentOrResolve === 'function' ? commentOrResolve : maybeResolve
+            const comment = typeof commentOrResolve === 'string' ? commentOrResolve : ''
+            try {
+                if (!adapter.addFriend) throw new Error('当前 Bridge 适配器不支持添加好友')
+                resolve?.(await adapter.addFriend(gin, uin, comment))
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'deleteFriend',
+        async (
+            uin: number,
+            blockOrResolve?: boolean | ((res: { ok: boolean; error?: string }) => void),
+            maybeResolve?: (res: { ok: boolean; error?: string }) => void,
+        ) => {
+            const resolve = typeof blockOrResolve === 'function' ? blockOrResolve : maybeResolve
+            const block = typeof blockOrResolve === 'boolean' ? blockOrResolve : false
+            try {
+                if (!adapter.deleteFriend) throw new Error('当前 Bridge 适配器不支持删除好友')
+                resolve?.(await adapter.deleteFriend(uin, block))
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'inviteFriend',
+        async (gin: number, uin: number, resolve?: (res: { ok: boolean; error?: string }) => void) => {
+            try {
+                if (!adapter.inviteFriend) throw new Error('当前 Bridge 适配器不支持邀请好友进群')
+                resolve?.(await adapter.inviteFriend(gin, uin))
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
     socket.on('makeForward', adapter.makeForward)
     socket.on('login', adapter.createBot)
     socket.on('getAccountConfig', (resolve?: (account: Record<string, unknown>) => void) => {

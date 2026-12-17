@@ -720,6 +720,10 @@ export default class MilkyClient extends EventEmitter<MilkyClientEvents> {
         })
     }
 
+    async deleteFriend(userId: number) {
+        return this.client.fetch('delete_friend', { user_id: Math.abs(userId) })
+    }
+
     // ============ 群通知/请求 API ============
 
     async getGroupNotifications(limit = 20, isFiltered = false, startNotificationSeq?: number) {

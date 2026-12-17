@@ -219,7 +219,9 @@ const isValidOicqMessageId = (messageId: unknown): messageId is string => {
 
 const assertOicqRet = (ret: any, fallbackMessage: string) => {
     if (ret && typeof ret === 'object' && (ret.error || ('retcode' in ret && ret.retcode !== 0 && ret.retcode !== 1))) {
-        throw new Error(ret.error?.message || `${fallbackMessage} (${ret.retcode})`)
+        const rawMessage = typeof ret.error?.message === 'string' ? ret.error.message.trim() : ''
+        const message = rawMessage && rawMessage.toLowerCase() !== 'unknown' ? rawMessage : ''
+        throw new Error(message || `${fallbackMessage} (${ret.retcode ?? ret.error?.code ?? 'unknown'})`)
     }
 }
 
@@ -1714,6 +1716,58 @@ const adapter = {
     },
     setFriendRemark(uin: number, remark: string): any {
         bot.setFriendRemark(uin, remark)
+    },
+    async addFriend(gin = 0, uin: number, comment = ''): Promise<{ ok: boolean; error?: string }> {
+        const cleanUin = Number.isFinite(Number(uin)) ? Math.trunc(Number(uin)) : 0
+        if (cleanUin <= 0) return { ok: false, error: '无效的目标 QQ 号' }
+        const cleanGin = Number.isFinite(Number(gin)) && Number(gin) !== 0 ? Math.abs(Math.trunc(Number(gin))) : 0
+        const cleanComment = typeof comment === 'string' ? comment.trim().slice(0, 100) : ''
+        try {
+            const client = bot as any
+            if (!client || typeof client.addFriend !== 'function') {
+                return { ok: false, error: '当前协议库不支持添加好友' }
+            }
+            const ret: any = await client.addFriend(cleanGin, cleanUin, cleanComment)
+            assertOicqRet(ret, '发送好友申请失败（可能触发风控或对方设置了验证限制）')
+            client.reloadFriendList?.().catch(() => {})
+            return { ok: true }
+        } catch (error) {
+            return { ok: false, error: error instanceof Error ? error.message : String(error) }
+        }
+    },
+    async deleteFriend(uin: number, block = false): Promise<{ ok: boolean; error?: string }> {
+        const cleanUin = Number.isFinite(Number(uin)) ? Math.trunc(Number(uin)) : 0
+        if (cleanUin <= 0) return { ok: false, error: '无效的好友 QQ 号' }
+        try {
+            const client = bot as any
+            if (!client || typeof client.deleteFriend !== 'function') {
+                return { ok: false, error: '当前协议库不支持删除好友' }
+            }
+            const ret: any = await client.deleteFriend(cleanUin, Boolean(block))
+            assertOicqRet(ret, '删除好友失败')
+            client.fl?.delete?.(cleanUin)
+            await adapter.removeChat(cleanUin).catch(() => {})
+            client.reloadFriendList?.().catch(() => {})
+            return { ok: true }
+        } catch (error) {
+            return { ok: false, error: error instanceof Error ? error.message : String(error) }
+        }
+    },
+    async inviteFriend(gin: number, uin: number): Promise<{ ok: boolean; error?: string }> {
+        const cleanGin = Number.isFinite(Number(gin)) ? Math.abs(Math.trunc(Number(gin))) : 0
+        const cleanUin = Number.isFinite(Number(uin)) ? Math.trunc(Number(uin)) : 0
+        if (cleanGin <= 0 || cleanUin <= 0) return { ok: false, error: '无效的群号或好友 QQ 号' }
+        try {
+            const client = bot as any
+            if (!client || typeof client.inviteFriend !== 'function') {
+                return { ok: false, error: '当前协议库不支持邀请好友进群' }
+            }
+            const ret: any = await client.inviteFriend(cleanGin, cleanUin)
+            assertOicqRet(ret, '邀请好友进群失败（请确认对方为好友、未在群内且群允许成员邀请）')
+            return { ok: true }
+        } catch (error) {
+            return { ok: false, error: error instanceof Error ? error.message : String(error) }
+        }
     },
     async makeForward(
         fakes: FakeMessage | Iterable<FakeMessage>,
