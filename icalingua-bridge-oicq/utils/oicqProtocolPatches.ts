@@ -1,3 +1,6 @@
+import { uploadImagesReliable, uploadNTImageReliable } from './imageUpload'
+import { hashNTMediaReliable } from './ntMediaHash'
+
 export type FileReceiptKind = 'received' | 'refused'
 
 export type FileReceiptInfo = {
@@ -168,7 +171,16 @@ export const installOicqProtocolPatches = (): void => {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const imageMod = require('oicq-icalingua-plus-plus/lib/message/image')
     // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const ntMediaMod = require('oicq-icalingua-plus-plus/lib/message/nt-media')
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
     const common = require('oicq-icalingua-plus-plus/lib/common')
+
+    if (ntMediaMod && typeof ntMediaMod.hashNTMedia === 'function') {
+        ntMediaMod.hashNTMedia = hashNTMediaReliable
+    }
+    if (imageMod && typeof imageMod.uploadImages === 'function') {
+        imageMod.uploadImages = uploadImagesReliable
+    }
 
     const originalParseC2CMsg = parserMod.parseC2CMsg
     parserMod.parseC2CMsg = async function patchedParseC2CMsg(msg: any, realtime = false, nt = false) {
@@ -269,12 +281,71 @@ export const installOicqProtocolPatches = (): void => {
         }
     }
 
+    if (Builder?.prototype) {
+        if (typeof Builder.prototype.buildImageElem === 'function') {
+            const originalBuildImageElem = Builder.prototype.buildImageElem
+            Builder.prototype.buildImageElem = async function patchedBuildImageElem(cq: any) {
+                const prevLen = Array.isArray(this.imgs) ? this.imgs.length : 0
+                await originalBuildImageElem.call(this, cq)
+                if (Array.isArray(this.imgs) && this.imgs.length > prevLen) {
+                    const added = this.imgs.splice(prevLen)
+                    if (!Array.isArray(this._reliableImgs)) {
+                        this._reliableImgs = []
+                    }
+                    this._reliableImgs.push(...added)
+                }
+            }
+        }
+        if (typeof Builder.prototype.setRouting === 'function') {
+            const originalSetRouting = Builder.prototype.setRouting
+            Builder.prototype.setRouting = async function patchedSetRouting() {
+                if (Array.isArray(this._reliableImgs) && this._reliableImgs.length > 0) {
+                    const pendingImgs = this._reliableImgs.splice(0)
+                    await uploadImagesReliable.call(this.c, this.target, pendingImgs, !this.type)
+                }
+                return originalSetRouting.call(this)
+            }
+        }
+        if (typeof Builder.prototype.buildAndSend === 'function') {
+            const originalBuildAndSend = Builder.prototype.buildAndSend
+            Builder.prototype.buildAndSend = async function patchedBuildAndSend(message: any, escape?: boolean) {
+                try {
+                    return await originalBuildAndSend.call(this, message, escape)
+                } finally {
+                    if (Array.isArray(this._reliableImgs) && this._reliableImgs.length > 0) {
+                        const leftover = this._reliableImgs.splice(0)
+                        for (const img of leftover) {
+                            img?.deleteTmpFile?.()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     const ImageBuilder = imageMod?.ImageBuilder
     if (ImageBuilder?.prototype) {
+        if (typeof ImageBuilder.prototype.probeSync === 'function') {
+            const originalProbeSync = ImageBuilder.prototype.probeSync
+            ImageBuilder.prototype.probeSync = function patchedProbeSync(buf: any) {
+                originalProbeSync.call(this, buf)
+                this._rawBuffer = Buffer.isBuffer(buf) ? buf : Buffer.from(buf)
+            }
+        }
         if (typeof ImageBuilder.prototype.buildNested === 'function') {
             const originalBuildNested = ImageBuilder.prototype.buildNested
             ImageBuilder.prototype.buildNested = async function patchedBuildNested(cq: any) {
                 this.summary = normalizeImageSummary(cq?.summary ?? cq?.prompt)
+                this.original = Boolean(cq?.original)
+                const rawFile = cq?.file
+                if (
+                    typeof rawFile === 'string' &&
+                    !rawFile.startsWith('base64://') &&
+                    !rawFile.startsWith('http') &&
+                    !/^[a-f0-9]{32}\d*-\d+-\d+\./i.test(rawFile)
+                ) {
+                    this._localFilePath = rawFile.replace(/^file:\/{2,3}/, '')
+                }
                 return originalBuildNested.call(this, cq)
             }
         }
@@ -282,25 +353,40 @@ export const installOicqProtocolPatches = (): void => {
             const originalSetNested = ImageBuilder.prototype.setNested
             ImageBuilder.prototype.setNested = function patchedSetNested() {
                 originalSetNested.call(this)
-                if (this.summary && this.nested) {
-                    if (this.c2c) {
-                        const prev = cloneProtoFields(this.nested[29])
-                        if (prev[1] === undefined) prev[1] = this.as_face ? 1 : 0
-                        prev[8] = this.summary
-                        this.nested[29] = prev
-                    } else {
-                        const prev = cloneProtoFields(this.nested[34])
-                        if (prev[1] === undefined) prev[1] = this.as_face ? 1 : 0
-                        prev[9] = this.summary
-                        this.nested[34] = prev
+                if (this.nested) {
+                    if (this.original) {
+                        if (this.c2c) {
+                            this.nested[13] = 1
+                        } else {
+                            this.nested[26] = 1
+                        }
+                    }
+                    if (this.summary) {
+                        if (this.c2c) {
+                            const prev = cloneProtoFields(this.nested[29])
+                            if (prev[1] === undefined) prev[1] = this.as_face ? 1 : 0
+                            prev[8] = this.summary
+                            this.nested[29] = prev
+                        } else {
+                            const prev = cloneProtoFields(this.nested[34])
+                            if (prev[1] === undefined) prev[1] = this.as_face ? 1 : 0
+                            prev[9] = this.summary
+                            this.nested[34] = prev
+                        }
                     }
                 }
             }
         }
+        if (typeof ImageBuilder.prototype.deleteTmpFile === 'function') {
+            const originalDeleteTmpFile = ImageBuilder.prototype.deleteTmpFile
+            ImageBuilder.prototype.deleteTmpFile = function patchedDeleteTmpFile() {
+                this._rawBuffer = undefined
+                return originalDeleteTmpFile.call(this)
+            }
+        }
         if (typeof ImageBuilder.prototype.uploadNT === 'function') {
-            const originalUploadNT = ImageBuilder.prototype.uploadNT
             ImageBuilder.prototype.uploadNT = async function patchedUploadNT(scene: any) {
-                await originalUploadNT.call(this, scene)
+                await uploadNTImageReliable(this, scene)
                 if (this.summary && this.elem?.[53]?.[2]) {
                     this.elem[53][2][2] = applyNtImageSummary(
                         this.elem[53][2][2],

@@ -1298,12 +1298,23 @@ const adapter: typeof oicqAdapter = {
 
         const chain: OutgoingSegment[] = []
         const consumedMedia = new Set<number>()
+        let firstMediaHash: string | undefined
+        const rememberMediaHash = (rawB64: string) => {
+            if (firstMediaHash) return
+            try {
+                firstMediaHash = crypto.createHash('sha256').update(Buffer.from(rawB64, 'base64')).digest('hex')
+            } catch {
+                // ignore hash errors
+            }
+        }
         const appendMedia = (index: number) => {
             const img = media?.[index]
             if (!img || consumedMedia.has(index)) return
             if (img.type?.startsWith('audio/')) {
-                const audioUri = img.b64
-                    ? 'base64://' + img.b64.replace(/^data:.+;base64,/, '')
+                const rawB64 = img.b64 ? img.b64.replace(/^data:.+;base64,/, '') : null
+                if (rawB64) rememberMediaHash(rawB64)
+                const audioUri = rawB64
+                    ? 'base64://' + rawB64
                     : img.url
                       ? img.url.startsWith('http')
                           ? img.url
@@ -1316,11 +1327,13 @@ const adapter: typeof oicqAdapter = {
                     })
                 }
             } else if (img.b64) {
+                const rawB64 = img.b64.replace(/^data:.+;base64,/, '')
+                rememberMediaHash(rawB64)
                 const summary = normalizeImageSummary(img.summary) ?? normalizeImageSummary(imageSummary)
                 chain.push({
                     type: 'image',
                     data: {
-                        uri: 'base64://' + img.b64.replace(/^data:.+;base64,/, ''),
+                        uri: 'base64://' + rawB64,
                         sub_type: sticker ? 'sticker' : 'normal',
                         ...(summary ? { summary } : {}),
                     },
@@ -1457,10 +1470,14 @@ const adapter: typeof oicqAdapter = {
                 await bot.sendGroupMessage(-roomId, chain)
             }
         } catch (e) {
+            const errMsg = e instanceof Error ? e.message : String(e)
             clients.notifyError({
                 title: 'Failed to send',
-                message: e.message,
+                message: errMsg,
             })
+            if (firstMediaHash) {
+                clients.sendMessageFailed({ roomId, fileHash: firstMediaHash, error: errMsg })
+            }
             clients.addMessageText(content)
         }
         clients.closeLoading()

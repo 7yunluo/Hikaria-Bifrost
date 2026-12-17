@@ -1028,11 +1028,21 @@ const adapter: typeof oicqAdapter = {
 
         const chain: MessageElem[] = []
         const consumedMedia = new Set<number>()
+        let firstMediaHash: string | undefined
+        const rememberMediaHash = (rawB64: string) => {
+            if (firstMediaHash) return
+            try {
+                firstMediaHash = crypto.createHash('sha256').update(Buffer.from(rawB64, 'base64')).digest('hex')
+            } catch {
+                // ignore hash errors
+            }
+        }
         const appendMedia = (index: number) => {
             const img = media?.[index]
             if (!img || consumedMedia.has(index)) return
             const rawB64 = img.b64 ? img.b64.replace(/^data:.+;base64,/, '') : null
             if (img.type?.startsWith('audio/')) {
+                if (rawB64) rememberMediaHash(rawB64)
                 const recordFile = img.fid || (rawB64 ? 'base64://' + rawB64 : img.url)
                 if (recordFile) {
                     chain.push({
@@ -1041,6 +1051,7 @@ const adapter: typeof oicqAdapter = {
                     })
                 }
             } else if (img.b64) {
+                rememberMediaHash(rawB64)
                 const summary = normalizeImageSummary(img.summary) ?? normalizeImageSummary(imageSummary)
                 chain.push({
                     type: 'image',
@@ -1267,10 +1278,14 @@ const adapter: typeof oicqAdapter = {
             if (roomId > 0) data = await bot.sendPrivateMessage(roomId, chain)
             else data = await bot.sendGroupMessage(-roomId, chain)
         } catch (e) {
+            const errMsg = e instanceof Error ? e.message : String(e)
             clients.notifyError({
                 title: 'Failed to send',
-                message: e.message,
+                message: errMsg,
             })
+            if (firstMediaHash) {
+                clients.sendMessageFailed({ roomId, fileHash: firstMediaHash, error: errMsg })
+            }
             clients.addMessageText(content)
         }
 

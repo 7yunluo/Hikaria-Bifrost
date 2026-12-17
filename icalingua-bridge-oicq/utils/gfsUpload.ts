@@ -116,11 +116,56 @@ export async function hashFileMd5Sha1(filePath: string): Promise<{ size: number;
     }
 }
 
-export async function ensureHighwayChannel(bot: any): Promise<{ ip: string; port: number; ticket: Buffer }> {
+const OFFLINE_FILE_10M_LIMIT = 10_002_432
+
+export async function hashFileForOfflineUpload(
+    filePath: string,
+): Promise<{ size: number; md5: Buffer; sha1: Buffer; md5First10M: Buffer }> {
+    const stat = await fs.promises.stat(filePath)
+    if (!stat.isFile() || stat.size <= 0) {
+        throw new GfsUploadError(-1, '待上传文件为空或不存在')
+    }
+    const md5Hash = crypto.createHash('md5')
+    const sha1Hash = crypto.createHash('sha1')
+    const first10MHash = crypto.createHash('md5')
+    let remaining10M = OFFLINE_FILE_10M_LIMIT
+    await new Promise<void>((resolve, reject) => {
+        const stream = fs.createReadStream(filePath, { highWaterMark: 256 * 1024 })
+        stream.on('data', (rawChunk) => {
+            const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
+            md5Hash.update(chunk)
+            sha1Hash.update(chunk)
+            if (remaining10M > 0) {
+                const take = Math.min(remaining10M, chunk.length)
+                first10MHash.update(take === chunk.length ? chunk : chunk.subarray(0, take))
+                remaining10M -= take
+            }
+        })
+        stream.on('end', () => resolve())
+        stream.on('error', reject)
+    })
+    return {
+        size: stat.size,
+        md5: md5Hash.digest(),
+        sha1: sha1Hash.digest(),
+        md5First10M: first10MHash.digest(),
+    }
+}
+
+export interface HighwayEndpoint {
+    ip: string
+    port: number
+}
+
+export async function ensureHighwayChannel(
+    bot: any,
+    forceRefresh = false,
+): Promise<{ ip: string; port: number; ticket: Buffer }> {
     if (!bot.storage) {
         bot.storage = {}
     }
-    if ((!bot.storage.sig_session || !bot.storage.port || !bot.storage.ip) && typeof bot.sendUni === 'function') {
+    const needsFetch = forceRefresh || !bot.storage.sig_session || !bot.storage.port || !bot.storage.ip
+    if (needsFetch && typeof bot.sendUni === 'function') {
         const body = pb.encode({
             1281: {
                 1: bot.uin,
@@ -139,8 +184,10 @@ export async function ensureHighwayChannel(bot: any): Promise<{ ip: string; port
                 bot.storage.session_key = rsp[2].toBuffer()
             }
             const server = Array.isArray(rsp[3][2]) ? rsp[3][2][0] : rsp[3][2]
-            bot.storage.ip = int32IpToStr(server[2])
-            bot.storage.port = Number(server[3])
+            if (bot.storage.ip !== 'v6.htdata.qq.com') {
+                bot.storage.ip = int32IpToStr(server[2])
+                bot.storage.port = Number(server[3])
+            }
         }
     }
     if (!bot.storage?.sig_session) {
@@ -172,7 +219,7 @@ export interface HighwayFrameParams {
     chunk: Buffer
     fileMd5: Buffer
     ticket: Buffer
-    ext: Uint8Array | Buffer
+    ext?: Uint8Array | Buffer
     includeTimestamp?: boolean
     dataFlag?: number
     includeRetryTimes?: boolean
@@ -217,7 +264,9 @@ export function buildHighwayFrame(params: HighwayFrameParams): Buffer {
     const headObj: Record<number, any> = {
         1: baseHead,
         2: segHead,
-        3: params.ext,
+    }
+    if (params.ext !== undefined) {
+        headObj[3] = params.ext
     }
     if (params.timestamp !== undefined) {
         headObj[4] = params.timestamp
@@ -346,13 +395,37 @@ const openHighwayChunkReader = async (source: string | Buffer): Promise<HighwayC
     }
 }
 
+async function resolveHighwayTarget(
+    bot: any,
+    endpoint?: HighwayEndpoint,
+    ticketOverride?: Buffer,
+): Promise<{ ip: string; port: number; ticket: Buffer }> {
+    const customIp = endpoint?.ip ? int32IpToStr(endpoint.ip) : ''
+    const customPort = endpoint?.port ? Number(endpoint.port) : 0
+    const hasCustomEndpoint = Boolean(customIp && customPort > 0)
+    const hasCustomTicket = Boolean(ticketOverride && ticketOverride.length > 0)
+    if (hasCustomEndpoint && hasCustomTicket) {
+        return {
+            ip: customIp,
+            port: customPort,
+            ticket: ticketOverride!,
+        }
+    }
+    const channel = await ensureHighwayChannel(bot)
+    return {
+        ip: hasCustomEndpoint ? customIp : channel.ip,
+        port: hasCustomEndpoint ? customPort : channel.port,
+        ticket: hasCustomTicket ? ticketOverride! : channel.ticket,
+    }
+}
+
 export async function uploadViaHighwayHttp(params: {
     bot: any
     cmd: number
     source: string | Buffer
     size: number
     md5: Buffer
-    ext: Uint8Array | Buffer
+    ext?: Uint8Array | Buffer
     chunkSize?: number
     allowQuickFinish?: boolean
     onProgress?: (percentage: string) => void
@@ -364,6 +437,8 @@ export async function uploadViaHighwayHttp(params: {
     minimalSegHead?: boolean
     timestamp?: number
     loginSigHead?: HighwayLoginSigHead
+    endpoint?: HighwayEndpoint
+    ticket?: Buffer
 }): Promise<void> {
     const {
         bot,
@@ -373,7 +448,7 @@ export async function uploadViaHighwayHttp(params: {
         md5,
         ext,
         chunkSize = 512 * 1024,
-        allowQuickFinish = cmd === 71,
+        allowQuickFinish = cmd === 71 || cmd === 69,
         onProgress,
         httpPost = defaultHttpPost,
         sleepFn = defaultSleep,
@@ -383,8 +458,10 @@ export async function uploadViaHighwayHttp(params: {
         minimalSegHead,
         timestamp,
         loginSigHead,
+        endpoint,
+        ticket: ticketOverride,
     } = params
-    const { ip, port, ticket } = await ensureHighwayChannel(bot)
+    const { ip, port, ticket } = await resolveHighwayTarget(bot, endpoint, ticketOverride)
     const host = ip.includes(':') ? `[${ip}]` : ip
     const url = `http://${host}:${port}/cgi-bin/httpconn?htcmd=0x6FF0087&uin=${bot.uin}`
     const subid = Number(bot?.apk?.subid ?? 537067735)
@@ -469,7 +546,7 @@ export async function uploadViaHighwayTcp(params: {
     source: string | Buffer
     size: number
     md5: Buffer
-    ext: Uint8Array | Buffer
+    ext?: Uint8Array | Buffer
     chunkSize?: number
     allowQuickFinish?: boolean
     onProgress?: (percentage: string) => void
@@ -477,6 +554,9 @@ export async function uploadViaHighwayTcp(params: {
     includeRetryTimes?: boolean
     includeLocaleId?: boolean
     minimalSegHead?: boolean
+    endpoint?: HighwayEndpoint
+    ticket?: Buffer
+    connectTimeoutMs?: number
 }): Promise<void> {
     const {
         bot,
@@ -486,14 +566,17 @@ export async function uploadViaHighwayTcp(params: {
         md5,
         ext,
         chunkSize = 256 * 1024,
-        allowQuickFinish = cmd === 71,
+        allowQuickFinish = cmd === 71 || cmd === 69,
         onProgress,
         dataFlag,
         includeRetryTimes,
         includeLocaleId,
         minimalSegHead,
+        endpoint,
+        ticket: ticketOverride,
+        connectTimeoutMs = 15_000,
     } = params
-    const { ip, port, ticket } = await ensureHighwayChannel(bot)
+    const { ip, port, ticket } = await resolveHighwayTarget(bot, endpoint, ticketOverride)
     const subid = Number(bot?.apk?.subid ?? 537067735)
     const reader = await openHighwayChunkReader(source)
     let seq = crypto.randomBytes(2).readUInt16BE()
@@ -504,6 +587,7 @@ export async function uploadViaHighwayTcp(params: {
             let buffer = Buffer.alloc(0)
             let settled = false
             let completed = false
+            let connected = false
             let chunkOffset = 0
             let pendingResolver: ((rsp: any) => void) | null = null
             let pendingRejecter: ((err: Error) => void) | null = null
@@ -527,8 +611,8 @@ export async function uploadViaHighwayTcp(params: {
                 resolve()
             }
 
-            socket.setTimeout(60_000, () => {
-                fail(new GfsUploadError(-1, 'highway tcp upload timeout'))
+            socket.setTimeout(connectTimeoutMs, () => {
+                fail(new GfsUploadError(-1, connected ? 'highway tcp upload timeout' : 'highway tcp connect timeout'))
             })
 
             socket.on('error', (err) => {
@@ -551,6 +635,10 @@ export async function uploadViaHighwayTcp(params: {
                         }
                         const headLen = buffer.readUInt32BE(1)
                         const bodyLen = buffer.readUInt32BE(5)
+                        if (headLen > 16 * 1024 * 1024 || bodyLen > 16 * 1024 * 1024) {
+                            fail(new GfsUploadError(-1, 'invalid highway tcp response length'))
+                            return
+                        }
                         const frameLen = 10 + headLen + bodyLen
                         if (buffer.length < frameLen) break
                         const headerBuf = buffer.subarray(9, 9 + headLen)
@@ -567,6 +655,8 @@ export async function uploadViaHighwayTcp(params: {
             })
 
             socket.once('connect', async () => {
+                connected = true
+                socket.setTimeout(60_000)
                 try {
                     while (chunkOffset < size && !settled) {
                         const len = Math.min(chunkSize, size - chunkOffset)
@@ -629,8 +719,10 @@ export async function uploadViaHighwayReliable(params: {
     source: string | Buffer
     size: number
     md5: Buffer
-    ext: Uint8Array | Buffer
+    ext?: Uint8Array | Buffer
     chunkSize?: number
+    tcpChunkSize?: number
+    httpChunkSize?: number
     allowQuickFinish?: boolean
     onProgress?: (percentage: string) => void
     httpPost?: HighwayHttpPost
@@ -643,6 +735,10 @@ export async function uploadViaHighwayReliable(params: {
     httpTimestamp?: number
     includeLocaleIdOnHttp?: boolean
     httpLoginSigHead?: HighwayLoginSigHead
+    endpoint?: HighwayEndpoint
+    ticket?: Buffer
+    connectTimeoutMs?: number
+    refreshSessionOnFailure?: boolean
 }): Promise<'http' | 'tcp'> {
     const {
         preferTransport = 'http',
@@ -653,6 +749,10 @@ export async function uploadViaHighwayReliable(params: {
         httpTimestamp,
         includeLocaleIdOnHttp,
         httpLoginSigHead,
+        endpoint,
+        ticket,
+        connectTimeoutMs,
+        refreshSessionOnFailure = !ticket,
     } = params
 
     const runHttp = () =>
@@ -663,7 +763,7 @@ export async function uploadViaHighwayReliable(params: {
             size: params.size,
             md5: params.md5,
             ext: params.ext,
-            chunkSize: params.chunkSize,
+            chunkSize: params.httpChunkSize ?? params.chunkSize,
             allowQuickFinish: params.allowQuickFinish,
             onProgress: params.onProgress,
             httpPost: params.httpPost,
@@ -674,6 +774,8 @@ export async function uploadViaHighwayReliable(params: {
             minimalSegHead,
             timestamp: httpTimestamp,
             loginSigHead: httpLoginSigHead,
+            endpoint,
+            ticket,
         })
 
     const runTcp = () =>
@@ -684,43 +786,66 @@ export async function uploadViaHighwayReliable(params: {
             size: params.size,
             md5: params.md5,
             ext: params.ext,
-            chunkSize: params.chunkSize,
+            chunkSize: params.tcpChunkSize ?? params.chunkSize,
             allowQuickFinish: params.allowQuickFinish,
             onProgress: params.onProgress,
             includeRetryTimes,
             minimalSegHead,
+            endpoint,
+            ticket,
+            connectTimeoutMs,
         })
 
-    if (preferTransport === 'tcp') {
-        try {
-            await runTcp()
-            return 'tcp'
-        } catch (tcpErr) {
-            if (!fallbackOnServerError && tcpErr instanceof GfsUploadError && tcpErr.code !== -1) {
-                throw tcpErr
+    const attemptOnce = async (): Promise<'http' | 'tcp'> => {
+        if (preferTransport === 'tcp') {
+            try {
+                await runTcp()
+                return 'tcp'
+            } catch (tcpErr) {
+                if (!fallbackOnServerError && tcpErr instanceof GfsUploadError && tcpErr.code !== -1) {
+                    throw tcpErr
+                }
+                console.warn('[highway] tcp upload failed, falling back to http:', {
+                    cmd: params.cmd,
+                    error: tcpErr instanceof Error ? tcpErr.message : String(tcpErr),
+                })
+                await runHttp()
+                return 'http'
             }
-            console.warn('[highway] tcp upload failed, falling back to http:', {
-                cmd: params.cmd,
-                error: tcpErr instanceof Error ? tcpErr.message : String(tcpErr),
-            })
+        }
+
+        try {
             await runHttp()
             return 'http'
+        } catch (httpErr) {
+            if (!fallbackOnServerError && httpErr instanceof GfsUploadError && httpErr.code !== -1) {
+                throw httpErr
+            }
+            console.warn('[highway] http upload failed, falling back to tcp:', {
+                cmd: params.cmd,
+                error: httpErr instanceof Error ? httpErr.message : String(httpErr),
+            })
+            await runTcp()
+            return 'tcp'
         }
     }
 
     try {
-        await runHttp()
-        return 'http'
-    } catch (httpErr) {
-        if (!fallbackOnServerError && httpErr instanceof GfsUploadError && httpErr.code !== -1) {
-            throw httpErr
+        return await attemptOnce()
+    } catch (firstErr) {
+        if (refreshSessionOnFailure && !ticket && typeof params.bot?.sendUni === 'function') {
+            try {
+                console.warn('[highway] refreshing highway session via HttpConn.0x6ff_501 and retrying:', {
+                    cmd: params.cmd,
+                    error: firstErr instanceof Error ? firstErr.message : String(firstErr),
+                })
+                await ensureHighwayChannel(params.bot, true)
+                return await attemptOnce()
+            } catch {
+                // Fall through and rethrow original/retry failure below
+            }
         }
-        console.warn('[highway] http upload failed, falling back to tcp:', {
-            cmd: params.cmd,
-            error: httpErr instanceof Error ? httpErr.message : String(httpErr),
-        })
-        await runTcp()
-        return 'tcp'
+        throw firstErr
     }
 }
 
@@ -960,6 +1085,178 @@ export async function uploadGroupFileReliable(
     return {
         fid: resultFid,
         busid,
+        name: effectiveName,
+        size,
+    }
+}
+
+export interface PrivateFileUploadDeps extends GfsUploadDeps {
+    sendFileMessage?: (
+        bot: any,
+        userId: number,
+        proto3: Record<number, any>,
+    ) => Promise<{ result: number; emsg?: string; data?: { message_id: string } }>
+}
+
+export interface PrivateFileUploadResult {
+    message_id: string
+    fid: string
+    name: string
+    size: number
+}
+
+export async function uploadPrivateFileReliable(
+    bot: any,
+    userId: number,
+    filePath: string,
+    fileName?: string,
+    callback?: (percentage: string) => void,
+    deps: PrivateFileUploadDeps = {},
+): Promise<PrivateFileUploadResult> {
+    const sleepFn = deps.sleepFn ?? defaultSleep
+    const effectiveName = fileName ? String(fileName) : path.basename(filePath)
+    const { size, md5, sha1, md5First10M } = await hashFileForOfflineUpload(filePath)
+
+    const body1700 = pb.encode({
+        1: 1700,
+        2: 6,
+        19: {
+            10: bot.uin,
+            20: userId,
+            30: size,
+            40: effectiveName,
+            50: md5First10M,
+            60: sha1,
+            70: '/storage/emulated/0/Android/data/com.tencent.mobileqq/Tencent/QQfile_recv/' + effectiveName,
+            80: 0,
+            90: 0,
+            100: 0,
+            110: md5,
+        },
+        101: 3,
+        102: 104,
+        200: 1,
+    })
+    const payload = await bot.sendUni('OfflineFilleHandleSvr.pb_ftn_CMD_REQ_APPLY_UPLOAD_V3-1700', body1700)
+    const rsp1700 = pb.decode(payload)?.[19]
+    if (!rsp1700) {
+        throw new GfsUploadError(-1, '1700 empty response')
+    }
+    if (Number(rsp1700[10] ?? 0) !== 0) {
+        throw new GfsUploadError(Number(rsp1700[10]), String(rsp1700[20] || '私聊文件上传申请失败'))
+    }
+
+    const fidBuf: Buffer = rsp1700[90]?.toBuffer ? Buffer.from(rsp1700[90].toBuffer()) : Buffer.from(rsp1700[90] ?? '')
+    if (!fidBuf.length) {
+        throw new GfsUploadError(-1, '私聊文件上传响应缺少 fid')
+    }
+    const fid = fidBuf.toString('utf8')
+    const fileExist = Boolean(rsp1700[110])
+    const subid = Number(bot?.apk?.subid ?? 537067735)
+
+    let transport: 'skipped-exist' | 'http' | 'tcp' = 'skipped-exist'
+    if (!fileExist) {
+        const checkKey = rsp1700[220]?.toBuffer ? Buffer.from(rsp1700[220].toBuffer()) : Buffer.from(rsp1700[220] ?? '')
+        const ext = pb.encode({
+            1: 100,
+            2: 2,
+            100: {
+                100: {
+                    1: 3,
+                    100: bot.uin,
+                    200: userId,
+                    400: 0,
+                    700: payload,
+                },
+                200: {
+                    100: size,
+                    200: md5,
+                    300: sha1,
+                    400: md5First10M,
+                    600: fidBuf,
+                    700: checkKey,
+                },
+                300: {
+                    100: 2,
+                    200: String(subid),
+                    300: 2,
+                    400: 'd92615c5',
+                    600: 4,
+                },
+                400: {
+                    100: effectiveName,
+                },
+            },
+            200: 1,
+        })
+        transport = await uploadViaHighwayReliable({
+            bot,
+            cmd: 69,
+            source: filePath,
+            size,
+            md5,
+            ext,
+            allowQuickFinish: true,
+            preferTransport: 'http',
+            fallbackOnServerError: true,
+            onProgress: callback,
+            httpPost: deps.httpPost,
+            sleepFn,
+        })
+    } else {
+        callback?.('100.00')
+    }
+
+    const body800 = pb.encode({
+        1: 800,
+        2: 7,
+        10: {
+            10: bot.uin,
+            20: userId,
+            30: fidBuf,
+        },
+        101: 3,
+        102: 104,
+    })
+    await bot.sendUni('OfflineFilleHandleSvr.pb_ftn_CMD_REQ_UPLOAD_SUCC-800', body800)
+
+    const proto3 = {
+        2: {
+            1: {
+                1: 0,
+                3: fidBuf,
+                4: md5First10M,
+                5: effectiveName,
+                6: size,
+                9: 1,
+            },
+        },
+    }
+
+    const sendRsp = deps.sendFileMessage
+        ? await deps.sendFileMessage(bot, userId, proto3)
+        : await (() => {
+              // eslint-disable-next-line @typescript-eslint/no-var-requires
+              const { Builder } = require('oicq-icalingua-plus-plus/lib/message/builder')
+              const builder = new Builder(bot, userId, 0, proto3)
+              return builder.buildAndSend('', false)
+          })()
+
+    if (!sendRsp || Number(sendRsp.result ?? -1) !== 0 || !sendRsp.data?.message_id) {
+        throw new GfsUploadError(Number(sendRsp?.result ?? -1), String(sendRsp?.emsg || '发送私聊文件消息失败'))
+    }
+
+    console.info('[privateFileUpload] completed', {
+        userId,
+        fileName: effectiveName,
+        size,
+        transport,
+        fid,
+    })
+
+    return {
+        message_id: String(sendRsp.data.message_id),
+        fid,
         name: effectiveName,
         size,
     }

@@ -102,7 +102,7 @@ import ChatGroup from '@icalingua/types/ChatGroup'
 import SpecialFeature from '@icalingua/types/SpecialFeature'
 import formatDuration from '../utils/formatDuration'
 import { acquireUploadedFile, isValidUploadHash, releaseUploadedFile } from '../utils/uploadFileManager'
-import { uploadGroupFileReliable } from '../utils/gfsUpload'
+import { uploadGroupFileReliable, uploadPrivateFileReliable } from '../utils/gfsUpload'
 import { NTVideoSceneUnavailableError, uploadNTVideo } from '../utils/ntVideoUpload'
 import { cleanProfileText } from '../utils/cleanProfileText'
 import { inferNotifyMode, normalizeNotifyMode, notifyModeToPriority, priorityToNotifyMode } from '../utils/notifyMode'
@@ -1964,19 +1964,10 @@ const adapter = {
 
             const sendAsFile = async () => {
                 if (roomId > 0) {
-                    const data = await bot.sendFile(roomId, filePath, fileName)
-                    if (data.error) {
-                        clients.notifyError({ title: '文件上传失败', message: data.error.message })
-                        clients.sendMessageFailed({
-                            roomId,
-                            fileHash: file.path,
-                            error: data.error.message || '文件上传失败',
-                        })
-                        return
-                    }
-                    if (!recentPrivateMessageDeduplicator.claim(data.data.message_id)) return
+                    const uploaded = await uploadPrivateFileReliable(bot, roomId, filePath, fileName)
+                    if (!recentPrivateMessageDeduplicator.claim(uploaded.message_id)) return
                     const message: Message = {
-                        _id: data.data.message_id,
+                        _id: uploaded.message_id,
                         senderId: bot.uin,
                         username: 'You',
                         content,
@@ -1986,12 +1977,13 @@ const adapter = {
                     }
                     message.file = {
                         type: file.type,
-                        size: file.size,
+                        size: uploaded.size || file.size,
                         url: '',
                         name: fileName,
+                        ...(uploaded.fid ? { fid: uploaded.fid } : {}),
                     }
                     message.files.push(message.file)
-                    const parsed = Buffer.from(data.data.message_id, 'base64')
+                    const parsed = Buffer.from(uploaded.message_id, 'base64')
                     const _time = parsed.readUInt32BE(12)
                     if (_time !== lastReceivedMessageInfo.timestamp) {
                         lastReceivedMessageInfo.timestamp = _time
@@ -2067,6 +2059,15 @@ const adapter = {
 
         const chain: MessageElem[] = []
         const consumedMedia = new Set<number>()
+        let firstMediaHash: string | undefined
+        const rememberMediaHash = (rawB64: string) => {
+            if (firstMediaHash) return
+            try {
+                firstMediaHash = crypto.createHash('sha256').update(Buffer.from(rawB64, 'base64')).digest('hex')
+            } catch {
+                // ignore hash errors
+            }
+        }
         const appendMedia = async (index: number): Promise<boolean> => {
             const img = media?.[index]
             if (!img || consumedMedia.has(index)) return true
@@ -2077,6 +2078,7 @@ const adapter = {
                     data: { file: img.fid },
                 })
             } else if (rawB64 && (img.b64?.startsWith('data:audio') || img.type?.startsWith('audio/'))) {
+                rememberMediaHash(rawB64)
                 try {
                     const silkBuf = await encodeAudioBufferToSilk(Buffer.from(rawB64, 'base64'))
                     chain.push({
@@ -2085,16 +2087,21 @@ const adapter = {
                     })
                 } catch (e) {
                     console.error('语音 SILK 编码失败:', e)
+                    const errMsg = e instanceof Error ? e.message : String(e)
                     clients.notifyError({
                         title: '语音编码失败',
-                        message: e instanceof Error ? e.message : String(e),
+                        message: errMsg,
                     })
+                    if (firstMediaHash) {
+                        clients.sendMessageFailed({ roomId, fileHash: firstMediaHash, error: errMsg })
+                    }
                     clients.closeLoading()
                     return false
                 }
             } else if (img.type?.startsWith('audio/')) {
                 console.warn('跳过缺少 fid/base64 数据的音频媒体项:', img.url || img.type)
             } else if (img.b64) {
+                rememberMediaHash(rawB64)
                 const summary = normalizeImageSummary(img.summary) ?? normalizeImageSummary(imageSummary)
                 chain.push({
                     type: 'image',
@@ -2103,6 +2110,7 @@ const adapter = {
                         type: sticker ? 'face' : 'image',
                         ...(img.url ? { url: img.url } : {}),
                         ...(summary ? { summary } : {}),
+                        ...(img.original ? { original: true } : {}),
                     } as any,
                 })
             } else if (img.url) {
@@ -2114,6 +2122,7 @@ const adapter = {
                         type: sticker ? 'face' : 'image',
                         url: img.url.replace(/\\/g, '/'),
                         ...(summary ? { summary } : {}),
+                        ...(img.original ? { original: true } : {}),
                     } as any,
                 })
             }
@@ -2369,8 +2378,22 @@ const adapter = {
         }
         //发送消息链
         let data: Ret<{ message_id: string }>
-        if (roomId > 0) data = await bot.sendPrivateMsg(roomId, chain, true)
-        else data = await bot.sendGroupMsg(-roomId, chain, true)
+        try {
+            if (roomId > 0) data = await bot.sendPrivateMsg(roomId, chain, true)
+            else data = await bot.sendGroupMsg(-roomId, chain, true)
+        } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err)
+            clients.closeLoading()
+            clients.notifyError({
+                title: 'Failed to send',
+                message: errMsg,
+            })
+            if (firstMediaHash) {
+                clients.sendMessageFailed({ roomId, fileHash: firstMediaHash, error: errMsg })
+            }
+            clients.addMessageText(content)
+            return
+        }
 
         clients.closeLoading()
         if (data.error) {
@@ -2387,10 +2410,14 @@ const adapter = {
                 }
                 return
             }
+            const errMsg = data.error.message || '发送失败'
             clients.notifyError({
                 title: 'Failed to send',
-                message: data.error.message,
+                message: errMsg,
             })
+            if (firstMediaHash) {
+                clients.sendMessageFailed({ roomId, fileHash: firstMediaHash, error: errMsg })
+            }
             clients.addMessageText(content)
             return
         }
