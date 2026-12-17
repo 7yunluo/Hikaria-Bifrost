@@ -447,6 +447,8 @@ export default class extends EventEmitter<{
     public setFriendRemark = (user_id: number, remark: string) => {
         // not implemented
     }
+    public deleteFriend = (user_id: number, block = false) =>
+        this.callApi('delete_friend', { user_id, temp_block: Boolean(block), temp_both_del: false })
     public sendFriendPoke = (user_id: number) => this.callApi('send_poke', { user_id })
     public sendGroupPoke = (group_id: number, user_id: number) => this.callApi('send_poke', { user_id, group_id })
     public getCookies = (domain: string) =>

@@ -257,6 +257,12 @@ export default interface Adapter {
 
     setFriendRemark(uin: number, remark: string): any
 
+    addFriend?(gin: number, uin: number, comment?: string): Promise<{ ok: boolean; error?: string }>
+
+    deleteFriend?(uin: number, block?: boolean): Promise<{ ok: boolean; error?: string }>
+
+    inviteFriend?(gin: number, uin: number): Promise<{ ok: boolean; error?: string }>
+
     requestGfsToken(gin: number): Promise<string>
 
     getDisabledFeatures(): Promise<SpecialFeature[]>
