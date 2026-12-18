@@ -18,6 +18,8 @@ type Config = {
     uploadCacheTtlMs?: number
     /** 自定义表情包同步目录（默认 data/stickers） */
     stickerSyncDir?: string
+    /** 自定义跨设备草稿同步文件路径（默认 data/drafts.json） */
+    draftSyncFile?: string
     /** 是否在登录上线时自动同步 QQ 群通知模式（默认关闭，避免覆写本地通知优先级配置） */
     autoSyncNotificationSettings?: boolean
 }

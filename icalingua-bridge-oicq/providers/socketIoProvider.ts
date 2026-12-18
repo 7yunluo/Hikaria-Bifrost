@@ -10,6 +10,7 @@ import { version, protocolVersion } from '../package.json'
 import registerFileMgrHandler from '../handlers/registerFileMgrHandler'
 import gfsTokenManager from '../utils/gfsTokenManager'
 import { getStickerSyncManager } from '../utils/stickerSyncManager'
+import { getDraftSyncManager } from '../utils/draftSyncManager'
 import fs from 'fs'
 import type oicqAdapter from '../adapters/oicqAdapter'
 import DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
@@ -44,6 +45,10 @@ export const init = (adapter: typeof oicqAdapter) => {
         const target = sourceSocketId ? io.to('authed').except(sourceSocketId) : io.to('authed')
         target.emit('stickerSyncUpdated', { revision })
     })
+    getDraftSyncManager(config.draftSyncFile).setBroadcastHandler((event, sourceSocketId) => {
+        const target = sourceSocketId ? io.to('authed').except(sourceSocketId) : io.to('authed')
+        target.emit('draftSyncUpdated', event)
+    })
     io.on('connection', (socket) => {
         console.log('new client connected')
         // 客户端对每个连接的随机 challenge 用私钥签名
@@ -72,6 +77,7 @@ export const init = (adapter: typeof oicqAdapter) => {
                                 searchCursor: true,
                                 historyCursor: true,
                                 stickerSync: true,
+                                draftSync: true,
                                 notifyMode: true,
                                 historySyncProgress: true,
                                 syncNotificationSettings: adapter.supportsNotificationSync === true,

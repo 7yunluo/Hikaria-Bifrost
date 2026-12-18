@@ -18,6 +18,7 @@ import type oicqAdapter from '../adapters/oicqAdapter'
 import gfsTokenManager from '../utils/gfsTokenManager'
 import sendImgTokenManager from '../utils/sendImgTokenManager'
 import { getStickerSyncManager } from '../utils/stickerSyncManager'
+import { getDraftSyncManager, type DraftSyncSetInput } from '../utils/draftSyncManager'
 import { config, userConfig } from '../providers/configManager'
 import {
     acquireUploadedFile,
@@ -563,6 +564,7 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
         for (const [id, item] of flashUploadTickets) if (item.task_id === task_id) flashUploadTickets.delete(id)
     }
     const stickerSync = getStickerSyncManager(config.stickerSyncDir)
+    const draftSync = getDraftSyncManager(config.draftSyncFile)
     socket.on('disconnect', () => {
         flashUploadsClosed = true
         flashUploadTasks.clear()
@@ -622,6 +624,45 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
             }
         },
     )
+    socket.on('draftSync:getAll', async (resolve?: (res: any) => void) => {
+        if (typeof resolve !== 'function') return
+        try {
+            const snapshot = await draftSync.getAll()
+            resolve({ ok: true, ...snapshot })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+    socket.on(
+        'draftSync:set',
+        async (payload: DraftSyncSetInput | undefined, resolve?: (res: any) => void) => {
+            try {
+                if (!payload || typeof payload !== 'object') {
+                    throw new Error('草稿同步参数无效')
+                }
+                const result = await draftSync.setDraft(payload, socket.id)
+                if (typeof resolve === 'function') {
+                    resolve({ ok: true, ...result })
+                }
+            } catch (error) {
+                if (typeof resolve === 'function') {
+                    resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+                }
+            }
+        },
+    )
+    socket.on('draftSync:clearAll', async (resolve?: (res: any) => void) => {
+        try {
+            const result = await draftSync.clearAll(socket.id)
+            if (typeof resolve === 'function') {
+                resolve({ ok: true, ...result })
+            }
+        } catch (error) {
+            if (typeof resolve === 'function') {
+                resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        }
+    })
     socket.on(
         'flashTransferRequest',
         async (request: FlashTransferRequest, resolve?: (value: FlashTransferResponse) => void) => {
