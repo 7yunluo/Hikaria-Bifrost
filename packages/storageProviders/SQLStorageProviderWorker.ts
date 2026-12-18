@@ -3,6 +3,7 @@ import DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
 import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
 import Message from '@icalingua/types/Message'
 import MessagePageOptions, { MessagePagination, MessageSearchPagination } from '@icalingua/types/MessagePage'
+import { MessageCalendarDay } from '@icalingua/types/MessageCalendar'
 import Room from '@icalingua/types/Room'
 import StorageProvider from '@icalingua/types/StorageProvider'
 import DBWorkerClient from './DBWorkerClient'
@@ -264,6 +265,10 @@ export default class SQLStorageProviderWorker implements StorageProvider {
 
     async fetchMessagesAround(roomId: number, messageId: string, before: number, after: number): Promise<Message[]> {
         return (await this.enqueueRead<Message[]>('fetchMessagesAround', [roomId, messageId, before, after])) || []
+    }
+
+    async fetchMessageCalendar(roomId: number, tzOffsetMinutes?: number): Promise<MessageCalendarDay[]> {
+        return (await this.enqueueRead<MessageCalendarDay[]>('fetchMessageCalendar', [roomId, tzOffsetMinutes])) || []
     }
 
     async countUnreadMessagesFrom(roomId: number, messageId: string | number): Promise<number> {

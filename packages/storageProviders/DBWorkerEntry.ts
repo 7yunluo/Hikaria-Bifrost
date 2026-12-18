@@ -63,6 +63,7 @@ const sqlMethods = new Set([
     'fetchImageMessages',
     'getMessage',
     'fetchMessagesAround',
+    'fetchMessageCalendar',
     'resolveUnreadTargetMessageId',
     'countUnreadMessagesFrom',
     'addMessages',
@@ -84,6 +85,7 @@ const sqlReadMethods = new Set([
     'fetchImageMessages',
     'getMessage',
     'fetchMessagesAround',
+    'fetchMessageCalendar',
     'resolveUnreadTargetMessageId',
     'countUnreadMessagesFrom',
 ])

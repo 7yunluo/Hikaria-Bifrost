@@ -78,6 +78,7 @@ export const init = (adapter: typeof oicqAdapter) => {
                                 nativeVideoSend: true,
                                 uploadCache: true,
                                 accountConfig: true,
+                                messageCalendar: true,
                             })
                             socket.emit('dbUpgradeProgress', latestDatabaseUpgradeProgress)
                             if (adapter.loggedIn) {

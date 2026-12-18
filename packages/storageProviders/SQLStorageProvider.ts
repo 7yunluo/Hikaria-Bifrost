@@ -13,7 +13,14 @@ import MessagePageOptions, {
     MessagePagination,
     MessageSearchPagination,
 } from '@icalingua/types/MessagePage'
+import { MessageCalendarDay } from '@icalingua/types/MessageCalendar'
 import StorageProvider from '@icalingua/types/StorageProvider'
+import {
+    applyCalendarPreviewImages,
+    buildMessageCalendarDays,
+    normalizeCalendarTzOffsetMinutes,
+    sortCalendarDaysAscending,
+} from './MessageCalendar'
 import { escapeSearchLikePattern, normalizeSearchText } from './MessageSearchIndex'
 import {
     legacyAtMetadataName,
@@ -1749,6 +1756,59 @@ export default class SQLStorageProvider implements StorageProvider {
             return [...beforeMessages, this.msgConFromDB(targetMsg), ...afterMessages]
         } catch (e) {
             this.errorHandle(e)
+        }
+    }
+
+    async fetchMessageCalendar(roomId: number, tzOffsetMinutes?: number): Promise<MessageCalendarDay[]> {
+        try {
+            const offset = normalizeCalendarTzOffsetMinutes(tzOffsetMinutes)
+            const [rows, imageRows] = await Promise.all([
+                this.db<MessageInSQLDB>('messages')
+                    .where('roomId', roomId)
+                    .where('time', '>', 0)
+                    .where((builder) => builder.whereNull('deleted').orWhere('deleted', false))
+                    .orderBy('time', 'asc')
+                    .orderBy('_id', 'asc')
+                    .select('_id', 'time'),
+                this.db<MessageInSQLDB>('messages')
+                    .where('roomId', roomId)
+                    .where('time', '>', 0)
+                    .where((builder) => builder.whereNull('deleted').orWhere('deleted', false))
+                    .where((builder) =>
+                        builder
+                            .where('files', 'like', '%"type":"image/%')
+                            .orWhere('file', 'like', '%"type":"image/%'),
+                    )
+                    .orderBy('time', 'desc')
+                    .orderBy('_id', 'desc')
+                    .limit(2000)
+                    .select('_id', 'time', 'files', 'file'),
+            ])
+            const dayMap = buildMessageCalendarDays(rows, offset)
+            if (dayMap.size === 0) return []
+            const safeParse = (raw: unknown) => {
+                if (!raw) return null
+                if (typeof raw !== 'string') return raw
+                try {
+                    return JSON.parse(raw)
+                } catch {
+                    return null
+                }
+            }
+            applyCalendarPreviewImages(
+                dayMap,
+                imageRows.map((row) => ({
+                    _id: row._id,
+                    time: row.time,
+                    files: safeParse(row.files),
+                    file: safeParse(row.file),
+                })),
+                offset,
+            )
+            return sortCalendarDaysAscending(dayMap)
+        } catch (e) {
+            this.errorHandle(e)
+            return []
         }
     }
 

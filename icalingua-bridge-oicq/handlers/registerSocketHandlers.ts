@@ -8,6 +8,7 @@ import type {
 } from '@icalingua/types/FlashTransfer'
 import Message from '@icalingua/types/Message'
 import MessagePageOptions, { MessagePagination, MessageSearchPagination } from '@icalingua/types/MessagePage'
+import type { MessageCalendarResponse } from '@icalingua/types/MessageCalendar'
 import type { StickerSearchPage } from '@icalingua/types/StickerSearch'
 import { FavoriteRequest, FavoriteResponse } from '@icalingua/types/Favorites'
 import type { SelfProfileActionResult, SelfProfileResponse } from '@icalingua/types/SelfProfile'
@@ -125,6 +126,21 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
             after: number,
             resolve: (value: Message[] | PromiseLike<Message[]>) => void,
         ) => adapter.fetchMessagesAround(roomId, messageId, before, after, socket, resolve),
+    )
+    socket.on(
+        'fetchMessageCalendar',
+        (
+            roomId: number,
+            tzOffsetMinutes: number | undefined,
+            resolve: (value: MessageCalendarResponse | PromiseLike<MessageCalendarResponse>) => void,
+        ) => {
+            if (typeof resolve !== 'function') return
+            if (typeof roomId !== 'number' || !Number.isFinite(roomId)) {
+                resolve({ roomId: 0, tzOffsetMinutes: 0, days: [] })
+                return
+            }
+            return adapter.fetchMessageCalendar(roomId, tzOffsetMinutes, resolve)
+        },
     )
     socket.on(
         'resolveUnreadTargetMessageId',
