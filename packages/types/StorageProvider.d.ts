@@ -4,6 +4,7 @@ import IgnoreChatInfo from './IgnoreChatInfo'
 import ChatGroup from './ChatGroup'
 import DatabaseUpgradeProgress from './DatabaseUpgradeProgress'
 import MessagePageOptions, { MessagePagination, MessageSearchPagination } from './MessagePage'
+import { MessageCalendarDay } from './MessageCalendar'
 
 export default interface StorageProvider {
     connect(): Promise<void>
@@ -40,6 +41,8 @@ export default interface StorageProvider {
     ): Promise<Message[]>
 
     fetchMessagesAround(roomId: number, messageId: string, before: number, after: number): Promise<Message[]>
+
+    fetchMessageCalendar?(roomId: number, tzOffsetMinutes?: number): Promise<MessageCalendarDay[]>
 
     resolveUnreadTargetMessageId(roomId: number, unreadCount: number): Promise<string | null>
 

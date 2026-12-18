@@ -33,6 +33,8 @@ import {
     PrivateMessageEventData,
 } from 'oicq-icalingua-plus-plus'
 import Message from '@icalingua/types/Message'
+import { MessageCalendarResponse } from '@icalingua/types/MessageCalendar'
+import { normalizeCalendarTzOffsetMinutes } from '@icalingua/storage-providers/MessageCalendar'
 import MessagePageOptions, { MessagePagination, MessageSearchPagination } from '@icalingua/types/MessagePage'
 import createProcessMessage, { registerSilkDecodeCompleter } from '../utils/processMessage'
 import { convertLegacyIcalinguaAt, decodeIcalinguaAtName, findIcalinguaAtMarkup } from '../utils/icalinguaAt'
@@ -2207,6 +2209,29 @@ const adapter: typeof oicqAdapter = {
             await processMessageRkey(message)
         }
         callback(messages)
+    },
+    async fetchMessageCalendar(
+        roomId: number,
+        tzOffsetMinutes: number | undefined,
+        callback: (res: MessageCalendarResponse) => void,
+    ) {
+        const offset = normalizeCalendarTzOffsetMinutes(tzOffsetMinutes)
+        if (!storage?.fetchMessageCalendar) {
+            callback({ roomId, tzOffsetMinutes: offset, days: [] })
+            return
+        }
+        try {
+            const days = (await storage.fetchMessageCalendar(roomId, offset)) || []
+            for (const day of days) {
+                if (day.previewImageUrl) {
+                    day.previewImageUrl = await replaceRkey(day.previewImageUrl)
+                }
+            }
+            callback({ roomId, tzOffsetMinutes: offset, days })
+        } catch (err) {
+            console.error('fetchMessageCalendar error:', err)
+            callback({ roomId, tzOffsetMinutes: offset, days: [] })
+        }
     },
     async markMessageUnread(roomId: number, messageId: string, callback: (unreadCount: number) => void) {
         try {

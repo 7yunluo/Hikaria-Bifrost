@@ -9,7 +9,14 @@ import MessagePageOptions, {
     MessagePagination,
     MessageSearchPagination,
 } from '@icalingua/types/MessagePage'
+import { MessageCalendarDay } from '@icalingua/types/MessageCalendar'
 import StorageProvider from '@icalingua/types/StorageProvider'
+import {
+    applyCalendarPreviewImages,
+    buildMessageCalendarDays,
+    normalizeCalendarTzOffsetMinutes,
+    sortCalendarDaysAscending,
+} from './MessageCalendar'
 import { Db, MongoClient } from 'mongodb'
 import path from 'path'
 import {
@@ -1219,6 +1226,33 @@ export default class MongoStorageProvider implements StorageProvider {
             after > 0 ? this.fetchMessages(roomId, { after: cursor }, after) : Promise.resolve([]),
         ])
         return [...beforeMessages, targetMsg, ...afterMessages]
+    }
+
+    async fetchMessageCalendar(roomId: number, tzOffsetMinutes?: number): Promise<MessageCalendarDay[]> {
+        const offset = normalizeCalendarTzOffsetMinutes(tzOffsetMinutes)
+        const collection = this.mdb.collection('msg' + roomId)
+        const [rows, imageRows] = await Promise.all([
+            collection
+                .find({ time: { $gt: 0 }, deleted: { $ne: true } }, { projection: { _id: 1, time: 1 } })
+                .sort({ time: 1, _id: 1 })
+                .toArray(),
+            collection
+                .find(
+                    {
+                        time: { $gt: 0 },
+                        deleted: { $ne: true },
+                        $or: [{ 'files.type': /^image\// }, { 'file.type': /^image\// }],
+                    },
+                    { projection: { _id: 1, time: 1, files: 1, file: 1 } },
+                )
+                .sort({ time: -1, _id: -1 })
+                .limit(2000)
+                .toArray(),
+        ])
+        const dayMap = buildMessageCalendarDays(rows, offset)
+        if (dayMap.size === 0) return []
+        applyCalendarPreviewImages(dayMap, imageRows, offset)
+        return sortCalendarDaysAscending(dayMap)
     }
 
     async addMessages(roomId: number, messages: Message[]): Promise<any> {

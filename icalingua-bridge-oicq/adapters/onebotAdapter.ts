@@ -2,6 +2,8 @@ import type oicqAdapter from './oicqAdapter'
 import { config, saveUserConfig, userConfig } from '../providers/configManager'
 import LoginForm from '@icalingua/types/LoginForm'
 import StorageProvider from '@icalingua/types/StorageProvider'
+import { MessageCalendarResponse } from '@icalingua/types/MessageCalendar'
+import { normalizeCalendarTzOffsetMinutes } from '@icalingua/storage-providers/MessageCalendar'
 import MongoStorageProvider from '@icalingua/storage-providers/MongoStorageProvider'
 import RedisStorageProvider from '@icalingua/storage-providers/RedisStorageProvider'
 import SQLStorageProvider from '@icalingua/storage-providers/SQLStorageProvider'
@@ -1999,6 +2001,29 @@ const adapter: typeof oicqAdapter = {
             }
         }
         callback(messages)
+    },
+    async fetchMessageCalendar(
+        roomId: number,
+        tzOffsetMinutes: number | undefined,
+        callback: (res: MessageCalendarResponse) => void,
+    ) {
+        const offset = normalizeCalendarTzOffsetMinutes(tzOffsetMinutes)
+        if (!storage?.fetchMessageCalendar) {
+            callback({ roomId, tzOffsetMinutes: offset, days: [] })
+            return
+        }
+        try {
+            const days = (await storage.fetchMessageCalendar(roomId, offset)) || []
+            for (const day of days) {
+                if (day.previewImageUrl) {
+                    day.previewImageUrl = replaceRkey(day.previewImageUrl)
+                }
+            }
+            callback({ roomId, tzOffsetMinutes: offset, days })
+        } catch (err) {
+            console.error('fetchMessageCalendar error:', err)
+            callback({ roomId, tzOffsetMinutes: offset, days: [] })
+        }
     },
     async markMessageUnread(roomId: number, messageId: string, callback: (unreadCount: number) => void) {
         try {

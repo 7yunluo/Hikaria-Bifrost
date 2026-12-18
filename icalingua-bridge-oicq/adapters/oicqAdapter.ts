@@ -23,6 +23,8 @@ import LoginForm from '@icalingua/types/LoginForm'
 import type Adapter from '@icalingua/types/Adapter'
 import Message, { MessageReactionRequest } from '@icalingua/types/Message'
 import MessagePageOptions, { MessagePagination, MessageSearchPagination } from '@icalingua/types/MessagePage'
+import { MessageCalendarResponse } from '@icalingua/types/MessageCalendar'
+import { normalizeCalendarTzOffsetMinutes } from '@icalingua/storage-providers/MessageCalendar'
 import RoamingStamp from '@icalingua/types/RoamingStamp'
 import Room, { RoomNotifyMode } from '@icalingua/types/Room'
 import SearchableFriend from '@icalingua/types/SearchableFriend'
@@ -2625,6 +2627,29 @@ const adapter = {
             await processMessageRkey(message)
         }
         callback(messages)
+    },
+    async fetchMessageCalendar(
+        roomId: number,
+        tzOffsetMinutes: number | undefined,
+        callback: (res: MessageCalendarResponse) => void,
+    ) {
+        const offset = normalizeCalendarTzOffsetMinutes(tzOffsetMinutes)
+        if (!storage?.fetchMessageCalendar) {
+            callback({ roomId, tzOffsetMinutes: offset, days: [] })
+            return
+        }
+        try {
+            const days = (await storage.fetchMessageCalendar(roomId, offset)) || []
+            for (const day of days) {
+                if (day.previewImageUrl) {
+                    day.previewImageUrl = await replaceRkey(day.previewImageUrl)
+                }
+            }
+            callback({ roomId, tzOffsetMinutes: offset, days })
+        } catch (err) {
+            console.error('fetchMessageCalendar error:', err)
+            callback({ roomId, tzOffsetMinutes: offset, days: [] })
+        }
     },
     async markMessageUnread(roomId: number, messageId: string, callback: (unreadCount: number) => void) {
         try {

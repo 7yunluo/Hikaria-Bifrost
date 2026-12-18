@@ -845,3 +845,108 @@ test('SQLStorageProvider.getFirstUnreadRoom returns deserialized Room object', a
         fs.rmSync(directory, { recursive: true, force: true })
     }
 })
+
+test('SQLStorageProvider.fetchMessageCalendar aggregates active days and photo previews', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'icalingua-sql-calendar-'))
+    const factory: MessageSearchIndexFactory = () =>
+        ({
+            isReady: false,
+            async open() {},
+            async close() {},
+            async requestRebuild() {},
+            async searchTimes() {
+                return []
+            },
+            async syncMessages() {},
+            async markDirty() {},
+            async validate() {},
+        }) as any
+    const provider = new SQLStorageProvider(
+        'calendar-test',
+        'sqlite3',
+        { dataPath: directory },
+        (error) => {
+            throw error
+        },
+        factory,
+    )
+    try {
+        await provider.connect()
+        const roomId = -3001
+        const tzOffsetMinutes = 480 // UTC+8
+        // 2026-12-17 23:30:00+08:00 = 2026-12-17 15:30:00Z
+        const day1Msg1 = Date.UTC(2026, 11, 17, 15, 30, 0)
+        // 2026-12-18 00:10:00+08:00 = 2026-12-17 16:10:00Z (same UTC day, next UTC+8 day!)
+        const day2Msg1 = Date.UTC(2026, 11, 17, 16, 10, 0)
+        const day2Msg2 = Date.UTC(2026, 11, 18, 2, 0, 0)
+        const day2Msg3 = Date.UTC(2026, 11, 18, 4, 0, 0)
+        const day2Deleted = Date.UTC(2026, 11, 18, 5, 0, 0)
+
+        await provider.addMessages(roomId, [
+            {
+                _id: 'day1-1',
+                senderId: 1,
+                username: 'Alice',
+                content: 'night message',
+                timestamp: '23:30:00',
+                date: '2026/12/17',
+                time: day1Msg1,
+            },
+            {
+                _id: 'day2-1',
+                senderId: 1,
+                username: 'Alice',
+                content: 'early morning',
+                timestamp: '00:10:00',
+                date: '2026/12/18',
+                time: day2Msg1,
+            },
+            {
+                _id: 'day2-2',
+                senderId: 2,
+                username: 'Bob',
+                content: '',
+                timestamp: '10:00:00',
+                date: '2026/12/18',
+                time: day2Msg2,
+                files: [{ type: 'image/jpeg', url: 'https://example.com/photo.jpg', fid: 'fid-photo' }],
+            },
+            {
+                _id: 'day2-3',
+                senderId: 2,
+                username: 'Bob',
+                content: '',
+                timestamp: '12:00:00',
+                date: '2026/12/18',
+                time: day2Msg3,
+                files: [{ type: 'image/gif', url: 'https://example.com/sticker.gif', picSubType: 1 }],
+            },
+            {
+                _id: 'day2-deleted',
+                senderId: 1,
+                username: 'Alice',
+                content: 'recalled',
+                timestamp: '13:00:00',
+                date: '2026/12/18',
+                time: day2Deleted,
+                deleted: true,
+            },
+        ] as any)
+
+        const days = await provider.fetchMessageCalendar(roomId, tzOffsetMinutes)
+        assert.equal(days.length, 2)
+        assert.equal(days[0].firstMessageId, 'day1-1')
+        assert.equal(days[0].count, 1)
+        assert.equal(days[0].previewImageUrl, undefined)
+
+        assert.equal(days[1].epochDay, days[0].epochDay + 1)
+        assert.equal(days[1].firstMessageId, 'day2-1')
+        assert.equal(days[1].count, 3)
+        assert.equal(days[1].previewImageUrl, 'https://example.com/photo.jpg')
+        assert.equal(days[1].previewMessageId, 'day2-2')
+        assert.equal(days[1].previewFileId, 'fid-photo')
+    } finally {
+        await provider.close()
+        fs.rmSync(directory, { recursive: true, force: true })
+    }
+})

@@ -12,7 +12,14 @@ import MessagePageOptions, {
     MessagePagination,
     MessageSearchPagination,
 } from '@icalingua/types/MessagePage'
+import { MessageCalendarDay } from '@icalingua/types/MessageCalendar'
 import StorageProvider from '@icalingua/types/StorageProvider'
+import {
+    applyCalendarPreviewImages,
+    buildMessageCalendarDays,
+    normalizeCalendarTzOffsetMinutes,
+    sortCalendarDaysAscending,
+} from './MessageCalendar'
 import {
     legacyAtMetadataName,
     legacyAtMigrationVersion,
@@ -1028,6 +1035,28 @@ export default class RedisStorageProvider implements StorageProvider {
             after > 0 ? this.fetchMessages(roomId, { after: cursor }, after) : Promise.resolve([]),
         ])
         return [...beforeMessages, targetMsg, ...afterMessages]
+    }
+
+    async fetchMessageCalendar(roomId: number, tzOffsetMinutes?: number): Promise<MessageCalendarDay[]> {
+        const offset = normalizeCalendarTzOffsetMinutes(tzOffsetMinutes)
+        const raw = await this.redis.zrangebyscore(this.roomMessageListKey(roomId), 1, '+inf', 'WITHSCORES')
+        const rows: Array<{ _id: string; time: number }> = []
+        for (let i = 0; i + 1 < raw.length; i += 2) {
+            const id = raw[i]
+            const score = Number(raw[i + 1])
+            if (id && Number.isFinite(score) && score > 0) {
+                rows.push({ _id: id, time: score })
+            }
+        }
+        const dayMap = buildMessageCalendarDays(rows, offset)
+        if (dayMap.size === 0) return []
+        const recentImages = await this.fetchImageMessages(roomId, 0, 200)
+        applyCalendarPreviewImages(
+            dayMap,
+            recentImages.filter((m) => !m.deleted),
+            offset,
+        )
+        return sortCalendarDaysAscending(dayMap)
     }
 
     /** 实现 {@link StorageProvider} 类的 `addMessages` 方法，
