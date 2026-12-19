@@ -68,6 +68,8 @@ let bot: MilkyClient
 let loginForm: LoginForm
 const activeMilkyRoomFetches = new Map<number, { promise: Promise<FetchRoomHistoryResult>; stopRequested: boolean }>()
 let storage: StorageProvider
+let sendOnlineDataInterval: ReturnType<typeof setInterval> | null = null
+let rkeyInterval: ReturnType<typeof setInterval> | null = null
 let uin: number
 let bkn: number = 0
 let nickname: string
@@ -349,7 +351,8 @@ const normalizeMilkyOicqSegments = (
 
 const initStorage = async () => {
     try {
-        switch (loginForm.storageType) {
+        const storageType = loginForm?.storageType || 'sqlite'
+        switch (storageType) {
             case 'mdb':
                 storage = new MongoStorageProvider(loginForm.mdbConnStr, loginForm.username)
                 break
@@ -378,6 +381,10 @@ const initStorage = async () => {
                 })
                 break
             default:
+                console.warn(`未知存储类型 ${String(storageType)}，回退至 sqlite`)
+                storage = new SQLStorageProvider(`${loginForm.username}`, 'sqlite3', {
+                    dataPath: 'data',
+                })
                 break
         }
         storage.onUpgradeProgress = (progress) => broadcastDatabaseUpgradeProgress(progress)
@@ -1143,7 +1150,9 @@ const adapter: typeof oicqAdapter = {
             nickname = bot.nickname
         } catch (e) {
             console.error('连接 Milky 服务端失败:', e)
-            broadcast('fatal', '连接 Milky 服务端失败: ' + e.message)
+            adapter.loggedIn = false
+            const msg = e instanceof Error ? e.message : String(e)
+            broadcast('login-error', '连接 Milky 服务端失败: ' + msg)
             return
         }
         console.log(`Milky 已连接，登录账号: ${uin} (${nickname})`)
@@ -1151,14 +1160,24 @@ const adapter: typeof oicqAdapter = {
         userConfig.account.autologin = true
         userConfig.account.username = String(uin)
         saveUserConfig()
-        await initStorage()
+        try {
+            await initStorage()
+        } catch (e) {
+            console.error('Milky 初始化存储失败:', e)
+            adapter.loggedIn = false
+            const msg = e instanceof Error ? e.message : String(e)
+            broadcast('login-error', '初始化存储失败: ' + msg)
+            return
+        }
         attachEventHandler()
         adapter.loggedIn = true
-        setInterval(() => void adapter.sendOnlineData().catch(console.error), 1000 * 60)
+        if (sendOnlineDataInterval) clearInterval(sendOnlineDataInterval)
+        sendOnlineDataInterval = setInterval(() => void adapter.sendOnlineData().catch(console.error), 1000 * 60)
         await adapter.sendOnlineData()
         // 初始化 rkey 并定时刷新
         await refreshRkeyIfNeeded()
-        setInterval(refreshRkeyIfNeeded, 1000 * 60 * 10)
+        if (rkeyInterval) clearInterval(rkeyInterval)
+        rkeyInterval = setInterval(refreshRkeyIfNeeded, 1000 * 60 * 10)
         broadcast('login', { uin, nick: nickname, sysInfo: getSysInfo() })
     },
     async getGroups(resolve) {
@@ -2482,7 +2501,9 @@ const adapter: typeof oicqAdapter = {
                     loadingBackendInfo = false
                 })
         }
-        await clients.sendRoomSnapshot(storage, target)
+        if (storage) {
+            await clients.sendRoomSnapshot(storage, target)
+        }
     },
 
     // 未实现/不支持的功能

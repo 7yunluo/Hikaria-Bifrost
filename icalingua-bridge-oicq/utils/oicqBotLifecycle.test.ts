@@ -4,10 +4,15 @@ import test from 'node:test'
 import type LoginForm from '@icalingua/types/LoginForm'
 import {
     OicqBotLifecycle,
+    QR_CODE_TTL_MS,
+    QR_FETCH_GRACE_MS,
     getOicqClientConfigKey,
+    getOicqLoginMode,
+    isPendingQrCodeValid,
     mergeLoginFormPreservingExisting,
     shouldRecreateOicqBot,
     type OicqBotLike,
+    type PendingOicqLoginState,
 } from './oicqBotLifecycle'
 
 class MockOicqBot extends EventEmitter implements OicqBotLike {
@@ -250,4 +255,131 @@ test('detachBot disables auto-reconnect and neutralizes login/_connect on detach
     bot._connect()
     assert.equal(loginCalls, 0)
     assert.equal(connectCalls, 0)
+})
+
+test('shouldRecreateOicqBot handles QR refresh, polling reuse, expiry, grace window, and mode switching', () => {
+    const qrForm = makeForm({ password: '' })
+    const pwdForm = makeForm({ password: 'secret' })
+    const bot = new MockOicqBot(Number(qrForm.username))
+    const key = getOicqClientConfigKey(qrForm)
+    const now = 1_000_000
+    const validQr: PendingOicqLoginState = {
+        type: 'qrcode',
+        url: 'data:image/png;base64,abc',
+        uin: bot.uin,
+        createdAt: now - 5_000,
+    }
+    const expiredQr: PendingOicqLoginState = {
+        ...validQr,
+        createdAt: now - QR_CODE_TTL_MS - 1,
+    }
+    const sliderState: PendingOicqLoginState = {
+        type: 'slider',
+        url: 'https://example.com/slider',
+        uin: bot.uin,
+        createdAt: now - 1_000,
+    }
+    const deviceState: PendingOicqLoginState = {
+        type: 'device',
+        data: { phone: '138****0000' },
+        uin: bot.uin,
+        createdAt: now - 1_000,
+    }
+    const authState: PendingOicqLoginState = {
+        type: 'auth',
+        data: { url: 'https://example.com/verify' },
+        uin: bot.uin,
+        createdAt: now - 1_000,
+    }
+
+    assert.equal(getOicqLoginMode(qrForm), 'qrcode')
+    assert.equal(getOicqLoginMode(pwdForm), 'password')
+    assert.equal(isPendingQrCodeValid(validQr, bot.uin, now), true)
+    assert.equal(isPendingQrCodeValid(expiredQr, bot.uin, now), false)
+    assert.equal(isPendingQrCodeValid(validQr, bot.uin + 1, now), false)
+
+    // forceRefreshQr always recreates even when a valid QR exists
+    assert.equal(
+        shouldRecreateOicqBot(bot, key, qrForm, false, {
+            forceRefreshQr: true,
+            lastLoginMode: 'qrcode',
+            pendingLoginState: validQr,
+            nowMs: now,
+        }),
+        true,
+    )
+
+    // QR polling reuses bot while pending QR is valid
+    assert.equal(
+        shouldRecreateOicqBot(bot, key, qrForm, false, {
+            forceRefreshQr: false,
+            lastLoginMode: 'qrcode',
+            pendingLoginState: validQr,
+            nowMs: now,
+        }),
+        false,
+    )
+
+    // Expired QR recreates bot even without forceRefreshQr
+    assert.equal(
+        shouldRecreateOicqBot(bot, key, qrForm, false, {
+            forceRefreshQr: false,
+            lastLoginMode: 'qrcode',
+            pendingLoginState: expiredQr,
+            nowMs: now,
+        }),
+        true,
+    )
+
+    // Missing QR within grace window reuses bot; past grace window recreates
+    assert.equal(
+        shouldRecreateOicqBot(bot, key, qrForm, false, {
+            forceRefreshQr: false,
+            lastLoginMode: 'qrcode',
+            pendingLoginState: null,
+            qrFetchStartedAt: now - 2_000,
+            nowMs: now,
+        }),
+        false,
+    )
+    assert.equal(
+        shouldRecreateOicqBot(bot, key, qrForm, false, {
+            forceRefreshQr: false,
+            lastLoginMode: 'qrcode',
+            pendingLoginState: null,
+            qrFetchStartedAt: now - QR_FETCH_GRACE_MS - 1,
+            nowMs: now,
+        }),
+        true,
+    )
+
+    // Mode switching between password and qrcode always recreates
+    assert.equal(
+        shouldRecreateOicqBot(bot, key, qrForm, false, {
+            lastLoginMode: 'password',
+            pendingLoginState: null,
+            nowMs: now,
+        }),
+        true,
+    )
+    assert.equal(
+        shouldRecreateOicqBot(bot, key, pwdForm, false, {
+            lastLoginMode: 'qrcode',
+            pendingLoginState: validQr,
+            nowMs: now,
+        }),
+        true,
+    )
+
+    // Pending slider/device/auth challenge recreates when switching to QR login
+    for (const challenge of [sliderState, deviceState, authState]) {
+        assert.equal(
+            shouldRecreateOicqBot(bot, key, qrForm, false, {
+                lastLoginMode: 'qrcode',
+                pendingLoginState: challenge,
+                nowMs: now,
+            }),
+            true,
+        )
+    }
 })

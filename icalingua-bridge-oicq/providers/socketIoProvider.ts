@@ -68,8 +68,15 @@ export const init = (adapter: typeof oicqAdapter) => {
             try {
                 clearTimeout(authTimeout)
                 switch (role) {
-                    case 'main':
-                        if (await verify(sign, salt, config.pubKey)) {
+                    case 'main': {
+                        const pubKey = typeof config.pubKey === 'string' ? config.pubKey.trim() : ''
+                        if (!pubKey) {
+                            console.warn('config.yaml 中的 pubKey 为空或无效，已拒绝客户端鉴权')
+                            socket.emit('authFailed')
+                            socket.disconnect()
+                            break
+                        }
+                        if (await verify(sign, salt, pubKey)) {
                             console.log('客户端验证成功')
                             socket.join(supportsRoomSettings === true ? ['authed', roomSettingsClients] : 'authed')
                             registerSocketHandlers(io, socket, adapter)
@@ -85,19 +92,31 @@ export const init = (adapter: typeof oicqAdapter) => {
                                 uploadCache: true,
                                 accountConfig: true,
                                 messageCalendar: true,
+                                qrRefresh: true,
+                                disabledFeatures: Array.isArray(adapter.disabledFeatures)
+                                    ? adapter.disabledFeatures
+                                    : [],
                             })
                             socket.emit('dbUpgradeProgress', latestDatabaseUpgradeProgress)
                             if (adapter.loggedIn) {
-                                void adapter
-                                    .sendOnlineData(socket)
-                                    .catch((error) => console.error('sendOnlineData:', error))
-                            } else socket.emit('requestSetup', userConfig.account)
+                                void adapter.sendOnlineData(socket).catch((error) => {
+                                    console.error('sendOnlineData:', error)
+                                    if (!adapter.loggedIn && socket.connected) {
+                                        socket.emit('requestSetup', userConfig.account)
+                                        adapter.replayPendingLoginState?.(socket)
+                                    }
+                                })
+                            } else {
+                                socket.emit('requestSetup', userConfig.account)
+                                adapter.replayPendingLoginState?.(socket)
+                            }
                         } else {
                             console.log('客户端验证失败')
                             socket.emit('authFailed')
                             socket.disconnect()
                         }
                         break
+                    }
                     case 'fileMgr':
                         const gin = gfsTokenManager.verify(sign)
                         if (gin) {

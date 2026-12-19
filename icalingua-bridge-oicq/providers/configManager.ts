@@ -38,9 +38,10 @@ const emptyLoginForm: LoginForm = {
     sqlDatabase: '',
     username: '',
     password: '',
-    protocol: 5,
+    protocol: 64,
     autologin: false,
     onlineStatus: OnlineStatusType.Online,
+    useNT: true,
     forceWt: false,
     apkInfo: '',
 }
