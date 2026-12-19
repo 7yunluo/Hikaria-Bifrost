@@ -525,7 +525,7 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
         }
     })
     socket.on('sendPacket', adapter.sendPacket)
-    socket.on('getDisabledFeatures', (cb) => cb(adapter.disabledFeatures))
+    socket.on('getDisabledFeatures', (cb) => typeof cb === 'function' && cb(adapter.disabledFeatures))
     socket.on('requestUpload', requestUpload)
     socket.on('uploadFile', uploadFile)
     socket.on(

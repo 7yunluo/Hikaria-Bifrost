@@ -2,6 +2,39 @@ import type LoginForm from '@icalingua/types/LoginForm'
 
 export type OicqEventEntry = readonly [event: string, listener: (...args: any[]) => void]
 
+export type OicqLoginMode = 'password' | 'qrcode'
+
+export type PendingOicqLoginState =
+    | { type: 'qrcode'; url: string; uin: number; createdAt: number }
+    | { type: 'slider'; url: string; uin: number; createdAt: number }
+    | { type: 'device'; data: unknown; uin: number; createdAt: number }
+    | { type: 'auth'; data: unknown; uin: number; createdAt: number }
+
+export const QR_CODE_TTL_MS = 110_000
+export const QR_FETCH_GRACE_MS = 15_000
+
+export interface ShouldRecreateOicqBotOptions {
+    forceRefreshQr?: boolean
+    lastLoginMode?: OicqLoginMode | null
+    pendingLoginState?: PendingOicqLoginState | null
+    qrFetchStartedAt?: number
+    nowMs?: number
+}
+
+export function getOicqLoginMode(form: Pick<LoginForm, 'password'>): OicqLoginMode {
+    return form.password ? 'password' : 'qrcode'
+}
+
+export function isPendingQrCodeValid(
+    state: PendingOicqLoginState | null | undefined,
+    uin: number,
+    nowMs = Date.now(),
+): boolean {
+    return Boolean(
+        state && state.type === 'qrcode' && state.uin === uin && state.url && nowMs - state.createdAt < QR_CODE_TTL_MS,
+    )
+}
+
 export interface OicqBotLike {
     readonly uin: number
     config?: { reconn_interval?: number; kickoff?: boolean }
@@ -39,11 +72,39 @@ export function shouldRecreateOicqBot(
     currentConfigKey: string | null,
     form: LoginForm,
     loginError: boolean,
+    options?: ShouldRecreateOicqBotOptions,
 ): boolean {
     if (!currentBot || Number(form.username) !== currentBot.uin || loginError) {
         return true
     }
-    return currentConfigKey !== getOicqClientConfigKey(form)
+    if (currentConfigKey !== getOicqClientConfigKey(form)) {
+        return true
+    }
+    if (!options) {
+        return false
+    }
+    if (options.forceRefreshQr === true) {
+        return true
+    }
+    const nextMode = getOicqLoginMode(form)
+    if (options.lastLoginMode && options.lastLoginMode !== nextMode) {
+        return true
+    }
+    if (nextMode === 'qrcode') {
+        const nowMs = options.nowMs ?? Date.now()
+        if (isPendingQrCodeValid(options.pendingLoginState, currentBot.uin, nowMs)) {
+            return false
+        }
+        if (options.pendingLoginState && options.pendingLoginState.type !== 'qrcode') {
+            return true
+        }
+        const inGraceWindow =
+            typeof options.qrFetchStartedAt === 'number' &&
+            options.qrFetchStartedAt > 0 &&
+            nowMs - options.qrFetchStartedAt < QR_FETCH_GRACE_MS
+        return !inGraceWindow
+    }
+    return false
 }
 
 const GENERAL_OPTIONAL_LOGIN_FIELDS = [

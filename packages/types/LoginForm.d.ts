@@ -21,6 +21,8 @@ type LoginForm = {
     forceWt?: boolean
     /** 自定义 APK 信息，JSON 字符串，传给 createClient 的 apk_info 参数 */
     apkInfo?: string
+    /** 强制重新创建扫码登录会话以获取新二维码 */
+    forceRefreshQr?: boolean
 }
 
 export default LoginForm

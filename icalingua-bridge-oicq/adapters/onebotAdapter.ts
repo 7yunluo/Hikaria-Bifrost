@@ -66,6 +66,8 @@ import { normalizeImageSummary } from '../utils/oicqProtocolPatches'
 let bot: OnebotClient
 let loginForm: LoginForm
 let storage: StorageProvider
+let sendOnlineDataInterval: ReturnType<typeof setInterval> | null = null
+let rkeyInterval: ReturnType<typeof setInterval> | null = null
 const activeOnebotRoomFetches = new Map<number, { promise: Promise<FetchRoomHistoryResult>; stopRequested: boolean }>()
 let uin: number
 let bkn: number = 0
@@ -109,7 +111,8 @@ let rkey: {
 
 const initStorage = async () => {
     try {
-        switch (loginForm.storageType) {
+        const storageType = loginForm?.storageType || 'sqlite'
+        switch (storageType) {
             case 'mdb':
                 storage = new MongoStorageProvider(loginForm.mdbConnStr, loginForm.username)
                 break
@@ -138,6 +141,10 @@ const initStorage = async () => {
                 })
                 break
             default:
+                console.warn(`未知存储类型 ${String(storageType)}，回退至 sqlite`)
+                storage = new SQLStorageProvider(`${loginForm.username}`, 'sqlite3', {
+                    dataPath: 'data',
+                })
                 break
         }
         storage.onUpgradeProgress = (progress) => broadcastDatabaseUpgradeProgress(progress)
@@ -737,22 +744,31 @@ const adapter: typeof oicqAdapter = {
     migrateLegacyAtMessages: () => storage?.migrateLegacyAtMessages?.() || Promise.resolve(),
     loggedIn: false,
     async createBot(form: LoginForm) {
-        bot = new OnebotClient(config.onebot)
-        await bot.connect()
-        const loginInfo = await bot.getLoginInfo()
-        uin = loginInfo.user_id
-        nickname = loginInfo.nickname
-        loginForm = form
-        loginForm.username = loginInfo.user_id
-        await initStorage()
-        attachEventHandler()
-        adapter.loggedIn = true
-        setInterval(() => void adapter.sendOnlineData().catch(console.error), 1000 * 60)
-        userConfig.account = loginForm
-        saveUserConfig()
-        await adapter.sendOnlineData()
-        refreshRkey()
-        setInterval(refreshRkey, 1000 * 60 * 10)
+        try {
+            bot = new OnebotClient(config.onebot)
+            await bot.connect()
+            const loginInfo = await bot.getLoginInfo()
+            uin = loginInfo.user_id
+            nickname = loginInfo.nickname
+            loginForm = form
+            loginForm.username = loginInfo.user_id
+            await initStorage()
+            attachEventHandler()
+            adapter.loggedIn = true
+            if (sendOnlineDataInterval) clearInterval(sendOnlineDataInterval)
+            sendOnlineDataInterval = setInterval(() => void adapter.sendOnlineData().catch(console.error), 1000 * 60)
+            userConfig.account = loginForm
+            saveUserConfig()
+            await adapter.sendOnlineData()
+            refreshRkey()
+            if (rkeyInterval) clearInterval(rkeyInterval)
+            rkeyInterval = setInterval(refreshRkey, 1000 * 60 * 10)
+        } catch (e) {
+            console.error('连接 OneBot 服务端失败:', e)
+            adapter.loggedIn = false
+            const msg = e instanceof Error ? e.message : String(e)
+            broadcast('login-error', '连接 OneBot 服务端失败: ' + msg)
+        }
     },
     async sendOnlineData(target?: Socket) {
         sendOnlineState(target)
@@ -786,7 +802,9 @@ const adapter: typeof oicqAdapter = {
                     loadingBackendInfo = false
                 })
         }
-        await clients.sendRoomSnapshot(storage, target)
+        if (storage) {
+            await clients.sendRoomSnapshot(storage, target)
+        }
     },
     async getMsg(id: string) {
         const message = await bot.getMessage(Number(id))

@@ -112,9 +112,13 @@ import { encodeAudioBufferToSilk } from '../utils/silkEncode'
 import {
     OicqBotLifecycle,
     getOicqClientConfigKey,
+    getOicqLoginMode,
+    isPendingQrCodeValid,
     mergeLoginFormPreservingExisting,
     shouldRecreateOicqBot,
     type OicqEventEntry,
+    type OicqLoginMode,
+    type PendingOicqLoginState,
 } from '../utils/oicqBotLifecycle'
 import { createGroupMembersFetcher, normalizeGroupId } from '../utils/groupMembersFetch'
 import {
@@ -136,6 +140,31 @@ let bot: Client
 let storage: StorageProvider
 let loginForm: LoginForm
 let loginError: boolean = false
+let pendingLoginState: PendingOicqLoginState | null = null
+let lastLoginMode: OicqLoginMode | null = null
+let qrFetchStartedAt = 0
+const clearPendingLoginState = () => {
+    pendingLoginState = null
+    qrFetchStartedAt = 0
+}
+const invokeBotLogin = (targetBot: Client, password?: string) => {
+    const handleFailure = (error: unknown) => {
+        if (!botLifecycle.isCurrentBot(targetBot)) return
+        const msg = error instanceof Error ? error.message : String(error || '登录请求失败')
+        console.error('bot.login failed:', error)
+        loginError = true
+        clearPendingLoginState()
+        broadcast('login-error', msg || '登录请求失败')
+    }
+    try {
+        const result = targetBot.login(password) as unknown
+        if (result && typeof (result as Promise<unknown>).catch === 'function') {
+            void (result as Promise<unknown>).catch(handleFailure)
+        }
+    } catch (error) {
+        handleFailure(error)
+    }
+}
 let _sendPrivateMsg: {
     (user_id: number, message: Sendable, auto_escape?: boolean): Promise<Ret<{ message_id: string }>>
 }
@@ -1304,6 +1333,8 @@ const loginHandlers = {
             }
         }
         if (!botLifecycle.isCurrentBot(targetBot)) return
+        clearPendingLoginState()
+        lastLoginMode = null
         if (!botLifecycle.ensureEventHandlersAttached(targetBot, getEventHandlerEntries())) {
             return
         }
@@ -1341,20 +1372,60 @@ const loginHandlers = {
     },
     verify(data: DeviceEventData) {
         console.log(data)
+        pendingLoginState = {
+            type: 'device',
+            data,
+            uin: bot?.uin || Number(loginForm?.username) || 0,
+            createdAt: Date.now(),
+        }
         broadcast('login-smsCodeVerify', data)
     },
     auth(data: LoginAuthEventData) {
         console.log(data)
+        pendingLoginState = {
+            type: 'auth',
+            data,
+            uin: bot?.uin || Number(loginForm?.username) || 0,
+            createdAt: Date.now(),
+        }
         broadcast('login-verify', data)
     },
     qrcode(data: QrcodeEventData) {
-        const url = 'data:image/png;base64,' + data.image.toString('base64')
+        const rawImage: unknown = data?.image
+        const buf = Buffer.isBuffer(rawImage)
+            ? rawImage
+            : rawImage instanceof Uint8Array
+              ? Buffer.from(rawImage)
+              : null
+        if (!buf || buf.length === 0) {
+            console.error('qrcode event received empty or invalid image:', rawImage)
+            loginError = true
+            clearPendingLoginState()
+            broadcast('login-error', '获取二维码图片失败，请重试')
+            return
+        }
+        const url = 'data:image/png;base64,' + buf.toString('base64')
+        pendingLoginState = {
+            type: 'qrcode',
+            url,
+            uin: bot?.uin || Number(loginForm?.username) || 0,
+            createdAt: Date.now(),
+        }
         broadcast('login-qrcodeLogin', url)
     },
     slider(data: SliderEventData) {
+        if (data?.url) {
+            pendingLoginState = {
+                type: 'slider',
+                url: data.url,
+                uin: bot?.uin || Number(loginForm?.username) || 0,
+                createdAt: Date.now(),
+            }
+        }
         broadcast('login-slider', data.url)
     },
     onErr(data: LoginErrorEventData) {
+        clearPendingLoginState()
         broadcast('login-error', data.message + ` (${data.code})`)
         loginError = true
     },
@@ -1363,7 +1434,8 @@ const loginHandlers = {
 //region utility functions
 const initStorage = async () => {
     try {
-        switch (loginForm.storageType) {
+        const storageType = loginForm?.storageType || 'sqlite'
+        switch (storageType) {
             case 'mdb':
                 storage = new MongoStorageProvider(loginForm.mdbConnStr, loginForm.username)
                 break
@@ -1392,6 +1464,10 @@ const initStorage = async () => {
                 })
                 break
             default:
+                console.warn(`未知存储类型 ${String(storageType)}，回退至 sqlite`)
+                storage = new SQLStorageProvider(`${loginForm.username}`, 'sqlite3', {
+                    dataPath: 'data',
+                })
                 break
         }
         storage.onUpgradeProgress = (progress) => broadcastDatabaseUpgradeProgress(progress)
@@ -2425,9 +2501,36 @@ const adapter = {
         }
     },
     createBot(rawForm: LoginForm) {
+        const forceRefreshQr = Boolean(rawForm?.forceRefreshQr)
         const form = mergeLoginFormPreservingExisting(rawForm, userConfig.account)
+        delete form.forceRefreshQr
+        const uin = Number(form.username)
+        if (!Number.isSafeInteger(uin) || uin <= 0) {
+            broadcast('login-error', '请输入有效的 QQ 号')
+            return
+        }
         const nextConfigKey = getOicqClientConfigKey(form)
-        if (shouldRecreateOicqBot(bot, botLifecycle.getCurrentConfigKey(), form, loginError)) {
+        const nextMode = getOicqLoginMode(form)
+        if (
+            adapter.loggedIn &&
+            !forceRefreshQr &&
+            nextMode === 'qrcode' &&
+            bot &&
+            botLifecycle.isCurrentBot(bot) &&
+            bot.uin === uin &&
+            botLifecycle.getCurrentConfigKey() === nextConfigKey
+        ) {
+            void adapter.sendOnlineData().catch(console.error)
+            return
+        }
+        if (
+            shouldRecreateOicqBot(bot, botLifecycle.getCurrentConfigKey(), form, loginError, {
+                forceRefreshQr,
+                lastLoginMode,
+                pendingLoginState,
+                qrFetchStartedAt,
+            })
+        ) {
             let apkInfo: Record<string, any> | undefined
             if (Number(form.protocol) === -1 && form.apkInfo) {
                 try {
@@ -2451,6 +2554,8 @@ const adapter = {
             }
             loginError = false
             adapter.loggedIn = false
+            clearPendingLoginState()
+            lastLoginMode = null
             clearSendOnlineDataInterval()
             clearOfflineCheckInterval()
             lastCheckedGroupSeq.clear()
@@ -2460,18 +2565,28 @@ const adapter = {
             }
             const filepath = path.join(require.main ? require.main.path : process.cwd(), 'data', String(form.username))
             const devicepath = path.join(filepath, `device-${String(form.username)}.json`)
-            if (!fs.existsSync(devicepath)) adapter.randomDevice(Number(form.username))
-            const createdBot = createClient(Number(form.username), {
-                platform: Number(form.protocol),
-                ignore_self: false,
-                brief: true,
-                sign_api_addr: form.signAPIAddress,
-                sign_api_key: form.signAPIKey,
-                force_algo_T544: form.forceAlgoT544,
-                useNT: form.useNT,
-                forceWt: form.forceWt,
-                apk_info: Number(form.protocol) === -1 ? apkInfo : undefined,
-            })
+            if (!fs.existsSync(devicepath)) adapter.randomDevice(uin)
+            let createdBot: Client
+            try {
+                createdBot = createClient(uin, {
+                    platform: Number(form.protocol),
+                    ignore_self: false,
+                    brief: true,
+                    sign_api_addr: form.signAPIAddress,
+                    sign_api_key: form.signAPIKey,
+                    force_algo_T544: form.forceAlgoT544,
+                    useNT: form.useNT,
+                    forceWt: form.forceWt,
+                    apk_info: Number(form.protocol) === -1 ? apkInfo : undefined,
+                })
+            } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err)
+                console.error('createClient failed:', err)
+                loginError = true
+                clearPendingLoginState()
+                broadcast('login-error', `创建登录客户端失败: ${msg}`)
+                return
+            }
             bot = createdBot
             botLifecycle.setCurrentBot(createdBot, nextConfigKey)
             const rawSendPrivateMsg = createdBot.sendPrivateMsg
@@ -2553,7 +2668,11 @@ const adapter = {
             }
         }
         loginForm = form
-        bot.login(form.password)
+        lastLoginMode = nextMode
+        if (nextMode === 'qrcode' && !isPendingQrCodeValid(pendingLoginState, uin)) {
+            qrFetchStartedAt = Date.now()
+        }
+        invokeBotLogin(bot, form.password)
     },
     async getGroups(resolve) {
         const groups = bot.gl.values()
@@ -2718,8 +2837,13 @@ const adapter = {
         callback(messages)
     },
     reLogin() {
-        if (!bot || !botLifecycle.isCurrentBot(bot)) return
-        bot.login()
+        if (!bot || !botLifecycle.isCurrentBot(bot)) {
+            if (!adapter.loggedIn) {
+                broadcast('login-error', '登录会话已失效，请重新登录')
+            }
+            return
+        }
+        invokeBotLogin(bot)
     },
     updateRoom(roomId: number, room: Partial<Room>) {
         return clients.applyRoomUpdate(storage, roomId, room)
@@ -2838,6 +2962,9 @@ const adapter = {
     setOnlineStatus: (status: number) => bot.setOnlineStatus(status),
     logOut() {
         wasOfflineForReconnectSync = false
+        adapter.loggedIn = false
+        clearPendingLoginState()
+        lastLoginMode = null
         clearOfflineCheckInterval()
         lastCheckedGroupSeq.clear()
         latestHistorySyncProgress = null
@@ -3690,10 +3817,41 @@ const adapter = {
         ack?.(result)
         return result
     },
+    replayPendingLoginState(target: Socket) {
+        if (!pendingLoginState) return
+        if (pendingLoginState.type === 'qrcode') {
+            if (isPendingQrCodeValid(pendingLoginState, pendingLoginState.uin)) {
+                target.emit('login-qrcodeLogin', pendingLoginState.url)
+            } else {
+                pendingLoginState = null
+            }
+            return
+        }
+        if (pendingLoginState.type === 'slider') {
+            target.emit('login-slider', pendingLoginState.url)
+            return
+        }
+        if (pendingLoginState.type === 'device') {
+            target.emit('login-smsCodeVerify', pendingLoginState.data)
+            return
+        }
+        if (pendingLoginState.type === 'auth') {
+            target.emit('login-verify', pendingLoginState.data)
+        }
+    },
     async sendOnlineData(target?: Socket) {
-        if (!bot || !botLifecycle.isCurrentBot(bot)) return
+        if (!bot || !botLifecycle.isCurrentBot(bot)) {
+            if (target) {
+                adapter.loggedIn = false
+                target.emit('requestSetup', userConfig.account)
+                adapter.replayPendingLoginState(target)
+            }
+            return
+        }
         sendOnlineState(target)
-        await clients.sendRoomSnapshot(storage, target)
+        if (storage) {
+            await clients.sendRoomSnapshot(storage, target)
+        }
     },
     async getRoamingStamp(no_cache: boolean | undefined, cb) {
         const roaming_stamp = (await bot.getRoamingStamp(no_cache)).data || []
@@ -3769,7 +3927,22 @@ const adapter = {
         }
     },
     sliderLogin(ticket: string) {
-        bot.sliderLogin(ticket)
+        if (!bot || !botLifecycle.isCurrentBot(bot)) {
+            broadcast('login-error', '登录会话已失效，请重新登录')
+            return
+        }
+        try {
+            const res = bot.sliderLogin(ticket) as unknown
+            if (res && typeof (res as Promise<unknown>).catch === 'function') {
+                void (res as Promise<unknown>).catch((error) => {
+                    const msg = error instanceof Error ? error.message : String(error || '滑块验证失败')
+                    broadcast('login-error', msg)
+                })
+            }
+        } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error || '滑块验证失败')
+            broadcast('login-error', msg)
+        }
     },
 
     acquireGfs(gin: number) {
@@ -3795,8 +3968,22 @@ const adapter = {
         })
     },
     submitSmsCode(smsCode: string) {
-        if (smsCode === 'sendSmsCode') bot.sendSMSCode()
-        else bot.submitSMSCode(smsCode)
+        if (!bot || !botLifecycle.isCurrentBot(bot)) {
+            broadcast('login-error', '登录会话已失效，请重新登录')
+            return
+        }
+        try {
+            const res = (smsCode === 'sendSmsCode' ? bot.sendSMSCode() : bot.submitSMSCode(smsCode)) as unknown
+            if (res && typeof (res as Promise<unknown>).catch === 'function') {
+                void (res as Promise<unknown>).catch((error) => {
+                    const msg = error instanceof Error ? error.message : String(error || '短信验证失败')
+                    broadcast('login-error', msg)
+                })
+            }
+        } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error || '短信验证失败')
+            broadcast('login-error', msg)
+        }
     },
     randomDevice(username: number) {
         const uin = Number(username)
@@ -4038,4 +4225,7 @@ const adapter = {
 
 const processMessage = createProcessMessage(adapter)
 
-export default adapter as Omit<typeof adapter, 'setMessageReaction'> & Pick<Adapter, 'setMessageReaction'>
+export default adapter as Omit<typeof adapter, 'setMessageReaction' | 'replayPendingLoginState'> &
+    Pick<Adapter, 'setMessageReaction'> & {
+        replayPendingLoginState?: (target: Socket) => void
+    }
