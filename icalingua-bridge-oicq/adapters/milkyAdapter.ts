@@ -2906,6 +2906,12 @@ const adapter: typeof oicqAdapter = {
             return { ok: false, error: error instanceof Error ? error.message : String(error) }
         }
     },
+    async appendSystemMessage(roomId: number, message: Message): Promise<void> {
+        if (!storage) return
+        const room = await storage.getRoom(roomId)
+        if (!room) return
+        await storage.addMessage(roomId, message)
+    },
     logOut() {
         return storage?.close()
     },
