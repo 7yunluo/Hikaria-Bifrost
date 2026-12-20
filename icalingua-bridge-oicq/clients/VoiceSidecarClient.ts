@@ -436,6 +436,12 @@ export class VoiceSidecarClient {
         if (!payload || !payload.type) {
             return { ok: false, error: 'invalid_signal' }
         }
+        if (!this.activeCallId) {
+            return { ok: false, error: 'no_active_call' }
+        }
+        if (payload.callId && payload.callId !== this.activeCallId) {
+            return { ok: false, error: 'call_id_mismatch' }
+        }
         if (!this.activeCallOwnerSocketId) {
             this.activeCallOwnerSocketId = socketId
         } else if (this.activeCallOwnerSocketId !== socketId) {
