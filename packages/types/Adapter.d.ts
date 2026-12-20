@@ -197,6 +197,8 @@ export default interface Adapter {
 
     stopFetchingHistory?(roomId?: number): any
 
+    stopHistorySync?(): any
+
     getCookies(domain: CookiesDomain): Promise<string>
 
     getIgnoredChats(): Promise<IgnoreChatInfo[]>

@@ -102,6 +102,9 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
     socket.on('stopFetchingHistory', (roomId?: number) => {
         adapter.stopFetchingHistory?.(roomId)
     })
+    socket.on('stopHistorySync', () => {
+        adapter.stopHistorySync?.()
+    })
     socket.on(
         'fetchMessages',
         (roomId: number, options: MessagePageOptions, resolve: (value: Message[] | PromiseLike<Message[]>) => void) =>

@@ -4,7 +4,7 @@ import Message from '@icalingua/types/Message'
 import Room from '@icalingua/types/Room'
 import formatDate from './formatDate'
 
-export type HistorySyncPhase = 'scanning' | 'syncing' | 'done' | 'error'
+export type HistorySyncPhase = 'scanning' | 'syncing' | 'done' | 'stopped' | 'error'
 export type HistorySyncReason = 'reconnect' | 'manual' | 'startup'
 
 export interface HistorySyncProgress {
@@ -44,6 +44,7 @@ export interface Fetch7DaysHistoryResult {
     updatedRooms: number
     syncedMessages: number
     joinedExisting?: boolean
+    stopped?: boolean
     error?: string
 }
 
