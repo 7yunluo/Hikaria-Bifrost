@@ -157,6 +157,8 @@ async function setPulseMicMute(muted) {
 let lastHookHeartbeatAt = 0
 let mediaOwnerClient = null
 let disconnectWatchdogTimer = null
+const pendingClientIceByCallId = new Map()
+const readyMediaCallIds = new Set()
 
 function clearDisconnectWatchdog() {
     if (disconnectWatchdogTimer) {
@@ -168,7 +170,32 @@ function clearDisconnectWatchdog() {
 function closeMediaSession(callId = '') {
     clearDisconnectWatchdog()
     mediaOwnerClient = null
+    if (callId) {
+        pendingClientIceByCallId.delete(callId)
+        readyMediaCallIds.delete(callId)
+    } else {
+        pendingClientIceByCallId.clear()
+        readyMediaCallIds.clear()
+    }
     callGateway('POST', '/session/close', { callId: callId || '' }, 3000).catch(() => {})
+}
+
+function queueClientIce(callId, candidate) {
+    const queue = pendingClientIceByCallId.get(callId) || []
+    if (queue.length >= 256) {
+        queue.shift()
+    }
+    queue.push(candidate)
+    pendingClientIceByCallId.set(callId, queue)
+}
+
+function flushClientIce(callId) {
+    const queue = pendingClientIceByCallId.get(callId)
+    pendingClientIceByCallId.delete(callId)
+    if (!queue || queue.length === 0) return
+    for (const candidate of queue) {
+        callGateway('POST', '/session/ice', { callId, candidate }, 4000).catch(() => {})
+    }
 }
 
 function isCallActiveForMedia(state) {
@@ -210,12 +237,18 @@ async function handleClientWsMessage(client, raw) {
             wsServer.send(client, 'webrtc:error', { callId: reqCallId, error: 'no_active_call' })
             return
         }
+        if (mediaOwnerClient && mediaOwnerClient !== client) {
+            wsServer.send(client, 'webrtc:error', { callId: reqCallId, error: 'media_owner_busy' })
+            return
+        }
         if (typeof msg?.sdp !== 'string' || !msg.sdp.trim()) {
             wsServer.send(client, 'webrtc:error', { callId: activeCall.callId, error: 'missing_sdp' })
             return
         }
         clearDisconnectWatchdog()
         mediaOwnerClient = client
+        readyMediaCallIds.delete(activeCall.callId)
+        pendingClientIceByCallId.delete(activeCall.callId)
         const gwRes = await callGateway(
             'POST',
             '/session/offer',
@@ -223,17 +256,34 @@ async function handleClientWsMessage(client, raw) {
             10_000,
         )
         if (!gwRes.ok || !gwRes.data?.sdp) {
+            readyMediaCallIds.delete(activeCall.callId)
+            pendingClientIceByCallId.delete(activeCall.callId)
+            if (mediaOwnerClient === client) {
+                mediaOwnerClient = null
+            }
             wsServer.send(client, 'webrtc:error', {
                 callId: activeCall.callId,
                 error: gwRes.data?.error || 'gateway_offer_failed',
             })
             return
         }
+        if (
+            !isCallActiveForMedia(sm.state) ||
+            sm.activeCall?.callId !== activeCall.callId ||
+            mediaOwnerClient !== client
+        ) {
+            readyMediaCallIds.delete(activeCall.callId)
+            pendingClientIceByCallId.delete(activeCall.callId)
+            callGateway('POST', '/session/close', { callId: activeCall.callId }, 3000).catch(() => {})
+            return
+        }
+        readyMediaCallIds.add(activeCall.callId)
         wsServer.send(client, 'webrtc:answer', {
             callId: activeCall.callId,
             type: 'answer',
             sdp: gwRes.data.sdp,
         })
+        flushClientIce(activeCall.callId)
         return
     }
 
@@ -242,15 +292,33 @@ async function handleClientWsMessage(client, raw) {
             return
         }
         const callId = msg.callId || sm.activeCall?.callId || ''
+        if (!mediaOwnerClient || client !== mediaOwnerClient || !sm.activeCall || callId !== sm.activeCall.callId) {
+            wsServer.send(client, 'webrtc:error', { callId, error: 'media_owner_required' })
+            return
+        }
+        if (!readyMediaCallIds.has(callId)) {
+            queueClientIce(callId, msg.candidate)
+            return
+        }
         callGateway('POST', '/session/ice', { callId, candidate: msg.candidate }, 4000).catch(() => {})
         return
     }
 
     if (type === 'webrtc:close') {
         const callId = msg.callId || ''
+        if (mediaOwnerClient && client !== mediaOwnerClient) {
+            return
+        }
         if (client === mediaOwnerClient) {
             clearDisconnectWatchdog()
             mediaOwnerClient = null
+        }
+        if (callId) {
+            pendingClientIceByCallId.delete(callId)
+            readyMediaCallIds.delete(callId)
+        } else {
+            pendingClientIceByCallId.clear()
+            readyMediaCallIds.clear()
         }
         callGateway('POST', '/session/close', { callId }, 3000).catch(() => {})
     }
