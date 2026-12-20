@@ -177,10 +177,15 @@ function isCallActiveForMedia(state) {
 
 const sm = new VoiceStateMachine({
     dialTimeoutMs: 60_000,
-    onDialTimeout: async (callId) => {
-        console.log(`[control] dial timeout for callId=${callId}, sending hook hangup`)
+    groupJoinTimeoutMs: 30_000,
+    onDialTimeout: async (callId, isGroup = false) => {
+        console.log(`[control] timeout for callId=${callId} isGroup=${isGroup}, cleaning up`)
         closeMediaSession(callId)
-        await callHook('POST', '/hook/hangup', { callId, reason: 'dial_timeout' })
+        if (isGroup) {
+            await callHook('POST', '/hook/group/leave', { callId, reason: 'group_join_timeout' })
+        } else {
+            await callHook('POST', '/hook/hangup', { callId, reason: 'dial_timeout' })
+        }
         setPulseMicMute(false).catch(() => {})
     },
 })
@@ -267,12 +272,25 @@ const wsServer = new ControlWsServer({
         const activeCall = sm.activeCall
         wsServer.send(client, 'call:state', {
             callId: activeCall?.callId || '',
+            callType: activeCall?.callType || 'c2c',
             peerUin: activeCall?.peerUin || 0,
             peerName: activeCall?.peerName || undefined,
+            groupCode: activeCall?.groupCode || 0,
+            groupName: activeCall?.groupName || undefined,
             state: sm.state,
             muted: sm.muted,
             reason: 'sync',
         })
+        wsServer.send(client, 'group:callStatuses', {
+            statuses: sm.getGroupCallStatuses(),
+        })
+        if (activeCall?.callType === 'group' && Array.isArray(activeCall.participants)) {
+            wsServer.send(client, 'call:participants', {
+                callId: activeCall.callId,
+                groupCode: activeCall.groupCode || 0,
+                participants: activeCall.participants,
+            })
+        }
     },
     onClose: (client) => {
         if (client !== mediaOwnerClient) {
@@ -283,7 +301,8 @@ const wsServer = new ControlWsServer({
             return
         }
         const activeCallId = sm.activeCall.callId
-        console.log(`[control] media owner disconnected during callId=${activeCallId}; closing media pipes`)
+        const isGroupCall = sm.activeCall.callType === 'group'
+        console.log(`[control] media owner disconnected during callId=${activeCallId} isGroup=${isGroupCall}; closing media pipes`)
         callGateway('POST', '/session/close', { callId: activeCallId }, 3000).catch(() => {})
         clearDisconnectWatchdog()
         disconnectWatchdogTimer = setTimeout(async () => {
@@ -291,9 +310,14 @@ const wsServer = new ControlWsServer({
             if (mediaOwnerClient || !isCallActiveForMedia(sm.state) || sm.activeCall?.callId !== activeCallId) {
                 return
             }
-            console.log(`[control] disconnect watchdog expired for callId=${activeCallId}; auto-hanging up`)
-            await callHook('POST', '/hook/hangup', { callId: activeCallId, reason: 'client_disconnected' })
-            sm.hangup(activeCallId, 'client_disconnected')
+            console.log(`[control] disconnect watchdog expired for callId=${activeCallId} isGroup=${isGroupCall}; auto-leaving/hanging up`)
+            if (isGroupCall) {
+                await callHook('POST', '/hook/group/leave', { callId: activeCallId, reason: 'client_disconnected' })
+                sm.leaveGroup(activeCallId, 'client_disconnected')
+            } else {
+                await callHook('POST', '/hook/hangup', { callId: activeCallId, reason: 'client_disconnected' })
+                sm.hangup(activeCallId, 'client_disconnected')
+            }
             setPulseMicMute(false).catch(() => {})
         }, DISCONNECT_HANGUP_MS)
         if (typeof disconnectWatchdogTimer.unref === 'function') {
@@ -323,6 +347,18 @@ sm.on('call:state', (payload) => {
 sm.on('call:busy', (payload) => {
     console.log(`[control] ignoring busy incoming call from peerUin=${payload.peerUin} active=${payload.activeCallId}`)
     wsServer.broadcast('call:busy', payload)
+})
+
+sm.on('group:callStatus', (payload) => {
+    wsServer.broadcast('group:callStatus', payload)
+})
+
+sm.on('group:callStatuses', (payload) => {
+    wsServer.broadcast('group:callStatuses', payload)
+})
+
+sm.on('call:participants', (payload) => {
+    wsServer.broadcast('call:participants', payload)
 })
 
 function handleHookEvent(body) {
@@ -366,6 +402,15 @@ function handleHookEvent(body) {
             if (sm.resetOnWindowClosed(data.reason || 'av_window_closed')) {
                 setPulseMicMute(false).catch(() => {})
             }
+            break
+        case 'group:callStatus':
+            sm.updateGroupCallStatus(data)
+            break
+        case 'group:callStatuses':
+            sm.syncGroupCallStatuses(data.statuses)
+            break
+        case 'call:participants':
+            sm.updateParticipants(data.participants, data.groupCode)
             break
         default:
             break
@@ -613,14 +658,81 @@ async function requestHandler(req, res) {
         if (pathname === '/call/hangup' && method === 'POST') {
             const body = await readJsonBody(req)
             const callId = body?.callId
-            const hookRes = await callHook('POST', '/hook/hangup', { callId })
-            sm.hangup(callId, 'local_hangup')
+            const isGroup = sm.activeCall?.callType === 'group'
+            const hookRes = await callHook('POST', isGroup ? '/hook/group/leave' : '/hook/hangup', { callId })
+            if (isGroup) {
+                sm.leaveGroup(callId, 'local_leave')
+            } else {
+                sm.hangup(callId, 'local_hangup')
+            }
             closeMediaSession(callId)
             await setPulseMicMute(false).catch(() => {})
             if (!hookRes.ok || hookRes.data?.ok === false) {
                 sendJson(res, hookRes.status >= 400 ? hookRes.status : 502, {
                     ok: false,
                     error: hookRes.data?.error || 'hook_hangup_failed',
+                    stateReset: true,
+                })
+                return
+            }
+            sendJson(res, 200, { ok: true })
+            return
+        }
+
+        if (pathname === '/call/group/statuses' && method === 'GET') {
+            if (sm.hookConnected) {
+                const hookRes = await callHook('GET', '/hook/group/statuses', undefined, 5000)
+                if (hookRes.ok && Array.isArray(hookRes.data?.statuses)) {
+                    sm.syncGroupCallStatuses(hookRes.data.statuses)
+                }
+            }
+            sendJson(res, 200, { ok: true, statuses: sm.getGroupCallStatuses() })
+            return
+        }
+
+        if (pathname === '/call/group/join' && method === 'POST') {
+            const body = await readJsonBody(req)
+            const groupCode = Number(body?.groupCode)
+            const groupName = typeof body?.groupName === 'string' && body.groupName.trim() ? body.groupName.trim() : null
+            const mode = body?.mode || 'audio'
+            if (!Number.isInteger(groupCode) || groupCode <= 0) {
+                sendJson(res, 400, { ok: false, error: 'invalid_group_code' })
+                return
+            }
+            const startRes = sm.startGroupJoin({ groupCode, groupName, mode })
+            if (!startRes.ok) {
+                sendJson(res, 409, startRes)
+                return
+            }
+            const hookRes = await callHook(
+                'POST',
+                '/hook/group/join',
+                { callId: startRes.callId, groupCode, groupName, mode },
+                15_000,
+            )
+            if (!hookRes.ok || hookRes.data?.ok === false) {
+                sm.endCall('group_join_failed')
+                sendJson(res, hookRes.status >= 400 ? hookRes.status : 502, {
+                    ok: false,
+                    error: hookRes.data?.error || 'hook_group_join_failed',
+                })
+                return
+            }
+            sendJson(res, 200, { ok: true, callId: startRes.callId, groupCode, isOngoing: Boolean(hookRes.data?.isOngoing) })
+            return
+        }
+
+        if (pathname === '/call/group/leave' && method === 'POST') {
+            const body = await readJsonBody(req)
+            const callId = body?.callId
+            const hookRes = await callHook('POST', '/hook/group/leave', { callId })
+            sm.leaveGroup(callId, 'local_leave')
+            closeMediaSession(callId)
+            await setPulseMicMute(false).catch(() => {})
+            if (!hookRes.ok || hookRes.data?.ok === false) {
+                sendJson(res, hookRes.status >= 400 ? hookRes.status : 502, {
+                    ok: false,
+                    error: hookRes.data?.error || 'hook_group_leave_failed',
                     stateReset: true,
                 })
                 return

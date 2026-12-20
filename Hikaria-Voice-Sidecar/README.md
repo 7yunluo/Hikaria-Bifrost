@@ -1,6 +1,6 @@
 # Hikaria-Voice（可选实时语音通话 Sidecar 模块）
 
-**Hikaria-Voice** 是面向 [Hikaria-Bifröst](../README.md) 与 **Hikaria** 双端客户端的可选实时语音通话模块。它以独立 Docker 容器（`icalingua-voice-sidecar/`）运行，内置固定版本的 Linux NTQQ、隔离的 PulseAudio 虚拟声卡、进程内通话控制 Hook 与 Go `pion/webrtc` + `libopus` 媒体网关，并通过可选配置接入 `icalingua-bridge-oicq` 的 Socket.IO + Ed25519 鉴权信令通道。
+**Hikaria-Voice** 是面向 [Hikaria-Bifröst](../README.md) 与 **Hikaria** 双端客户端的可选实时语音通话模块。它以独立 Docker 容器（`Hikaria-Voice-Sidecar/`）运行，内置固定版本的 Linux NTQQ、隔离的 PulseAudio 虚拟声卡、进程内通话控制 Hook 与 Go `pion/webrtc` + `libopus` 媒体网关，并通过可选配置接入 `icalingua-bridge-oicq` 的 Socket.IO + Ed25519 鉴权信令通道。
 
 - **零侵入设计**：Bridge 默认不启用（`voiceSidecar.enabled: false`），不启动该容器时原有消息中继功能完全不受影响。
 - **零自动已读**：进程内 `ipcMain` 拦截器会本地拦截并吞掉 `set*MsgRead` / `markMsgRead` 等已读上报 RPC，避免干扰 `oicq` 消息未读态。
@@ -30,7 +30,7 @@ icalingua-bridge-oicq ◄──► Hikaria-Voice Sidecar
 
 ### 1. 准备 `.env` 文件
 
-在 `icalingua-voice-sidecar/` 目录（与 `docker-compose.voice-poc.yml` 同级）创建 `.env`（权限建议 `chmod 600`，**切勿提交到 Git**）：
+在 `Hikaria-Voice-Sidecar/` 目录（与 `docker-compose.voice-poc.yml` 同级）创建 `.env`（权限建议 `chmod 600`，**切勿提交到 Git**）：
 
 ```env
 # 数据持久化目录（保存独立 NTQQ 登录态）

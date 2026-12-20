@@ -17,7 +17,7 @@
 * **语音 SILK 编码**
   * 新增子进程 SILK 编码工具（`silkEncode` / `silkEncodeChild.js`），支持在发送语音前将音频缓冲转码为 SILK 格式。
 * **Hikaria-Voice（可选实时语音通话模块）**
-  * 新增独立的 [`icalingua-voice-sidecar/`](icalingua-voice-sidecar/) 容器（Linux NTQQ + PulseAudio 虚拟声卡 + Go `pion/webrtc` / Opus 媒体网关 + 控制面 Hook）。
+  * 新增独立的 [`Hikaria-Voice-Sidecar/`](Hikaria-Voice-Sidecar/) 容器（Linux NTQQ + PulseAudio 虚拟声卡 + Go `pion/webrtc` / Opus 媒体网关 + 控制面 Hook）。
   * Bridge 侧新增可选 `voiceSidecar` 配置与 `voice:*` Socket.IO 信令转发（含多端抢答仲裁与 15 秒断连自动挂断兜底），默认关闭（`enabled: false`），不影响原有消息中继。
 * **协议与稳定性增强**
   * 增加 `oicq` `messageId` 合法性校验、`handleRequest` 错误回调透传，以及 `data:...;base64,` 图片 URL 处理兼容。
@@ -47,7 +47,7 @@ cd icalingua-bridge-oicq && pnpm start
 
 **Hikaria-Voice** 是默认关闭的可选模块，启用后可让 Hikaria（Android / Desktop）通过统一的 Socket.IO + Ed25519 鉴权信令通道发起与接听实时语音通话。
 
-1. 按 [icalingua-voice-sidecar/README.md](icalingua-voice-sidecar/README.md) 部署 Sidecar 容器并完成扫码登录（加入与 Bridge 相同的 Docker 网络）。
+1. 按 [Hikaria-Voice-Sidecar/README.md](Hikaria-Voice-Sidecar/README.md) 部署 Sidecar 容器并完成扫码登录（加入与 Bridge 相同的 Docker 网络）。
 2. 在 Bridge 的 `config.yaml` 中添加可选配置段（未配置或 `enabled: false` 时零侵入）：
 
 ```yaml
