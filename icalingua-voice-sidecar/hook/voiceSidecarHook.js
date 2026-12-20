@@ -1,0 +1,1493 @@
+'use strict'
+
+const Module = require('node:module')
+const http = require('node:http')
+const crypto = require('node:crypto')
+
+const HOOK_PORT = Number(process.env.HOOK_PORT || 7891)
+const CONTROL_PORT = Number(process.env.CONTROL_PORT || 7890)
+const SECRET = process.env.VOICE_SIDECAR_SECRET || ''
+const ENABLE_DEBUG_PROBE = process.env.ENABLE_DEBUG_PROBE === 'true'
+const MAX_IPC_EVENTS = 500
+const CAPTURE_ALL_TTL_MS = 60_000
+
+const INTEREST_REGEX =
+    /av|call|rtc|invite|login|qr|audio|video|window|buddy|self|trae|room|hangup|accept|reject|mute|mic|speaker/i
+
+const NOISE_REGEX = /onAvatarChanged|getMembersAvatarPath|onBuddyReqUnreadCntChange/
+const BLOCK_MSG_READ_REGEX = /(?:set.*MsgRead|markMsgRead|setChannelMsgRead)/i
+
+const state = {
+    electronHooked: false,
+    hookServerStarted: false,
+    loggedIn: false,
+    selfUin: null,
+    selfUid: null,
+    qrBase64: null,
+    captureAllUntil: 0,
+    activeAvWcId: null,
+    avWrapMethodsLogged: false,
+    blockedMsgReadCount: 0,
+    ipcChannels: new Set(),
+    ipcEvents: [],
+    windows: new Map(),
+    webContentsMap: new Map(),
+    lastPushError: null,
+    pendingCall: null,
+}
+
+function makeEmptyPendingCall() {
+    return {
+        callId: null,
+        direction: null,
+        peerUid: null,
+        peerUin: null,
+        peerName: null,
+        sawAcceptInvite: false,
+        sawReceiving: false,
+        reportedIncoming: false,
+        reportedConnecting: false,
+        reportedActive: false,
+        reportedEnded: false,
+        activeTimer: null,
+    }
+}
+
+function ensurePendingCall() {
+    if (!state.pendingCall || state.pendingCall.reportedEnded) {
+        if (state.pendingCall?.activeTimer) {
+            clearTimeout(state.pendingCall.activeTimer)
+        }
+        state.pendingCall = makeEmptyPendingCall()
+    }
+    return state.pendingCall
+}
+
+function resetPendingCall() {
+    if (state.pendingCall?.activeTimer) {
+        clearTimeout(state.pendingCall.activeTimer)
+    }
+    state.pendingCall = null
+}
+
+function timingSafeEqualsString(a, b) {
+    const bufA = Buffer.from(a, 'utf8')
+    const bufB = Buffer.from(b, 'utf8')
+    if (bufA.length !== bufB.length) {
+        return false
+    }
+    return crypto.timingSafeEqual(bufA, bufB)
+}
+
+function isAuthorized(req) {
+    if (!SECRET) {
+        return false
+    }
+    const provided = req.headers['x-voice-secret']
+    if (typeof provided !== 'string' || !provided) {
+        return false
+    }
+    return timingSafeEqualsString(provided, SECRET)
+}
+
+function sanitizeValue(val, depth = 0) {
+    if (depth > 4) {
+        return '[max_depth]'
+    }
+    if (val === null || val === undefined) {
+        return val
+    }
+    if (typeof val === 'string') {
+        if (val.length > 320) {
+            return `${val.slice(0, 320)}...[len=${val.length}]`
+        }
+        return val
+    }
+    if (typeof val === 'number' || typeof val === 'boolean') {
+        return val
+    }
+    if (Buffer.isBuffer(val) || val instanceof Uint8Array) {
+        return `[bytes len=${val.length}]`
+    }
+    if (Array.isArray(val)) {
+        const sliced = val.slice(0, 12).map((item) => sanitizeValue(item, depth + 1))
+        if (val.length > 12) {
+            sliced.push(`[+${val.length - 12} items]`)
+        }
+        return sliced
+    }
+    if (typeof val === 'object') {
+        const out = {}
+        const keys = Object.keys(val).slice(0, 20)
+        for (const key of keys) {
+            try {
+                out[key] = sanitizeValue(val[key], depth + 1)
+            } catch {
+                out[key] = '[unreadable]'
+            }
+        }
+        const totalKeys = Object.keys(val).length
+        if (totalKeys > 20) {
+            out.__truncatedKeys = totalKeys - 20
+        }
+        return out
+    }
+    return `[${typeof val}]`
+}
+
+function shouldRecord(channel, args) {
+    if (Date.now() < state.captureAllUntil) {
+        return true
+    }
+    const ch = String(channel)
+    if (NOISE_REGEX.test(ch)) {
+        return false
+    }
+    try {
+        const cmdName = args?.[1]?.cmdName || (typeof args?.[1] === 'string' ? args[1] : '')
+        if (cmdName && NOISE_REGEX.test(cmdName)) {
+            return false
+        }
+    } catch {}
+    if (INTEREST_REGEX.test(ch)) {
+        return true
+    }
+    try {
+        const preview = JSON.stringify(sanitizeValue(args, 2))
+        if (preview && NOISE_REGEX.test(preview)) {
+            return false
+        }
+        if (preview && INTEREST_REGEX.test(preview)) {
+            return true
+        }
+    } catch {}
+    return false
+}
+
+function recordIpcEvent(direction, channel, meta, args) {
+    try {
+        inspectAvWindowPreload(direction, channel, args)
+        inspectCallIpc(direction, channel, meta, args)
+        if (!shouldRecord(channel, args)) {
+            return
+        }
+        const entry = {
+            ts: Date.now(),
+            dir: direction,
+            channel: String(channel),
+            meta: meta || undefined,
+            args: sanitizeValue(args),
+        }
+        state.ipcEvents.push(entry)
+        if (state.ipcEvents.length > MAX_IPC_EVENTS) {
+            state.ipcEvents.shift()
+        }
+        inspectAuthHints(entry.channel, args)
+    } catch {}
+}
+
+function inspectAvWindowPreload(direction, channel, args) {
+    if (direction !== 'down:send' || !String(channel).startsWith('ns-preload-')) {
+        return
+    }
+    const cfg = args?.[0]
+    if (!cfg || typeof cfg !== 'object') {
+        return
+    }
+    if (cfg.windowName === 'AvWindow' || cfg.windowKey === 'AvWindow' || cfg.webpagePath === '/av') {
+        const wcId = Number(cfg.webContentsId)
+        if (Number.isInteger(wcId) && wcId > 0) {
+            state.activeAvWcId = wcId
+            console.log(`[voice-hook] detected AvWindow webContentsId=${wcId}`)
+        }
+    }
+}
+
+function parseAvSdkBuffer(b64) {
+    if (typeof b64 !== 'string' || !b64) {
+        return null
+    }
+    try {
+        const raw = Buffer.from(b64, 'base64').toString('latin1')
+        const roomMatch = raw.match(/(\d{5,12})_(\d{5,12})_(\d{9,13})/)
+        const uidMatches = raw.match(/u_[A-Za-z0-9_-]{10,40}/g) || []
+        const uniqueUids = Array.from(new Set(uidMatches))
+        return {
+            raw,
+            roomToken: roomMatch ? roomMatch[0] : null,
+            uinA: roomMatch ? Number(roomMatch[1]) : null,
+            uinB: roomMatch ? Number(roomMatch[2]) : null,
+            uids: uniqueUids,
+        }
+    } catch {
+        return null
+    }
+}
+
+function enrichPendingCallFromParsed(pc, parsed) {
+    if (!parsed) {
+        return
+    }
+    if (parsed.uinA && parsed.uinB) {
+        if (state.selfUin && parsed.uinA === state.selfUin) {
+            pc.peerUin = pc.peerUin || parsed.uinB
+        } else if (state.selfUin && parsed.uinB === state.selfUin) {
+            pc.peerUin = pc.peerUin || parsed.uinA
+        } else if (!pc.peerUin) {
+            pc.peerUin = parsed.uinA
+        }
+    }
+    if (parsed.uids.length > 0) {
+        const peerCandidate = parsed.uids.find((u) => !state.selfUid || u !== state.selfUid)
+        if (peerCandidate && !pc.peerUid) {
+            pc.peerUid = peerCandidate
+        }
+    }
+}
+
+async function emitIncomingIfReady(pc) {
+    if (!pc || pc.reportedIncoming || pc.reportedEnded) {
+        return
+    }
+    if (!pc.peerUin && !pc.peerUid) {
+        return
+    }
+    if ((!pc.peerUin || !pc.peerName) && pc.peerUid) {
+        const buddy = await lookupBuddy(pc.peerUid).catch(() => null)
+        if (buddy) {
+            pc.peerUin = pc.peerUin || (buddy.uin ? Number(buddy.uin) : null)
+            pc.peerName = pc.peerName || buddy.remark || buddy.nick || null
+        }
+    }
+    if (pc.peerUin && !pc.peerName) {
+        const buddy = await lookupBuddy(pc.peerUin).catch(() => null)
+        if (buddy) {
+            pc.peerUid = pc.peerUid || buddy.uid || null
+            pc.peerName = buddy.remark || buddy.nick || null
+        }
+    }
+    if (pc.reportedIncoming || pc.reportedEnded) {
+        return
+    }
+    pc.reportedIncoming = true
+    pc.direction = 'incoming'
+    pushEvent('call:incoming', {
+        callId: pc.callId || undefined,
+        peerUin: pc.peerUin || 0,
+        peerUid: pc.peerUid || null,
+        peerName: pc.peerName || null,
+        mode: 'audio',
+    })
+}
+
+function emitEndedOnce(reason) {
+    const pc = state.pendingCall
+    if (pc?.reportedEnded) {
+        return
+    }
+    if (pc) {
+        pc.reportedEnded = true
+        if (pc.activeTimer) {
+            clearTimeout(pc.activeTimer)
+            pc.activeTimer = null
+        }
+    }
+    pushEvent('call:ended', { reason })
+    resetPendingCall()
+}
+
+function inspectCallIpc(direction, channel, meta, args) {
+    const header = args?.[0]
+    const body = args?.[1]
+    if (!header || typeof header !== 'object') {
+        return
+    }
+    const eventName = header.eventName
+    const peerId = header.peerId ?? meta?.wcId ?? null
+    const cmdName = body && typeof body === 'object' ? body.cmdName : null
+    const payload = body && typeof body === 'object' ? body.payload : null
+
+    const isAvPeer = peerId !== null && state.activeAvWcId !== null && Number(peerId) === Number(state.activeAvWcId)
+
+    // 1. WindowApi-emit: onOpenParamChange with avSdkData protobuf buffer
+    if (eventName === 'WindowApi-emit' && cmdName === 'onOpenParamChange' && payload?.avSdkData?.buffer) {
+        const parsed = parseAvSdkBuffer(payload.avSdkData.buffer)
+        if (!parsed) {
+            return
+        }
+        const raw = parsed.raw
+        if (raw.includes('SsoLogOut')) {
+            emitEndedOnce('sso_logout')
+            return
+        }
+        const pc = ensurePendingCall()
+        enrichPendingCallFromParsed(pc, parsed)
+
+        if (raw.includes('SsoCreateRoom') || raw.includes('SsoInviteUser')) {
+            pc.direction = pc.direction || 'outgoing'
+            if (raw.includes('SsoInviteUser') && !pc.reportedConnecting && !pc.reportedActive) {
+                pc.reportedConnecting = true
+                pushEvent('call:connecting', { reason: 'sso_invite_user' })
+            }
+            return
+        }
+        if (raw.includes('SsoAcceptInvite')) {
+            pc.sawAcceptInvite = true
+            if (!pc.reportedConnecting) {
+                pc.reportedConnecting = true
+                pushEvent('call:connecting', { reason: 'sso_accept_invite' })
+            }
+            return
+        }
+        if (raw.includes('QRTC_C2C_CMD_S2C_ONLINE_PUSH')) {
+            if (pc.sawReceiving && !pc.reportedIncoming) {
+                emitIncomingIfReady(pc).catch(() => {})
+            }
+            if (pc.sawAcceptInvite && !pc.reportedActive && !pc.activeTimer) {
+                pc.activeTimer = setTimeout(() => {
+                    if (state.pendingCall === pc && !pc.reportedActive && !pc.reportedEnded) {
+                        pc.reportedActive = true
+                        pushEvent('call:active', { reason: 'incoming_media_ready' })
+                    }
+                }, 150)
+                if (typeof pc.activeTimer.unref === 'function') {
+                    pc.activeTimer.unref()
+                }
+            }
+        }
+        return
+    }
+
+    // 2. AVApi: switchWindowType on AvWindow
+    if (eventName === 'AVApi' && cmdName === 'switchWindowType' && Array.isArray(payload)) {
+        const info = payload[0]
+        const callType = info?.callType
+        if (peerId && !state.activeAvWcId) {
+            state.activeAvWcId = Number(peerId)
+        }
+        if (!callType) {
+            return
+        }
+        const pc = ensurePendingCall()
+        if (callType === 'receiving') {
+            pc.direction = 'incoming'
+            pc.sawReceiving = true
+            emitIncomingIfReady(pc).catch(() => {})
+        } else if (callType === 'connecting') {
+            if (!pc.reportedConnecting) {
+                pc.reportedConnecting = true
+                pushEvent('call:connecting', { reason: 'switch_window_connecting' })
+            }
+        } else if (callType === 'chatting' || callType === 'inCall' || callType === 'connected') {
+            if (!pc.reportedActive) {
+                pc.reportedActive = true
+                pushEvent('call:active', { reason: `switch_window_${callType}` })
+            }
+        }
+        return
+    }
+
+    // 3. AVApi: callInfoChange / AVApi-emit: onCallInfoChange
+    if (
+        (eventName === 'AVApi' && cmdName === 'callInfoChange') ||
+        (eventName === 'AVApi-emit' && cmdName === 'onCallInfoChange')
+    ) {
+        const info = Array.isArray(payload) ? payload[0] : payload
+        if (info && typeof info === 'object' && info.peerUid) {
+            const pc = ensurePendingCall()
+            pc.peerUid = info.peerUid
+            if (pc.sawReceiving && !pc.reportedIncoming) {
+                emitIncomingIfReady(pc).catch(() => {})
+            }
+        } else if (info && typeof info === 'object' && Object.keys(info).length === 0) {
+            if (state.pendingCall && !state.pendingCall.reportedEnded) {
+                emitEndedOnce('call_info_cleared')
+            }
+        }
+        return
+    }
+
+    // 4. nodeIKernelAVSDKListener/onS2CActionToAVSDK
+    if (eventName === 'ntApi-emit' && cmdName === 'nodeIKernelAVSDKListener/onS2CActionToAVSDK') {
+        const actionType = payload?.actionType
+        if (actionType === 10) {
+            const pc = ensurePendingCall()
+            if (!pc.reportedActive) {
+                pc.reportedActive = true
+                pushEvent('call:active', { reason: 's2c_action_10' })
+            }
+        } else if (actionType === 14) {
+            if (state.pendingCall && !state.pendingCall.reportedEnded) {
+                emitEndedOnce('s2c_action_14')
+            }
+        }
+        return
+    }
+
+    // 5. AVApi: hide or WindowApi: close on AvWindow
+    if (isAvPeer && ((eventName === 'AVApi' && cmdName === 'hide') || (eventName === 'WindowApi' && cmdName === 'close'))) {
+        if (state.pendingCall && !state.pendingCall.reportedEnded) {
+            emitEndedOnce('av_window_closing')
+        }
+    }
+}
+
+function inspectAuthHints(channel, args) {
+    try {
+        const serialized = JSON.stringify(args)
+        if (!serialized) {
+            return
+        }
+        if (channel.includes('onQRCodeGetPicture') || serialized.includes('onQRCodeGetPicture')) {
+            const match = serialized.match(/data:image\/png;base64,([A-Za-z0-9+/=]+)/)
+            if (match) {
+                state.qrBase64 = match[1]
+                pushEvent('auth:state', { loggedIn: false, qrBase64: state.qrBase64 })
+            }
+        }
+        const uinMatch = serialized.match(/"(?:uin|selfUin|loginUin)"\s*:\s*"?(\d{5,12})"?/)
+        if (uinMatch && !state.selfUin) {
+            state.selfUin = Number(uinMatch[1])
+        }
+        const uidMatch = serialized.match(/"(?:uid|selfUid)"\s*:\s*"(u_[A-Za-z0-9_-]+)"/)
+        if (uidMatch && !state.selfUid) {
+            state.selfUid = uidMatch[1]
+        }
+    } catch {}
+}
+
+function pushEvent(type, data) {
+    if (!SECRET) {
+        return
+    }
+    try {
+        const payload = Buffer.from(JSON.stringify({ type, data }), 'utf8')
+        const req = http.request(
+            {
+                hostname: '127.0.0.1',
+                port: CONTROL_PORT,
+                path: '/internal/hook-event',
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Content-Length': payload.length,
+                    'X-Voice-Secret': SECRET,
+                },
+                timeout: 3000,
+            },
+            (res) => {
+                res.resume()
+            },
+        )
+        req.on('error', (err) => {
+            state.lastPushError = err?.message || 'push_failed'
+        })
+        req.on('timeout', () => {
+            req.destroy()
+        })
+        req.write(payload)
+        req.end()
+    } catch (err) {
+        state.lastPushError = err?.message || 'push_exception'
+    }
+}
+
+function updateLoggedInFromUrls() {
+    let sawMain = false
+    let sawLogin = false
+    for (const wc of state.webContentsMap.values()) {
+        try {
+            if (wc.isDestroyed()) {
+                continue
+            }
+            const url = wc.getURL() || ''
+            if (url.includes('#/main/') || url.includes('renderer/index.html#/main')) {
+                sawMain = true
+            } else if (url.includes('login.html') || url.includes('newLogin.html')) {
+                sawLogin = true
+            }
+            if (url.includes('/av') || url.includes('#/av')) {
+                state.activeAvWcId = wc.id
+            }
+        } catch {}
+    }
+    if (sawMain && !state.loggedIn) {
+        state.loggedIn = true
+        state.qrBase64 = null
+        pushEvent('auth:state', {
+            loggedIn: true,
+            selfUin: state.selfUin,
+            selfUid: state.selfUid,
+        })
+    } else if (!sawMain && sawLogin && state.loggedIn) {
+        state.loggedIn = false
+        pushEvent('auth:state', {
+            loggedIn: false,
+            selfUin: state.selfUin,
+            selfUid: state.selfUid,
+        })
+    }
+}
+
+function findMainWc() {
+    for (const wc of state.webContentsMap.values()) {
+        try {
+            if (wc.isDestroyed()) {
+                continue
+            }
+            const url = wc.getURL() || ''
+            if (url.includes('#/main/') || url.includes('renderer/index.html#/main')) {
+                return wc
+            }
+        } catch {}
+    }
+    return null
+}
+
+function findLoginWc() {
+    for (const wc of state.webContentsMap.values()) {
+        try {
+            if (wc.isDestroyed()) {
+                continue
+            }
+            const url = wc.getURL() || ''
+            if (url.includes('login.html') || url.includes('newLogin.html')) {
+                return wc
+            }
+        } catch {}
+    }
+    return null
+}
+
+function findAvWc() {
+    if (state.activeAvWcId !== null) {
+        const wc = state.webContentsMap.get(state.activeAvWcId)
+        if (wc && !wc.isDestroyed()) {
+            return wc
+        }
+        state.activeAvWcId = null
+    }
+    for (const wc of state.webContentsMap.values()) {
+        try {
+            if (wc.isDestroyed()) {
+                continue
+            }
+            const url = wc.getURL() || ''
+            if (url.includes('/av') || url.includes('#/av')) {
+                state.activeAvWcId = wc.id
+                return wc
+            }
+        } catch {}
+    }
+    return null
+}
+
+function findWindowByWcId(wcId) {
+    for (const win of state.windows.values()) {
+        try {
+            if (!win.isDestroyed() && win.webContents && win.webContents.id === wcId) {
+                return win
+            }
+        } catch {}
+    }
+    return null
+}
+
+const FIND_DI_HELPER_SRC = `
+function __getDiRoot() {
+    const app = document.querySelector('#app')?.__vue_app__;
+    if (!app) return null;
+    const seenVN = new Set(), seenInst = new Set();
+    let wrapper = null;
+    function walkVN(vn) {
+        if (!vn || typeof vn !== 'object' || seenVN.has(vn) || wrapper) return;
+        seenVN.add(vn);
+        if (vn.component && !seenInst.has(vn.component)) {
+            seenInst.add(vn.component);
+            if (vn.component.setupState?.qq_container__vue) {
+                wrapper = vn.component.setupState.qq_container__vue;
+                return;
+            }
+            if (vn.component.subTree) walkVN(vn.component.subTree);
+            if (vn.component.suspense?.activeBranch) walkVN(vn.component.suspense.activeBranch);
+        }
+        if (vn.ssContent) walkVN(vn.ssContent);
+        if (Array.isArray(vn.children)) for (const c of vn.children) walkVN(c);
+        if (Array.isArray(vn.dynamicChildren)) for (const c of vn.dynamicChildren) walkVN(c);
+    }
+    walkVN(app._container?._vnode);
+    if (!wrapper) return null;
+    return wrapper.root || wrapper;
+}
+function __findDiMap() {
+    const root = __getDiRoot();
+    return root?.container?._bindingDictionary?._map || null;
+}
+function __findSingleton(predicate) {
+    const map = __findDiMap();
+    if (!map) return null;
+    for (const [, list] of map.entries()) {
+        for (const b of (list || [])) {
+            if (b?.cache && predicate(b.cache)) return b.cache;
+        }
+    }
+    return null;
+}
+async function __ensureAvEntry(targetUid, targetUin) {
+    const findNow = () => {
+        const root = __getDiRoot();
+        const map = root?.container?._bindingDictionary?._map;
+        if (!map) return { avEntry: null, loadedVia: 'no_di_map' };
+        for (const [k, list] of map.entries()) {
+            for (const b of (list || [])) {
+                if (b?.cache && typeof b.cache.startC2CCall === 'function') {
+                    return { avEntry: b.cache, loadedVia: 'cache' };
+                }
+                const proto = b?.implementationType?.prototype;
+                if (proto && typeof proto.startC2CCall === 'function') {
+                    try {
+                        const inst = root.get(k);
+                        if (inst && typeof inst.startC2CCall === 'function') {
+                            return { avEntry: inst, loadedVia: 'di_get' };
+                        }
+                    } catch {}
+                }
+            }
+        }
+        return { avEntry: null, loadedVia: 'not_found' };
+    };
+    let found = findNow();
+    if (found.avEntry) return found;
+    if (targetUid) {
+        const nav = __findSingleton(
+            (c) => typeof c.jumpNewAio === 'function' && typeof c.jumpAio === 'function',
+        );
+        if (nav) {
+            try {
+                await nav.jumpNewAio({ peerUid: String(targetUid), chatType: 1 }, '');
+            } catch {}
+            for (let i = 0; i < 24; i++) {
+                await new Promise((r) => setTimeout(r, 150));
+                found = findNow();
+                if (found.avEntry) {
+                    return { avEntry: found.avEntry, loadedVia: 'jumpNewAio' };
+                }
+            }
+        }
+    }
+    return { avEntry: null, loadedVia: 'not_found' };
+}
+`
+
+async function lookupBuddy(peerUinOrUid) {
+    const mainWc = findMainWc()
+    if (!mainWc) {
+        return null
+    }
+    const key = JSON.stringify(String(peerUinOrUid))
+    const code = `(async () => {
+        ${FIND_DI_HELPER_SRC}
+        const contactStore = __findSingleton(
+            (c) => typeof c.getBuddySimpleInfoByUin === 'function' && typeof c.getBuddySimpleInfoByUid === 'function',
+        );
+        if (!contactStore) return null;
+        const rawKey = ${key};
+        let info = null;
+        if (rawKey.startsWith('u_')) {
+            info = contactStore.getBuddySimpleInfoByUid?.(rawKey);
+        } else {
+            info = contactStore.getBuddySimpleInfoByUin?.(rawKey);
+        }
+        if (!info) return null;
+        return {
+            uid: info.uid || info.coreInfo?.uid || '',
+            uin: info.uin || info.coreInfo?.uin || '',
+            nick: info.coreInfo?.nick || info.nick || '',
+            remark: info.coreInfo?.remark || info.remark || '',
+        };
+    })()`
+    return mainWc.executeJavaScript(code, true)
+}
+
+async function invokeAvWrapAction(action, peerUid = '') {
+    const avWc = findAvWc()
+    if (!avWc) {
+        return { ok: false, error: 'av_window_not_found' }
+    }
+    const actionJson = JSON.stringify(action)
+    const peerUidJson = JSON.stringify(peerUid || '')
+    const code = `(async () => {
+        ${FIND_DI_HELPER_SRC}
+        const avWrap =
+            __findSingleton((c) => typeof c.onC2CReject === 'function' && typeof c.quit === 'function') ||
+            __findSingleton(
+                (c) => typeof c.handleIndependentInviteDialogAccept === 'function' && typeof c.quit === 'function',
+            );
+        const avSdk = __findSingleton((c) => typeof c.accept === 'function' && typeof c.quit === 'function' && c.sdk);
+        const getMethods = (obj) => {
+            if (!obj) return null;
+            const proto = Object.getPrototypeOf(obj) || {};
+            return Object.getOwnPropertyNames(proto).filter((m) => m !== 'constructor');
+        };
+        const avWrapMethods = getMethods(avWrap);
+        const clickByLabel = (regex) => {
+            const els = Array.from(document.querySelectorAll('button, [role=button], [aria-label], [title], .btn, .icon-item'));
+            for (const el of els) {
+                const txt = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || '')).trim();
+                if (txt && regex.test(txt)) {
+                    el.click();
+                    return txt;
+                }
+            }
+            return null;
+        };
+        const action = ${actionJson};
+        const peerUid = ${peerUidJson};
+        const errors = [];
+        try {
+            if (action === 'accept') {
+                if (avWrap && typeof avWrap.accept === 'function') {
+                    try {
+                        await avWrap.accept();
+                        return { ok: true, method: 'avWrap.accept', methods: avWrapMethods };
+                    } catch (e) { errors.push('avWrap.accept:' + String(e)); }
+                }
+                if (avSdk && typeof avSdk.accept === 'function') {
+                    try {
+                        await avSdk.accept({});
+                        return { ok: true, method: 'avSdk.accept', methods: avWrapMethods };
+                    } catch (e) { errors.push('avSdk.accept:' + String(e)); }
+                }
+                const clicked = clickByLabel(/接听/);
+                if (clicked) {
+                    return { ok: true, method: 'dom:' + clicked, methods: avWrapMethods };
+                }
+                return { ok: false, error: errors.join('; ') || 'accept_unavailable', methods: avWrapMethods };
+            }
+            if (action === 'reject') {
+                if (avWrap && typeof avWrap.reject === 'function') {
+                    try {
+                        await avWrap.reject();
+                        return { ok: true, method: 'avWrap.reject', methods: avWrapMethods };
+                    } catch (e) { errors.push('avWrap.reject:' + String(e)); }
+                }
+                if (avWrap && typeof avWrap.hangup === 'function') {
+                    try {
+                        await avWrap.hangup();
+                        return { ok: true, method: 'avWrap.hangup', methods: avWrapMethods };
+                    } catch (e) { errors.push('avWrap.hangup:' + String(e)); }
+                }
+                if (avSdk && typeof avSdk.reject === 'function') {
+                    try {
+                        await avSdk.reject({ rejectReason: 0 });
+                        return { ok: true, method: 'avSdk.reject', methods: avWrapMethods };
+                    } catch (e) { errors.push('avSdk.reject:' + String(e)); }
+                }
+                const clicked = clickByLabel(/拒绝|挂断/);
+                if (clicked) {
+                    return { ok: true, method: 'dom:' + clicked, methods: avWrapMethods };
+                }
+                return { ok: false, error: errors.join('; ') || 'reject_unavailable', methods: avWrapMethods };
+            }
+            if (action === 'hangup') {
+                if (avWrap && typeof avWrap.hangup === 'function') {
+                    try {
+                        await avWrap.hangup();
+                        return { ok: true, method: 'avWrap.hangup', methods: avWrapMethods };
+                    } catch (e) { errors.push('avWrap.hangup:' + String(e)); }
+                }
+                if (avWrap && typeof avWrap.quit === 'function') {
+                    try {
+                        await avWrap.quit();
+                        return { ok: true, method: 'avWrap.quit', methods: avWrapMethods };
+                    } catch (e) { errors.push('avWrap.quit:' + String(e)); }
+                }
+                if (avSdk) {
+                    let sdkOk = false;
+                    if (typeof avSdk.close === 'function') {
+                        try {
+                            await avSdk.close({ peerUid, closeReason: 0 });
+                            sdkOk = true;
+                        } catch (e) { errors.push('avSdk.close:' + String(e)); }
+                    }
+                    if (typeof avSdk.quit === 'function') {
+                        try {
+                            await avSdk.quit({ sceneId: 0 });
+                            sdkOk = true;
+                        } catch (e) { errors.push('avSdk.quit:' + String(e)); }
+                    }
+                    if (sdkOk) {
+                        return { ok: true, method: 'avSdk.close+quit', methods: avWrapMethods, warnings: errors };
+                    }
+                }
+                const clicked = clickByLabel(/挂断|取消/);
+                if (clicked) {
+                    return { ok: true, method: 'dom:' + clicked, methods: avWrapMethods };
+                }
+                return { ok: false, error: errors.join('; ') || 'hangup_unavailable', methods: avWrapMethods };
+            }
+            return { ok: false, error: 'unknown_action', methods: avWrapMethods };
+        } catch (err) {
+            return { ok: false, error: String(err), methods: avWrapMethods };
+        }
+    })()`
+    const res = await avWc.executeJavaScript(code, true)
+    if (res?.methods && !state.avWrapMethodsLogged) {
+        state.avWrapMethodsLogged = true
+        console.log(`[voice-hook] high-level AVWrapStore methods: ${res.methods.join(', ')}`)
+    }
+    return res
+}
+
+function getWindowSnapshots() {
+    const out = []
+    for (const [id, win] of state.windows.entries()) {
+        try {
+            if (win.isDestroyed()) {
+                state.windows.delete(id)
+                continue
+            }
+            const wc = win.webContents
+            out.push({
+                id,
+                wcId: wc && !wc.isDestroyed() ? wc.id : null,
+                url: wc && !wc.isDestroyed() ? wc.getURL() : '',
+                title: typeof win.getTitle === 'function' ? win.getTitle() : '',
+                visible: typeof win.isVisible === 'function' ? win.isVisible() : null,
+                bounds: typeof win.getBounds === 'function' ? win.getBounds() : null,
+            })
+        } catch {}
+    }
+    for (const [wcId, wc] of state.webContentsMap.entries()) {
+        try {
+            if (wc.isDestroyed()) {
+                state.webContentsMap.delete(wcId)
+                continue
+            }
+            const already = out.some((entry) => entry.wcId === wcId)
+            if (!already) {
+                out.push({
+                    id: null,
+                    wcId,
+                    url: wc.getURL(),
+                    title: typeof wc.getTitle === 'function' ? wc.getTitle() : '',
+                    visible: null,
+                    bounds: null,
+                })
+            }
+        } catch {}
+    }
+    return out
+}
+
+function patchIpcMain(ipcMain) {
+    if (!ipcMain || ipcMain.__voiceSidecarPatched) {
+        return
+    }
+    ipcMain.__voiceSidecarPatched = true
+
+    for (const methodName of ['on', 'once']) {
+        const orig = ipcMain[methodName]
+        if (typeof orig !== 'function') {
+            continue
+        }
+        ipcMain[methodName] = function patchedIpcOn(channel, listener) {
+            state.ipcChannels.add(`${methodName}:${String(channel)}`)
+            if (typeof listener !== 'function') {
+                return orig.call(this, channel, listener)
+            }
+            const wrapped = function wrappedListener(event, ...args) {
+                const header = args[0]
+                const body = args[1]
+                if (
+                    String(channel).startsWith('RM_IPCFROM_RENDERER') &&
+                    header?.eventName === 'ntApi' &&
+                    BLOCK_MSG_READ_REGEX.test(String(body?.cmdName || ''))
+                ) {
+                    state.blockedMsgReadCount += 1
+                    const peerId = header.peerId ?? event?.sender?.id
+                    if (header.callbackId && event?.sender && !event.sender.isDestroyed()) {
+                        try {
+                            event.sender.send(
+                                `RM_IPCFROM_MAIN${peerId}`,
+                                {
+                                    callbackId: header.callbackId,
+                                    promiseStatue: 'full',
+                                    type: 'response',
+                                    eventName: 'ntApi',
+                                    peerId,
+                                },
+                                { result: 0, errMsg: '' },
+                            )
+                        } catch {}
+                    }
+                    return
+                }
+                recordIpcEvent('up:' + methodName, channel, { wcId: event?.sender?.id ?? null }, args)
+                return listener.call(this, event, ...args)
+            }
+            return orig.call(this, channel, wrapped)
+        }
+    }
+
+    if (typeof ipcMain.handle === 'function') {
+        const origHandle = ipcMain.handle
+        ipcMain.handle = function patchedIpcHandle(channel, listener) {
+            state.ipcChannels.add(`handle:${String(channel)}`)
+            if (typeof listener !== 'function') {
+                return origHandle.call(this, channel, listener)
+            }
+            const wrapped = async function wrappedHandler(event, ...args) {
+                recordIpcEvent('up:handle', channel, { wcId: event?.sender?.id ?? null }, args)
+                return listener.call(this, event, ...args)
+            }
+            return origHandle.call(this, channel, wrapped)
+        }
+    }
+}
+
+function patchWebContents(wc) {
+    if (!wc || wc.__voiceSidecarPatched) {
+        return
+    }
+    wc.__voiceSidecarPatched = true
+    const wcId = wc.id
+    state.webContentsMap.set(wcId, wc)
+
+    if (typeof wc.send === 'function') {
+        const origSend = wc.send
+        wc.send = function patchedSend(channel, ...args) {
+            recordIpcEvent('down:send', channel, { wcId }, args)
+            return origSend.call(this, channel, ...args)
+        }
+    }
+
+    wc.on('did-navigate', () => updateLoggedInFromUrls())
+    wc.on('did-navigate-in-page', () => updateLoggedInFromUrls())
+    wc.on('did-finish-load', () => updateLoggedInFromUrls())
+    wc.on('destroyed', () => {
+        state.webContentsMap.delete(wcId)
+        if (state.activeAvWcId !== null && Number(wcId) === Number(state.activeAvWcId)) {
+            state.activeAvWcId = null
+            resetPendingCall()
+            pushEvent('call:windowClosed', { reason: 'av_webcontents_destroyed', wcId })
+        }
+        updateLoggedInFromUrls()
+    })
+}
+
+function hookElectron(electron) {
+    if (!electron || state.electronHooked) {
+        return
+    }
+    state.electronHooked = true
+
+    try {
+        patchIpcMain(electron.ipcMain)
+    } catch (err) {
+        console.error('[voice-hook] failed to patch ipcMain:', err?.message)
+    }
+
+    try {
+        electron.app.on('web-contents-created', (_event, wc) => {
+            try {
+                patchWebContents(wc)
+            } catch {}
+        })
+        electron.app.on('browser-window-created', (_event, win) => {
+            try {
+                const winId = win.id
+                state.windows.set(winId, win)
+                const wcId = win.webContents ? win.webContents.id : null
+                if (win.webContents) {
+                    patchWebContents(win.webContents)
+                }
+                win.on('closed', () => {
+                    state.windows.delete(winId)
+                    if (wcId !== null && state.activeAvWcId !== null && Number(wcId) === Number(state.activeAvWcId)) {
+                        state.activeAvWcId = null
+                        resetPendingCall()
+                        pushEvent('call:windowClosed', { reason: 'av_window_closed', wcId })
+                    }
+                })
+                updateLoggedInFromUrls()
+            } catch {}
+        })
+    } catch (err) {
+        console.error('[voice-hook] failed to attach app listeners:', err?.message)
+    }
+}
+
+function sendJson(res, statusCode, payload) {
+    const body = Buffer.from(JSON.stringify(payload), 'utf8')
+    res.writeHead(statusCode, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': body.length,
+        'Cache-Control': 'no-store',
+    })
+    res.end(body)
+}
+
+function readJsonBody(req) {
+    return new Promise((resolve, reject) => {
+        const chunks = []
+        let total = 0
+        req.on('data', (chunk) => {
+            total += chunk.length
+            if (total > 1024 * 1024) {
+                reject(new Error('body_too_large'))
+                req.destroy()
+                return
+            }
+            chunks.push(chunk)
+        })
+        req.on('end', () => {
+            if (total === 0) {
+                resolve({})
+                return
+            }
+            try {
+                resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+            } catch (err) {
+                reject(err)
+            }
+        })
+        req.on('error', reject)
+    })
+}
+
+function startHookServer() {
+    if (state.hookServerStarted) {
+        return
+    }
+    state.hookServerStarted = true
+
+    const server = http.createServer(async (req, res) => {
+        let parsedUrl
+        try {
+            parsedUrl = new URL(req.url || '/', 'http://127.0.0.1')
+        } catch {
+            sendJson(res, 400, { ok: false, error: 'invalid_url' })
+            return
+        }
+
+        if (!isAuthorized(req)) {
+            sendJson(res, 401, { ok: false, error: 'unauthorized' })
+            return
+        }
+
+        const pathname = parsedUrl.pathname
+        const method = req.method || 'GET'
+
+        try {
+            if (pathname === '/hook/state' && method === 'GET') {
+                updateLoggedInFromUrls()
+                sendJson(res, 200, {
+                    ok: true,
+                    electronHooked: state.electronHooked,
+                    loggedIn: state.loggedIn,
+                    selfUin: state.selfUin,
+                    selfUid: state.selfUid,
+                    activeAvWcId: state.activeAvWcId,
+                    blockedMsgReadCount: state.blockedMsgReadCount,
+                    hasQr: Boolean(state.qrBase64),
+                    captureAllActive: Date.now() < state.captureAllUntil,
+                    ipcHandlerCount: state.ipcChannels.size,
+                    ipcHandlers: Array.from(state.ipcChannels).sort(),
+                    ipcEventCount: state.ipcEvents.length,
+                    windows: getWindowSnapshots(),
+                    lastPushError: state.lastPushError,
+                })
+                return
+            }
+
+            if (pathname === '/hook/ipc-log' && method === 'GET') {
+                const limit = Math.min(Math.max(Number(parsedUrl.searchParams.get('limit') || 100), 1), MAX_IPC_EVENTS)
+                const filter = (parsedUrl.searchParams.get('filter') || '').toLowerCase()
+                let events = state.ipcEvents
+                if (filter) {
+                    events = events.filter(
+                        (e) =>
+                            e.channel.toLowerCase().includes(filter) ||
+                            JSON.stringify(e.args || '').toLowerCase().includes(filter),
+                    )
+                }
+                sendJson(res, 200, {
+                    ok: true,
+                    total: events.length,
+                    events: events.slice(-limit),
+                })
+                return
+            }
+
+            if (pathname === '/hook/capture-all' && method === 'POST') {
+                const body = await readJsonBody(req)
+                const enabled = Boolean(body?.enabled)
+                state.captureAllUntil = enabled ? Date.now() + CAPTURE_ALL_TTL_MS : 0
+                sendJson(res, 200, {
+                    ok: true,
+                    captureAllActive: enabled,
+                    expiresAt: state.captureAllUntil || null,
+                })
+                return
+            }
+
+            if (pathname.startsWith('/hook/buddy/') && method === 'GET') {
+                if (!ENABLE_DEBUG_PROBE) {
+                    sendJson(res, 403, { ok: false, error: 'debug_probe_disabled' })
+                    return
+                }
+                const target = decodeURIComponent(pathname.slice('/hook/buddy/'.length))
+                const buddy = await lookupBuddy(target)
+                if (!buddy) {
+                    sendJson(res, 404, { ok: false, error: 'buddy_not_found' })
+                    return
+                }
+                sendJson(res, 200, { ok: true, buddy })
+                return
+            }
+
+            if (pathname === '/hook/eval' && method === 'POST') {
+                if (!ENABLE_DEBUG_PROBE) {
+                    sendJson(res, 403, { ok: false, error: 'debug_probe_disabled' })
+                    return
+                }
+                const body = await readJsonBody(req)
+                const windowMatch = String(body?.windowMatch || '#/main/')
+                const code = String(body?.code || '')
+                if (!code) {
+                    sendJson(res, 400, { ok: false, error: 'missing_code' })
+                    return
+                }
+                let targetWc = null
+                if (windowMatch === 'AvWindow') {
+                    targetWc = findAvWc()
+                } else {
+                    for (const wc of state.webContentsMap.values()) {
+                        try {
+                            if (wc.isDestroyed()) {
+                                continue
+                            }
+                            const url = wc.getURL() || ''
+                            if (url.includes(windowMatch)) {
+                                targetWc = wc
+                                break
+                            }
+                        } catch {}
+                    }
+                }
+                if (!targetWc) {
+                    sendJson(res, 404, { ok: false, error: 'window_not_found', windowMatch })
+                    return
+                }
+                const result = await targetWc.executeJavaScript(code, true)
+                sendJson(res, 200, { ok: true, wcId: targetWc.id, url: targetWc.getURL(), result })
+                return
+            }
+
+            if (pathname === '/hook/qr' && method === 'GET') {
+                if (state.loggedIn) {
+                    sendJson(res, 200, { ok: true, loggedIn: true })
+                    return
+                }
+                if (!state.qrBase64) {
+                    const loginWc = findLoginWc()
+                    if (loginWc) {
+                        const peerId = loginWc.id
+                        await loginWc
+                            .executeJavaScript(
+                                `(() => {
+                                    if (!window.ipcRenderer) return false;
+                                    window.ipcRenderer.send('RM_IPCFROM_RENDERER${peerId}', {
+                                        type: 'request',
+                                        callbackId: 'voice-qr-' + Date.now(),
+                                        eventName: 'ntApi',
+                                        peerId: ${peerId},
+                                    }, {
+                                        cmdName: 'nodeIKernelLoginService/getQRCodePicture',
+                                        cmdType: 'invoke',
+                                        payload: [],
+                                    });
+                                    return true;
+                                })()`,
+                                true,
+                            )
+                            .catch(() => {})
+                        for (let i = 0; i < 10 && !state.qrBase64; i++) {
+                            await new Promise((r) => setTimeout(r, 200))
+                        }
+                    }
+                }
+                sendJson(res, 200, {
+                    ok: true,
+                    loggedIn: state.loggedIn,
+                    qrBase64: state.qrBase64 || undefined,
+                })
+                return
+            }
+
+            if (pathname === '/hook/check-dial-ready' && method === 'GET') {
+                if (!ENABLE_DEBUG_PROBE) {
+                    sendJson(res, 403, { ok: false, error: 'debug_probe_disabled' })
+                    return
+                }
+                const mainWc = findMainWc()
+                if (!mainWc) {
+                    sendJson(res, 503, { ok: false, error: 'main_window_not_found' })
+                    return
+                }
+                const targetUid = parsedUrl.searchParams.get('uid') || ''
+                const checkRes = await mainWc.executeJavaScript(
+                    `(async () => {
+                        ${FIND_DI_HELPER_SRC}
+                        const root = __getDiRoot();
+                        const map = root?.container?._bindingDictionary?._map;
+                        if (map) {
+                            for (const [k, list] of map.entries()) {
+                                for (const b of (list || [])) {
+                                    if (b?.cache && typeof b.cache.startC2CCall === 'function') {
+                                        return { ok: true, readyVia: 'di_cache', totalBindings: map.size };
+                                    }
+                                    if (b?.implementationType?.prototype?.startC2CCall) {
+                                        return { ok: true, readyVia: 'di_binding', totalBindings: map.size };
+                                    }
+                                }
+                            }
+                        }
+                        const nav = __findSingleton(
+                            (c) => typeof c.jumpNewAio === 'function' && typeof c.jumpAio === 'function',
+                        );
+                        if (!nav) {
+                            return { ok: false, error: 'nav_not_found', totalBindings: map?.size ?? 0 };
+                        }
+                        const targetUid = ${JSON.stringify(targetUid)};
+                        if (!targetUid) {
+                            return { ok: true, readyVia: 'nav_available', totalBindings: map?.size ?? 0 };
+                        }
+                        try {
+                            await nav.jumpNewAio({ peerUid: String(targetUid), chatType: 1 }, '');
+                        } catch {}
+                        for (let i = 0; i < 20; i++) {
+                            await new Promise((r) => setTimeout(r, 150));
+                            if (document.querySelector('[aria-label="语音通话"]')) {
+                                return { ok: true, readyVia: 'jumpNewAio_voice_btn', totalBindings: map?.size ?? 0 };
+                            }
+                        }
+                        return { ok: false, error: 'voice_btn_not_found', totalBindings: map?.size ?? 0 };
+                    })()`,
+                    true,
+                )
+                sendJson(res, checkRes?.ok ? 200 : 503, {
+                    ...checkRes,
+                    blockedMsgReadCount: state.blockedMsgReadCount,
+                })
+                return
+            }
+
+            if (pathname === '/hook/dial' && method === 'POST') {
+                const body = await readJsonBody(req)
+                const peerUin = String(body?.peerUin || '')
+                const mode = body?.mode === 'video' ? 'video' : 'audio'
+                const callTypeArg = body?.callTypeArg !== undefined ? body.callTypeArg : mode === 'video' ? 1 : 0
+                if (!peerUin) {
+                    sendJson(res, 400, { ok: false, error: 'missing_peer_uin' })
+                    return
+                }
+                const mainWc = findMainWc()
+                if (!mainWc) {
+                    sendJson(res, 503, { ok: false, error: 'main_window_not_found' })
+                    return
+                }
+                const buddy = await lookupBuddy(peerUin)
+                if (!buddy || !buddy.uid) {
+                    sendJson(res, 404, { ok: false, error: 'buddy_not_found', peerUin })
+                    return
+                }
+                resetPendingCall()
+                const pc = ensurePendingCall()
+                pc.callId = body?.callId || null
+                pc.direction = 'outgoing'
+                pc.peerUid = buddy.uid
+                pc.peerUin = Number(buddy.uin || peerUin)
+                pc.peerName = buddy.remark || buddy.nick || null
+
+                const aioJson = JSON.stringify({
+                    chatType: 1,
+                    header: {
+                        uid: buddy.uid,
+                        uin: String(buddy.uin || peerUin),
+                        peerName: buddy.remark || buddy.nick || String(peerUin),
+                        remark: buddy.remark || '',
+                    },
+                })
+                const callTypeJson = JSON.stringify(callTypeArg)
+                const ariaLabelJson = JSON.stringify(mode === 'video' ? '视频通话' : '语音通话')
+                const dialRes = await mainWc.executeJavaScript(
+                    `(async () => {
+                        ${FIND_DI_HELPER_SRC}
+                        const root = __getDiRoot();
+                        const map = root?.container?._bindingDictionary?._map;
+                        let diError = null;
+                        if (map) {
+                            for (const [k, list] of map.entries()) {
+                                for (const b of (list || [])) {
+                                    let inst = null;
+                                    if (b?.cache && typeof b.cache.startC2CCall === 'function') {
+                                        inst = b.cache;
+                                    } else if (b?.implementationType?.prototype?.startC2CCall) {
+                                        try { inst = root.get(k); } catch {}
+                                    }
+                                    if (inst && typeof inst.startC2CCall === 'function') {
+                                        try {
+                                            await inst.startC2CCall(${aioJson}, ${callTypeJson});
+                                            return { ok: true, method: 'di_startC2CCall' };
+                                        } catch (err) {
+                                            diError = String(err);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        const nav = __findSingleton(
+                            (c) => typeof c.jumpNewAio === 'function' && typeof c.jumpAio === 'function',
+                        );
+                        if (!nav) {
+                            return { ok: false, error: diError || 'nav_not_found' };
+                        }
+                        try {
+                            await nav.jumpNewAio({ peerUid: ${JSON.stringify(buddy.uid)}, chatType: 1 }, '');
+                        } catch {}
+                        await new Promise((r) => setTimeout(r, 150));
+                        const selector = '[aria-label=' + ${ariaLabelJson} + ']';
+                        for (let i = 0; i < 20; i++) {
+                            const btn = document.querySelector(selector);
+                            if (btn) {
+                                btn.click();
+                                return { ok: true, method: 'jumpNewAio_bootstrap', diError };
+                            }
+                            await new Promise((r) => setTimeout(r, 150));
+                        }
+                        return { ok: false, error: diError || 'voice_btn_not_found' };
+                    })()`,
+                    true,
+                )
+                if (!dialRes?.ok) {
+                    resetPendingCall()
+                    sendJson(res, 502, { ok: false, error: dialRes?.error || 'start_c2c_call_failed' })
+                    return
+                }
+                console.log(`[voice-hook] dial ok via ${dialRes.method}${dialRes.diError ? ` (diError=${dialRes.diError})` : ''}`)
+                sendJson(res, 200, {
+                    ok: true,
+                    method: dialRes.method,
+                    diError: dialRes.diError || undefined,
+                    peerUid: buddy.uid,
+                    peerUin: Number(buddy.uin || peerUin),
+                    peerName: pc.peerName,
+                })
+                return
+            }
+
+            if (pathname === '/hook/accept' && method === 'POST') {
+                const resAction = await invokeAvWrapAction('accept', state.pendingCall?.peerUid || '')
+                sendJson(res, resAction.ok ? 200 : 502, resAction)
+                return
+            }
+
+            if (pathname === '/hook/reject' && method === 'POST') {
+                const avWc = findAvWc()
+                const avWcId = avWc ? avWc.id : null
+                const resAction = await invokeAvWrapAction('reject', state.pendingCall?.peerUid || '')
+                if (avWcId !== null) {
+                    setTimeout(() => {
+                        const stillWc = state.webContentsMap.get(avWcId)
+                        if (stillWc && !stillWc.isDestroyed()) {
+                            const win = findWindowByWcId(avWcId)
+                            if (win && !win.isDestroyed()) {
+                                console.log(`[voice-hook] AvWindow wcId=${avWcId} still open after reject, closing`)
+                                win.close()
+                            }
+                        }
+                    }, 2500).unref()
+                }
+                resetPendingCall()
+                sendJson(res, resAction.ok ? 200 : 502, resAction)
+                return
+            }
+
+            if (pathname === '/hook/hangup' && method === 'POST') {
+                const avWc = findAvWc()
+                if (!avWc) {
+                    resetPendingCall()
+                    sendJson(res, 200, { ok: true, alreadyClosed: true })
+                    return
+                }
+                const avWcId = avWc.id
+                const resAction = await invokeAvWrapAction('hangup', state.pendingCall?.peerUid || '')
+                // Fallback: force close AvWindow if still alive after 2.5s
+                setTimeout(() => {
+                    const stillWc = state.webContentsMap.get(avWcId)
+                    if (stillWc && !stillWc.isDestroyed()) {
+                        const win = findWindowByWcId(avWcId)
+                        if (win && !win.isDestroyed()) {
+                            console.log(`[voice-hook] AvWindow wcId=${avWcId} still open after hangup, closing`)
+                            win.close()
+                        }
+                    }
+                }, 2500).unref()
+                resetPendingCall()
+                sendJson(res, resAction.ok ? 200 : 502, resAction)
+                return
+            }
+
+            if (pathname === '/hook/mute' && method === 'POST') {
+                // PulseAudio sink mute on qq_in is authoritative; keep UI hook non-blocking.
+                sendJson(res, 200, { ok: true, mode: 'pulseaudio_authoritative' })
+                return
+            }
+
+            sendJson(res, 404, { ok: false, error: 'not_found' })
+        } catch (err) {
+            sendJson(res, 500, { ok: false, error: err?.message || 'hook_error' })
+        }
+    })
+
+    server.on('error', (err) => {
+        console.error('[voice-hook] HTTP server error:', err?.message)
+    })
+
+    server.listen(HOOK_PORT, '127.0.0.1', () => {
+        console.log(`[voice-hook] loopback hook server listening on http://127.0.0.1:${HOOK_PORT}`)
+    })
+
+    setInterval(() => {
+        updateLoggedInFromUrls()
+        pushEvent('hook:heartbeat', {
+            loggedIn: state.loggedIn,
+            selfUin: state.selfUin,
+            selfUid: state.selfUid,
+            qrBase64: state.qrBase64,
+        })
+    }, 5000).unref()
+}
+
+try {
+    const originalLoad = Module._load
+    Module._load = function patchedLoad(request, parent, isMain) {
+        const loaded = originalLoad.apply(this, arguments)
+        if (request === 'electron') {
+            try {
+                hookElectron(loaded)
+            } catch (err) {
+                console.error('[voice-hook] hookElectron error:', err?.message)
+            }
+        }
+        return loaded
+    }
+    startHookServer()
+    console.log('[voice-hook] initialized before NTQQ app_launcher')
+} catch (err) {
+    console.error('[voice-hook] fatal init error (continuing boot):', err?.message)
+}
+
+require('/opt/QQ/resources/app/application.asar/app_launcher/index.js')

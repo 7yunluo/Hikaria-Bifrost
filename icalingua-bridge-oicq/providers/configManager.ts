@@ -3,6 +3,7 @@ import YAML from 'yaml'
 import argv from './argv'
 import LoginForm from '@icalingua/types/LoginForm'
 import OnlineStatusType from '@icalingua/types/OnlineStatusType'
+import type { VoiceSidecarConfig } from '@icalingua/types/VoiceCall'
 
 type Config = {
     pubKey: string
@@ -22,6 +23,8 @@ type Config = {
     draftSyncFile?: string
     /** 是否在登录上线时自动同步 QQ 群通知模式（默认关闭，避免覆写本地通知优先级配置） */
     autoSyncNotificationSettings?: boolean
+    /** 可选的语音通话 Sidecar 配置（默认关闭） */
+    voiceSidecar?: VoiceSidecarConfig
 }
 
 type UserConfig = {

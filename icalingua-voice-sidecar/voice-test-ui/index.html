@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+        <title>Hikaria 语音网关测试页</title>
+        <link rel="stylesheet" href="./style.css" />
+    </head>
+    <body>
+        <main class="container">
+            <header class="header">
+                <div>
+                    <h1>Hikaria Voice Sidecar</h1>
+                    <p class="subtitle">WebRTC + Opus + Linux NTQQ 端到端实测控制台</p>
+                </div>
+                <span id="overallBadge" class="badge badge-idle">未连接</span>
+            </header>
+
+            <section class="card">
+                <h2>连接与鉴权</h2>
+                <div class="row">
+                    <input
+                        id="secretInput"
+                        type="password"
+                        autocomplete="off"
+                        placeholder="输入 VOICE_SIDECAR_SECRET"
+                        aria-label="Voice Sidecar Secret"
+                    />
+                    <button id="connectBtn" class="btn btn-primary" type="button">连接</button>
+                    <button id="disconnectBtn" class="btn btn-ghost hidden" type="button">断开</button>
+                </div>
+                <div class="status-grid">
+                    <div class="stat-pill"><span>信令 WS</span><strong id="wsState">offline</strong></div>
+                    <div class="stat-pill"><span>NTQQ 登录</span><strong id="authState">-</strong></div>
+                    <div class="stat-pill"><span>控制 Hook</span><strong id="hookState">-</strong></div>
+                    <div class="stat-pill"><span>媒体网关</span><strong id="gwState">-</strong></div>
+                </div>
+            </section>
+
+            <section id="qrCard" class="card hidden">
+                <div class="card-head">
+                    <h2>NTQQ 扫码登录</h2>
+                    <button id="refreshQrBtn" class="btn btn-ghost btn-sm" type="button">刷新二维码</button>
+                </div>
+                <div class="qr-box">
+                    <img id="qrImg" alt="NTQQ Login QR Code" class="hidden" />
+                    <p id="qrHint" class="muted">等待二维码...</p>
+                </div>
+            </section>
+
+            <section id="incomingCard" class="card card-alert hidden">
+                <h2>来电提醒</h2>
+                <p id="incomingText" class="incoming-text">来自 -</p>
+                <div class="row">
+                    <button id="acceptBtn" class="btn btn-success" type="button">接听</button>
+                    <button id="rejectBtn" class="btn btn-danger" type="button">拒接</button>
+                </div>
+            </section>
+
+            <section class="card">
+                <div class="card-head">
+                    <h2>通话控制</h2>
+                    <span id="callTimer" class="timer">00:00</span>
+                </div>
+                <div class="row">
+                    <input
+                        id="peerUinInput"
+                        type="number"
+                        inputmode="numeric"
+                        placeholder="目标 QQ 号（例如 123456789）"
+                        aria-label="目标 QQ 号"
+                    />
+                    <button id="dialBtn" class="btn btn-primary" type="button" disabled>拨打语音</button>
+                </div>
+                <div class="row call-actions">
+                    <button id="muteBtn" class="btn btn-secondary" type="button" disabled>静音</button>
+                    <button id="hangupBtn" class="btn btn-danger" type="button" disabled>挂断</button>
+                    <button id="playAudioBtn" class="btn btn-warning hidden" type="button">点击播放远端声音</button>
+                </div>
+                <audio id="remoteAudio" autoplay playsinline></audio>
+            </section>
+
+            <section class="card">
+                <h2>音量电平</h2>
+                <div class="meter-row">
+                    <span>上行 (本机麦克风)</span>
+                    <div class="meter-track"><div id="uplinkBar" class="meter-fill meter-up"></div></div>
+                    <strong id="uplinkPct">0%</strong>
+                </div>
+                <div class="meter-row">
+                    <span>下行 (远端 QQ)</span>
+                    <div class="meter-track"><div id="downlinkBar" class="meter-fill meter-down"></div></div>
+                    <strong id="downlinkPct">0%</strong>
+                </div>
+            </section>
+
+            <section class="card">
+                <h2>实时 WebRTC 指标</h2>
+                <div class="metrics-grid">
+                    <div class="metric"><span>通话状态</span><strong id="mCallState">idle</strong></div>
+                    <div class="metric"><span>ICE 状态</span><strong id="mIceState">new</strong></div>
+                    <div class="metric"><span>Peer 连接</span><strong id="mConnState">new</strong></div>
+                    <div class="metric"><span>候选路径</span><strong id="mCandidate">-</strong></div>
+                    <div class="metric"><span>RTT 往返</span><strong id="mRtt">-</strong></div>
+                    <div class="metric"><span>抖动 Jitter</span><strong id="mJitter">-</strong></div>
+                    <div class="metric"><span>下行丢包</span><strong id="mLoss">-</strong></div>
+                    <div class="metric"><span>上/下行码率</span><strong id="mBitrate">-</strong></div>
+                </div>
+            </section>
+
+            <section class="card">
+                <details open>
+                    <summary>事件日志</summary>
+                    <pre id="eventLog" class="log-box"></pre>
+                </details>
+            </section>
+        </main>
+        <script src="./app.js"></script>
+    </body>
+</html>

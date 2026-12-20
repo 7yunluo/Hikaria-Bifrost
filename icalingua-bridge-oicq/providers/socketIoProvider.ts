@@ -11,6 +11,7 @@ import registerFileMgrHandler from '../handlers/registerFileMgrHandler'
 import gfsTokenManager from '../utils/gfsTokenManager'
 import { getStickerSyncManager } from '../utils/stickerSyncManager'
 import { getDraftSyncManager } from '../utils/draftSyncManager'
+import { initVoiceSidecarClient } from '../clients/VoiceSidecarClient'
 import fs from 'fs'
 import type oicqAdapter from '../adapters/oicqAdapter'
 import DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
@@ -48,6 +49,14 @@ export const init = (adapter: typeof oicqAdapter) => {
     getDraftSyncManager(config.draftSyncFile).setBroadcastHandler((event, sourceSocketId) => {
         const target = sourceSocketId ? io.to('authed').except(sourceSocketId) : io.to('authed')
         target.emit('draftSyncUpdated', event)
+    })
+    initVoiceSidecarClient(config.voiceSidecar, {
+        emitToAll: (event, payload) => {
+            io.to('authed').emit(event, payload)
+        },
+        emitToSocket: (socketId, event, payload) => {
+            io.to(socketId).emit(event, payload)
+        },
     })
     io.on('connection', (socket) => {
         console.log('new client connected')
@@ -93,6 +102,7 @@ export const init = (adapter: typeof oicqAdapter) => {
                                 accountConfig: true,
                                 messageCalendar: true,
                                 qrRefresh: true,
+                                voiceCall: config.voiceSidecar?.enabled === true,
                                 disabledFeatures: Array.isArray(adapter.disabledFeatures)
                                     ? adapter.disabledFeatures
                                     : [],

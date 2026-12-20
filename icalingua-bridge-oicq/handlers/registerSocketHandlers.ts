@@ -27,6 +27,7 @@ import {
     requestUpload,
     uploadFile,
 } from '../utils/uploadFileManager'
+import registerVoiceHandlers from './registerVoiceHandlers'
 
 const isMessagePaginationValid = (page: MessagePagination): boolean =>
     typeof page === 'number' ||
@@ -36,6 +37,7 @@ const isMessagePaginationValid = (page: MessagePagination): boolean =>
         (typeof page.id === 'string' || Number.isFinite(page.id)))
 
 export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
+    registerVoiceHandlers(io, socket)
     socket.on('validateMessageSearchIndex', async (resolve?: (value: { ok: boolean; error?: string }) => void) => {
         try {
             await adapter.validateMessageSearchIndex?.()

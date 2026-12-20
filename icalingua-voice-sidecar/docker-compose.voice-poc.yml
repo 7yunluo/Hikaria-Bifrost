@@ -1,0 +1,56 @@
+services:
+  hikaria-voice-sidecar:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: hikaria-voice-sidecar:poc
+    container_name: hikaria-voice-sidecar
+    shm_size: '1gb'
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+      - DISPLAY=:99
+      - PULSE_LATENCY_MSEC=30
+      - ENABLE_NOVNC=${ENABLE_NOVNC:-false}
+      - NOVNC_PORT=6080
+      - VNC_PASSWORD=${VNC_PASSWORD:-}
+      - QQ_EXTRA_ARGS=${QQ_EXTRA_ARGS:-}
+      - CONTROL_PORT=${CONTROL_PORT:-7890}
+      - HOOK_PORT=${HOOK_PORT:-7891}
+      - WEBRTC_GATEWAY_PORT=${WEBRTC_GATEWAY_PORT:-7892}
+      - WEBRTC_UDP_MIN=${WEBRTC_UDP_MIN:-40000}
+      - WEBRTC_UDP_MAX=${WEBRTC_UDP_MAX:-40050}
+      - WEBRTC_NAT_1TO1_IPS=${WEBRTC_NAT_1TO1_IPS:-}
+      - WEBRTC_ICE_SERVERS=${WEBRTC_ICE_SERVERS:-}
+      - ENABLE_TEST_UI=${ENABLE_TEST_UI:-false}
+      - TEST_UI_PORT=${TEST_UI_PORT:-7893}
+      - TEST_UI_TLS_SANS=${TEST_UI_TLS_SANS:-IP:127.0.0.1,DNS:localhost}
+      - TLS_CERT_PATH=${TLS_CERT_PATH:-}
+      - TLS_KEY_PATH=${TLS_KEY_PATH:-}
+      - VOICE_SIDECAR_SECRET=${VOICE_SIDECAR_SECRET:-}
+      - ENABLE_DEBUG_PROBE=${ENABLE_DEBUG_PROBE:-false}
+    volumes:
+      - ${VOICE_DATA_DIR:-./data/voice-ntqq}:/home/qq/.config/QQ
+    ports:
+      - '${NOVNC_BIND_IP:-127.0.0.1}:${NOVNC_PORT:-6080}:6080'
+      - '127.0.0.1:${CONTROL_PORT:-7890}:7890'
+      - '${TEST_UI_BIND_IP:-127.0.0.1}:${TEST_UI_PORT:-7893}:7893'
+      - '40000-40050:40000-40050/udp'
+    networks:
+      - default
+      - bridge_net
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'pactl list short sinks | grep -q qq_out && pgrep -x Xvfb >/dev/null && pgrep -f "[/]opt/QQ/qq" >/dev/null && pgrep -f "[c]ontrol-server/index.mjs" >/dev/null && pgrep -f "[w]ebrtc-gateway" >/dev/null',
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+networks:
+  bridge_net:
+    external: true
+    name: ${BRIDGE_NETWORK_NAME:-icalingua-bridge_default}
