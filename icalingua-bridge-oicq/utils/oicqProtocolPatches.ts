@@ -158,6 +158,17 @@ export const enrichParsedImageMessage = (rawElems: any, parsedMessage: any): voi
     }
 }
 
+export const QR_TRANS_EMP_COMPAT_SUBID = 537065138
+
+export const resolveQrTransEmpSubid = (apk?: { id?: string; subid?: number } | null): number => {
+    const id = String(apk?.id || '')
+    const subid = Number(apk?.subid)
+    if ((id === 'com.tencent.qqlite' || id === 'com.tencent.qq') && Number.isSafeInteger(subid) && subid > 0) {
+        return subid
+    }
+    return QR_TRANS_EMP_COMPAT_SUBID
+}
+
 let installed = false
 
 export const installOicqProtocolPatches = (): void => {
@@ -174,6 +185,42 @@ export const installOicqProtocolPatches = (): void => {
     const ntMediaMod = require('oicq-icalingua-plus-plus/lib/message/nt-media')
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const common = require('oicq-icalingua-plus-plus/lib/common')
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const wtMod = require('oicq-icalingua-plus-plus/lib/wtlogin/wt')
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    require('oicq-icalingua-plus-plus/lib/wtlogin/login-qrcode')
+
+    const WtLogin = wtMod?.WtLogin
+    if (WtLogin?.prototype && typeof WtLogin.prototype._buildTransEmpPacket === 'function') {
+        const originalBuildTransEmpPacket = WtLogin.prototype._buildTransEmpPacket
+        WtLogin.prototype._buildTransEmpPacket = async function patchedBuildTransEmpPacket(
+            cmdid: number,
+            head: Buffer,
+            body: Buffer,
+            seq = 0,
+        ) {
+            const origApk = this.c?.apk
+            const targetSubid = resolveQrTransEmpSubid(origApk)
+            if (!origApk || Number(origApk.subid) === targetSubid) {
+                return originalBuildTransEmpPacket.call(this, cmdid, head, body, seq)
+            }
+            this._qrTransEmpDepth = (this._qrTransEmpDepth || 0) + 1
+            Object.defineProperty(this, 'apk', {
+                value: { ...origApk, subid: targetSubid },
+                configurable: true,
+                enumerable: false,
+                writable: true,
+            })
+            try {
+                return await originalBuildTransEmpPacket.call(this, cmdid, head, body, seq)
+            } finally {
+                this._qrTransEmpDepth = Math.max(0, (this._qrTransEmpDepth || 1) - 1)
+                if (this._qrTransEmpDepth === 0) {
+                    delete this.apk
+                }
+            }
+        }
+    }
 
     if (ntMediaMod && typeof ntMediaMod.hashNTMedia === 'function') {
         ntMediaMod.hashNTMedia = hashNTMediaReliable

@@ -2,12 +2,14 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import './oicqProtocolPatches'
 import {
+    QR_TRANS_EMP_COMPAT_SUBID,
     applyNtImageSummary,
     classifyNotOnlineFile,
     cloneProtoFields,
     enrichParsedImageMessage,
     formatFileReceiptNotice,
     normalizeImageSummary,
+    resolveQrTransEmpSubid,
 } from './oicqProtocolPatches'
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -417,4 +419,62 @@ test('enrichParsedImageMessage prioritizes NT prompts when compat elem[8] coexis
     assert.equal(lastMessage.content, '我是小猫')
     assert.equal(msg.file.summary, '我是小猫')
     assert.equal(msg.files[0].summary, '我是小猫')
+})
+
+test('resolveQrTransEmpSubid preserves qqlite/qq subids and maps mobileqq/tim to compat subid', () => {
+    assert.equal(resolveQrTransEmpSubid({ id: 'com.tencent.qqlite', subid: 537243416 }), 537243416)
+    assert.equal(resolveQrTransEmpSubid({ id: 'com.tencent.qq', subid: 537128930 }), 537128930)
+    assert.equal(resolveQrTransEmpSubid({ id: 'com.tencent.mobileqq', subid: 537384534 }), QR_TRANS_EMP_COMPAT_SUBID)
+    assert.equal(resolveQrTransEmpSubid({ id: 'com.tencent.mobileqq', subid: 537384495 }), QR_TRANS_EMP_COMPAT_SUBID)
+    assert.equal(resolveQrTransEmpSubid({ id: 'com.tencent.mobileqq', subid: 537155074 }), QR_TRANS_EMP_COMPAT_SUBID)
+    assert.equal(resolveQrTransEmpSubid({ id: 'com.tencent.tim', subid: 537150355 }), QR_TRANS_EMP_COMPAT_SUBID)
+    assert.equal(resolveQrTransEmpSubid(null), QR_TRANS_EMP_COMPAT_SUBID)
+})
+
+test('patched _buildTransEmpPacket writes compat subid in SSO header without mutating client.apk', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { WtLogin } = require('oicq-icalingua-plus-plus/lib/wtlogin/wt')
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const tea = require('oicq-icalingua-plus-plus/lib/algo/tea')
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { BUF0, BUF16 } = require('oicq-icalingua-plus-plus/lib/common')
+
+    let seenClientSubidInReserve = 0
+    const fakeClient: any = {
+        apk: { id: 'com.tencent.mobileqq', name: 'A9.3.50.x', subid: 537384534 },
+        device: { android_id: Buffer.from('android-id') },
+        sig: { _ksid: BUF0 },
+        nextSeq: () => 42,
+        buildSSOReserveField: async () => {
+            seenClientSubidInReserve = fakeClient.apk.subid
+            return BUF0
+        },
+    }
+    const wt = new WtLogin(fakeClient)
+    const pkt: Buffer = await wt._buildTransEmpPacket(0x31, Buffer.from('0001110000001000000072000000', 'hex'), BUF0, 42)
+    assert.equal(seenClientSubidInReserve, 537384534)
+    assert.equal(fakeClient.apk.subid, 537384534)
+    assert.equal(wt.apk.subid, 537384534)
+    assert.equal(Object.prototype.hasOwnProperty.call(wt, 'apk'), false)
+
+    // Skip outerLen(4) + 0x0A(4) + encryptFlag(1) + tokenLen(4) + extra(1) + uinLen(4) + '0'(1) = 19 bytes
+    const encrypted = pkt.subarray(19)
+    const decrypted: Buffer = tea.decrypt(encrypted, BUF16)
+    // Inside decrypted SSO frame: headLen(4) + seq(4) + subid1(4) + subid2(4)
+    const subid1 = decrypted.readUInt32BE(8)
+    const subid2 = decrypted.readUInt32BE(12)
+    assert.equal(subid1, QR_TRANS_EMP_COMPAT_SUBID)
+    assert.equal(subid2, QR_TRANS_EMP_COMPAT_SUBID)
+
+    // Verify cleanup also happens when buildSSOReserveField throws
+    fakeClient.buildSSOReserveField = async () => {
+        throw new Error('boom')
+    }
+    await assert.rejects(
+        () => wt._buildTransEmpPacket(0x31, Buffer.from('0001110000001000000072000000', 'hex'), BUF0, 43),
+        /boom/,
+    )
+    assert.equal(fakeClient.apk.subid, 537384534)
+    assert.equal(wt.apk.subid, 537384534)
+    assert.equal(Object.prototype.hasOwnProperty.call(wt, 'apk'), false)
 })
