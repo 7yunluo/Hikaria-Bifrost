@@ -1,4 +1,4 @@
-module icalingua-voice-sidecar/webrtc-gateway
+module hikaria-voice-sidecar/webrtc-gateway
 
 go 1.24
 

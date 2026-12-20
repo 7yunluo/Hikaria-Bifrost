@@ -34,11 +34,18 @@ const state = {
     webContentsMap: new Map(),
     lastPushError: null,
     pendingCall: null,
+    groupCallStatuses: new Map(),
+    groupParticipantTimer: null,
+    lastParticipantsSig: '',
+    groupSyncScheduled: false,
 }
 
 function makeEmptyPendingCall() {
     return {
         callId: null,
+        callType: 'c2c',
+        groupCode: null,
+        groupName: null,
         direction: null,
         peerUid: null,
         peerUin: null,
@@ -53,21 +60,324 @@ function makeEmptyPendingCall() {
     }
 }
 
-function ensurePendingCall() {
-    if (!state.pendingCall || state.pendingCall.reportedEnded) {
-        if (state.pendingCall?.activeTimer) {
-            clearTimeout(state.pendingCall.activeTimer)
-        }
-        state.pendingCall = makeEmptyPendingCall()
+function stopGroupParticipantPoller() {
+    if (state.groupParticipantTimer) {
+        clearInterval(state.groupParticipantTimer)
+        state.groupParticipantTimer = null
     }
-    return state.pendingCall
+    state.lastParticipantsSig = ''
 }
 
 function resetPendingCall() {
+    stopGroupParticipantPoller()
     if (state.pendingCall?.activeTimer) {
         clearTimeout(state.pendingCall.activeTimer)
     }
     state.pendingCall = null
+}
+
+function normalizeGroupMemberPreview(memberUins) {
+    if (!Array.isArray(memberUins)) {
+        return []
+    }
+    const out = []
+    for (const raw of memberUins) {
+        const uin = Number(raw)
+        if (Number.isInteger(uin) && uin > 0) {
+            out.push({
+                uin,
+                isSelf: Boolean(state.selfUin && uin === state.selfUin),
+            })
+        }
+    }
+    return out
+}
+
+function upsertGroupCallStatus(raw) {
+    const groupCode = Number(raw?.groupCode ?? raw?.group_code ?? 0)
+    if (!Number.isInteger(groupCode) || groupCode <= 0) {
+        return null
+    }
+    const mediaType = raw?.mediaType === 'video' || raw?.type === 'video' ? 'video' : 'audio'
+    const memberCount = Math.max(0, Number(raw?.memberCount ?? raw?.onlineCount ?? raw?.memNum ?? 0))
+    const businessType = raw?.businessType !== undefined ? Number(raw.businessType) : memberCount > 0 ? 1 : 0
+    const active = Boolean(memberCount > 0 && businessType !== 0)
+    const participantsPreview = normalizeGroupMemberPreview(raw?.memberUins ?? raw?.participantsPreview)
+    const entry = {
+        groupCode,
+        active,
+        memberCount: active ? memberCount : 0,
+        mediaType,
+        participantsPreview: active ? participantsPreview : [],
+        updatedAt: Date.now(),
+    }
+    if (active) {
+        state.groupCallStatuses.set(groupCode, entry)
+    } else {
+        state.groupCallStatuses.delete(groupCode)
+    }
+    pushEvent('group:callStatus', entry)
+    return entry
+}
+
+function getActiveGroupCallStatusesArray() {
+    return Array.from(state.groupCallStatuses.values()).filter((s) => s.active && s.memberCount > 0)
+}
+
+async function syncGroupCallStatusesFromMain() {
+    const mainWc = findMainWc()
+    if (!mainWc) {
+        return getActiveGroupCallStatusesArray()
+    }
+    try {
+        const raw = await mainWc.executeJavaScript(
+            `(() => {
+                ${FIND_DI_HELPER_SRC}
+                const avInMain = __findSingleton(
+                    (c) => typeof c.onGroupAudioMemNumChange === 'function' && typeof c.isGroupInCall === 'function',
+                );
+                if (!avInMain || !avInMain.callData || typeof avInMain.callData !== 'object') {
+                    return null;
+                }
+                const out = [];
+                for (const [k, v] of Object.entries(avInMain.callData)) {
+                    if (!v || typeof v !== 'object') continue;
+                    const groupCode = Number(k);
+                    const onlineCount = Number(v.onlineCount || 0);
+                    const businessType = v.businessType !== undefined ? Number(v.businessType) : onlineCount > 0 ? 1 : 0;
+                    if (Number.isInteger(groupCode) && groupCode > 0 && onlineCount > 0 && businessType !== 0) {
+                        out.push({
+                            groupCode,
+                            active: true,
+                            memberCount: onlineCount,
+                            mediaType: v.type === 'video' ? 'video' : 'audio',
+                            memberUins: Array.isArray(v.memberUins) ? v.memberUins.map(String) : [],
+                        });
+                    }
+                }
+                return JSON.stringify(out);
+            })()`,
+            true,
+        )
+        if (typeof raw === 'string') {
+            const parsed = JSON.parse(raw)
+            const nextMap = new Map()
+            if (Array.isArray(parsed)) {
+                for (const item of parsed) {
+                    const groupCode = Number(item?.groupCode || 0)
+                    const memberCount = Math.max(0, Number(item?.memberCount || 0))
+                    if (Number.isInteger(groupCode) && groupCode > 0 && memberCount > 0) {
+                        nextMap.set(groupCode, {
+                            groupCode,
+                            active: true,
+                            memberCount,
+                            mediaType: item.mediaType === 'video' ? 'video' : 'audio',
+                            participantsPreview: normalizeGroupMemberPreview(item.memberUins),
+                            updatedAt: Date.now(),
+                        })
+                    }
+                }
+            }
+            state.groupCallStatuses = nextMap
+            const list = getActiveGroupCallStatusesArray()
+            pushEvent('group:callStatuses', { statuses: list })
+            return list
+        }
+    } catch {}
+    return getActiveGroupCallStatusesArray()
+}
+
+function startGroupParticipantPoller(callId, groupCode) {
+    stopGroupParticipantPoller()
+    const poll = async () => {
+        const pc = state.pendingCall
+        if (!pc || pc.callType !== 'group' || pc.reportedEnded || (callId && pc.callId && pc.callId !== callId)) {
+            stopGroupParticipantPoller()
+            return
+        }
+        const avWc = findAvWc()
+        if (!avWc) {
+            return
+        }
+        try {
+            const raw = await avWc.executeJavaScript(
+                `(() => {
+                    ${FIND_DI_HELPER_SRC}
+                    const avStore = __findSingleton((c) => 'membersInCall' in c && 'isGroupCall' in c);
+                    if (!avStore) return null;
+                    const contactStore = __findSingleton(
+                        (c) => typeof c.getBuddySimpleInfoByUid === 'function' && typeof c.getBuddySimpleInfoByUin === 'function',
+                    );
+                    const groupInfo = avStore.isGroupCall;
+                    const rawBuckets = [];
+                    if (Array.isArray(avStore.membersInCall)) rawBuckets.push(...avStore.membersInCall);
+                    if (Array.isArray(avStore.membersInCallStatusOrder)) rawBuckets.push(...avStore.membersInCallStatusOrder);
+                    if (Array.isArray(avStore.incallMembersExcludeMe)) rawBuckets.push(...avStore.incallMembersExcludeMe);
+                    if (Array.isArray(avStore.members)) {
+                        for (const m of avStore.members) {
+                            if (m && (m.callStatus === 1 || m.callStatus === undefined || m.isSelf)) {
+                                rawBuckets.push(m);
+                            }
+                        }
+                    } else if (avStore.members instanceof Map) {
+                        for (const m of avStore.members.values()) {
+                            if (m && (m.callStatus === 1 || m.callStatus === undefined || m.isSelf)) {
+                                rawBuckets.push(m);
+                            }
+                        }
+                    } else if (avStore.members && typeof avStore.members === 'object') {
+                        for (const m of Object.values(avStore.members)) {
+                            if (m && typeof m === 'object' && (m.callStatus === 1 || m.callStatus === undefined || m.isSelf)) {
+                                rawBuckets.push(m);
+                            }
+                        }
+                    }
+
+                    const groupMemberList =
+                        (groupInfo && typeof groupInfo === 'object' && groupInfo.memberList) ||
+                        (avStore.groupInfo && typeof avStore.groupInfo === 'object' && avStore.groupInfo.memberList) ||
+                        null;
+
+                    const resolveFromUid = (uid) => {
+                        if (!uid) return null;
+                        if (groupMemberList) {
+                            const gm = groupMemberList instanceof Map ? groupMemberList.get(uid) : groupMemberList[uid];
+                            if (gm) {
+                                return {
+                                    uin: Number(gm.uin || gm.memberUin || 0),
+                                    name: gm.cardName || gm.remark || gm.nick || gm.name || '',
+                                };
+                            }
+                        }
+                        try {
+                            const b = contactStore?.getBuddySimpleInfoByUid?.(uid);
+                            if (b) {
+                                return {
+                                    uin: Number(b.uin || b.coreInfo?.uin || 0),
+                                    name: b.coreInfo?.remark || b.coreInfo?.nick || b.remark || b.nick || '',
+                                };
+                            }
+                        } catch {}
+                        return null;
+                    };
+
+                    const byKey = new Map();
+                    for (const m of rawBuckets) {
+                        if (!m || typeof m !== 'object') continue;
+                        const uid = m.uid ? String(m.uid) : '';
+                        let uin = Number(m.uin || m.memberUin || 0);
+                        let name = m.name || m.cardName || m.remark || m.nick || '';
+                        if ((!Number.isInteger(uin) || uin <= 0 || !name) && uid) {
+                            const resolved = resolveFromUid(uid);
+                            if (resolved) {
+                                if ((!Number.isInteger(uin) || uin <= 0) && resolved.uin > 0) uin = resolved.uin;
+                                if (!name && resolved.name) name = resolved.name;
+                            }
+                        }
+                        const key = uin > 0 ? 'uin:' + uin : uid ? 'uid:' + uid : '';
+                        if (!key) continue;
+                        const volume = Number(m.volume || 0);
+                        const muted = m.isMicroOpen === false || Number(m.isMicOffByAdmin || 0) !== 0;
+                        const existing = byKey.get(key);
+                        const next = {
+                            uin: Number.isInteger(uin) && uin > 0 ? uin : existing?.uin || 0,
+                            uid: uid || existing?.uid || undefined,
+                            name: name ? String(name) : existing?.name || undefined,
+                            muted,
+                            speaking: !muted && volume > 0,
+                            isSelf: Boolean(m.isSelf || existing?.isSelf),
+                        };
+                        byKey.set(key, next);
+                    }
+                    const participants = Array.from(byKey.values());
+                    return JSON.stringify({
+                        hasRoom: Boolean(groupInfo && (groupInfo.groupCode || participants.length > 0)),
+                        roomGroupCode: Number(groupInfo?.groupCode || 0),
+                        isCalling: Boolean(avStore.isCalling),
+                        participants,
+                    });
+                })()`,
+                true,
+            )
+            if (typeof raw !== 'string') {
+                return
+            }
+            const data = JSON.parse(raw)
+            const activeGroupCode = pc.groupCode || groupCode
+            if (data?.hasRoom && !pc.reportedActive && (data.isCalling || (data.participants?.length || 0) > 0)) {
+                pc.reportedActive = true
+                pushEvent('call:active', {
+                    callId: pc.callId || callId || undefined,
+                    callType: 'group',
+                    groupCode: activeGroupCode,
+                    reason: 'group_room_joined',
+                })
+            }
+
+            const mergedByUin = new Map()
+            const unresolvedWithUid = []
+            if (Array.isArray(data?.participants)) {
+                for (const p of data.participants) {
+                    if (p.uin > 0) {
+                        mergedByUin.set(p.uin, p)
+                    } else if (p.uid) {
+                        unresolvedWithUid.push(p)
+                    }
+                }
+            }
+            // Resolve any AvWindow members that only had uid using #/main/ contactStore.
+            for (const p of unresolvedWithUid) {
+                const buddy = await lookupBuddy(p.uid).catch(() => null)
+                const uin = Number(buddy?.uin || 0)
+                if (Number.isInteger(uin) && uin > 0 && !mergedByUin.has(uin)) {
+                    mergedByUin.set(uin, {
+                        ...p,
+                        uin,
+                        name: p.name || buddy?.remark || buddy?.nick || undefined,
+                        isSelf: Boolean(p.isSelf || (state.selfUin && uin === state.selfUin)),
+                    })
+                }
+            }
+            // Merge authoritative memberUins from onGroupAudioMemNumChange so remote participants always show up.
+            const statusPreview = state.groupCallStatuses.get(activeGroupCode)?.participantsPreview || []
+            for (const preview of statusPreview) {
+                const uin = Number(preview?.uin || 0)
+                if (!Number.isInteger(uin) || uin <= 0) continue
+                if (!mergedByUin.has(uin)) {
+                    const buddy = await lookupBuddy(uin).catch(() => null)
+                    mergedByUin.set(uin, {
+                        uin,
+                        uid: buddy?.uid || undefined,
+                        name: preview.name || buddy?.remark || buddy?.nick || undefined,
+                        muted: false,
+                        speaking: false,
+                        isSelf: Boolean(preview.isSelf || (state.selfUin && uin === state.selfUin)),
+                    })
+                }
+            }
+
+            const mergedList = Array.from(mergedByUin.values()).sort((a, b) => {
+                if (a.isSelf !== b.isSelf) return a.isSelf ? -1 : 1
+                return a.uin - b.uin
+            })
+            const sig = JSON.stringify(mergedList)
+            if (sig !== state.lastParticipantsSig) {
+                state.lastParticipantsSig = sig
+                pushEvent('call:participants', {
+                    callId: pc.callId || callId || '',
+                    groupCode: activeGroupCode,
+                    participants: mergedList,
+                })
+            }
+        } catch {}
+    }
+    state.groupParticipantTimer = setInterval(() => {
+        poll().catch(() => {})
+    }, 600)
+    if (typeof state.groupParticipantTimer.unref === 'function') {
+        state.groupParticipantTimer.unref()
+    }
+    poll().catch(() => {})
 }
 
 function timingSafeEqualsString(a, b) {
@@ -280,11 +590,23 @@ async function emitIncomingIfReady(pc) {
     })
 }
 
+function ensurePendingCall() {
+    if (!state.pendingCall || state.pendingCall.reportedEnded) {
+        stopGroupParticipantPoller()
+        if (state.pendingCall?.activeTimer) {
+            clearTimeout(state.pendingCall.activeTimer)
+        }
+        state.pendingCall = makeEmptyPendingCall()
+    }
+    return state.pendingCall
+}
+
 function emitEndedOnce(reason) {
     const pc = state.pendingCall
     if (pc?.reportedEnded) {
         return
     }
+    const wasGroup = pc?.callType === 'group'
     if (pc) {
         pc.reportedEnded = true
         if (pc.activeTimer) {
@@ -292,8 +614,18 @@ function emitEndedOnce(reason) {
             pc.activeTimer = null
         }
     }
-    pushEvent('call:ended', { reason })
+    stopGroupParticipantPoller()
+    pushEvent('call:ended', {
+        reason,
+        callType: wasGroup ? 'group' : 'c2c',
+        groupCode: wasGroup ? pc?.groupCode || 0 : undefined,
+    })
     resetPendingCall()
+    if (wasGroup) {
+        setTimeout(() => {
+            syncGroupCallStatusesFromMain().catch(() => {})
+        }, 1200).unref?.()
+    }
 }
 
 function inspectCallIpc(direction, channel, meta, args) {
@@ -309,6 +641,20 @@ function inspectCallIpc(direction, channel, meta, args) {
 
     const isAvPeer = peerId !== null && state.activeAvWcId !== null && Number(peerId) === Number(state.activeAvWcId)
 
+    // 0. Group audio/video call status updates pushed to #/main/ regardless of local call state
+    if (
+        eventName === 'ntApi-emit' &&
+        (cmdName === 'nodeIKernelAVSDKListener/onGroupAudioMemNumChange' ||
+            cmdName === 'nodeIKernelAVSDKListener/onGroupVideoMemNumChange')
+    ) {
+        const notifyInfo = payload?.notifyInfo || payload
+        if (notifyInfo && typeof notifyInfo === 'object') {
+            const mediaType = cmdName.includes('Video') ? 'video' : 'audio'
+            upsertGroupCallStatus({ ...notifyInfo, mediaType })
+        }
+        return
+    }
+
     // 1. WindowApi-emit: onOpenParamChange with avSdkData protobuf buffer
     if (eventName === 'WindowApi-emit' && cmdName === 'onOpenParamChange' && payload?.avSdkData?.buffer) {
         const parsed = parseAvSdkBuffer(payload.avSdkData.buffer)
@@ -318,6 +664,9 @@ function inspectCallIpc(direction, channel, meta, args) {
         const raw = parsed.raw
         if (raw.includes('SsoLogOut')) {
             emitEndedOnce('sso_logout')
+            return
+        }
+        if (state.pendingCall?.callType === 'group') {
             return
         }
         const pc = ensurePendingCall()
@@ -368,6 +717,9 @@ function inspectCallIpc(direction, channel, meta, args) {
         if (!callType) {
             return
         }
+        if (state.pendingCall?.callType === 'group') {
+            return
+        }
         const pc = ensurePendingCall()
         if (callType === 'receiving') {
             pc.direction = 'incoming'
@@ -393,6 +745,9 @@ function inspectCallIpc(direction, channel, meta, args) {
         (eventName === 'AVApi-emit' && cmdName === 'onCallInfoChange')
     ) {
         const info = Array.isArray(payload) ? payload[0] : payload
+        if (state.pendingCall?.callType === 'group') {
+            return
+        }
         if (info && typeof info === 'object' && info.peerUid) {
             const pc = ensurePendingCall()
             pc.peerUid = info.peerUid
@@ -410,6 +765,9 @@ function inspectCallIpc(direction, channel, meta, args) {
     // 4. nodeIKernelAVSDKListener/onS2CActionToAVSDK
     if (eventName === 'ntApi-emit' && cmdName === 'nodeIKernelAVSDKListener/onS2CActionToAVSDK') {
         const actionType = payload?.actionType
+        if (state.pendingCall?.callType === 'group') {
+            return
+        }
         if (actionType === 10) {
             const pc = ensurePendingCall()
             if (!pc.reportedActive) {
@@ -519,13 +877,22 @@ function updateLoggedInFromUrls() {
             selfUin: state.selfUin,
             selfUid: state.selfUid,
         })
+        if (!state.groupSyncScheduled) {
+            state.groupSyncScheduled = true
+            setTimeout(() => {
+                state.groupSyncScheduled = false
+                syncGroupCallStatusesFromMain().catch(() => {})
+            }, 1500).unref?.()
+        }
     } else if (!sawMain && sawLogin && state.loggedIn) {
         state.loggedIn = false
+        state.groupCallStatuses.clear()
         pushEvent('auth:state', {
             loggedIn: false,
             selfUin: state.selfUin,
             selfUid: state.selfUid,
         })
+        pushEvent('group:callStatuses', { statuses: [] })
     }
 }
 
@@ -707,6 +1074,67 @@ async function lookupBuddy(peerUinOrUid) {
         };
     })()`
     return mainWc.executeJavaScript(code, true)
+}
+
+async function lookupGroup(groupCode) {
+    const mainWc = findMainWc()
+    if (!mainWc) {
+        return null
+    }
+    const key = JSON.stringify(String(groupCode))
+    const code = `(() => {
+        ${FIND_DI_HELPER_SRC}
+        const contactStore = __findSingleton(
+            (c) => typeof c.getBuddySimpleInfoByUin === 'function' && (c.groupMap || typeof c.isInGroup === 'function'),
+        );
+        if (!contactStore) return null;
+        const rawKey = ${key};
+        const g = contactStore.groupMap?.get?.(rawKey) || contactStore.groupMap?.[rawKey] || null;
+        if (!g) return null;
+        return {
+            groupCode: String(g.groupCode || rawKey),
+            groupName: String(g.groupName || ''),
+            memberCount: Number(g.memberCount || 0),
+        };
+    })()`
+    return mainWc.executeJavaScript(code, true)
+}
+
+async function invokeGroupLeave() {
+    const avWc = findAvWc()
+    if (!avWc) {
+        return { ok: true, alreadyClosed: true }
+    }
+    const code = `(async () => {
+        ${FIND_DI_HELPER_SRC}
+        const avWrap =
+            __findSingleton((c) => typeof c.onGroupReject === 'function' && typeof c.quit === 'function') ||
+            __findSingleton((c) => typeof c.onC2CReject === 'function' && typeof c.quit === 'function');
+        const errors = [];
+        const leaveBtn = document.querySelector('[aria-label="退出通话"]');
+        if (leaveBtn) {
+            try {
+                leaveBtn.click();
+                return { ok: true, method: 'dom:退出通话' };
+            } catch (e) { errors.push('dom:' + String(e)); }
+        }
+        if (avWrap && typeof avWrap.quit === 'function') {
+            try {
+                await avWrap.quit();
+                return { ok: true, method: 'avWrap.quit' };
+            } catch (e) { errors.push('avWrap.quit:' + String(e)); }
+        }
+        const buttons = Array.from(document.querySelectorAll('button, [role=button], [aria-label], [title]'));
+        for (const el of buttons) {
+            const txt = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || '')).trim();
+            if (/退出通话|退出|离开/.test(txt)) {
+                el.click();
+                return { ok: true, method: 'dom:' + txt };
+            }
+        }
+        return { ok: false, error: errors.join('; ') || 'group_leave_unavailable' };
+    })()`
+    return avWc.executeJavaScript(code, true)
 }
 
 async function invokeAvWrapAction(action, peerUid = '') {
@@ -1436,6 +1864,148 @@ function startHookServer() {
                     }
                 }, 2500).unref()
                 resetPendingCall()
+                sendJson(res, resAction.ok ? 200 : 502, resAction)
+                return
+            }
+
+            if (pathname === '/hook/group/statuses' && method === 'GET') {
+                const statuses = await syncGroupCallStatusesFromMain()
+                sendJson(res, 200, { ok: true, statuses })
+                return
+            }
+
+            if (pathname === '/hook/group/join' && method === 'POST') {
+                const body = await readJsonBody(req)
+                const groupCode = Number(body?.groupCode || 0)
+                if (!Number.isInteger(groupCode) || groupCode <= 0) {
+                    sendJson(res, 400, { ok: false, error: 'invalid_group_code' })
+                    return
+                }
+                const mainWc = findMainWc()
+                if (!mainWc) {
+                    sendJson(res, 503, { ok: false, error: 'main_window_not_found' })
+                    return
+                }
+                const groupInfo = await lookupGroup(groupCode).catch(() => null)
+                const groupName = body?.groupName || groupInfo?.groupName || String(groupCode)
+                resetPendingCall()
+                const pc = ensurePendingCall()
+                pc.callId = body?.callId || null
+                pc.callType = 'group'
+                pc.groupCode = groupCode
+                pc.groupName = groupName
+                pc.direction = 'outgoing'
+
+                const groupCodeStrJson = JSON.stringify(String(groupCode))
+                const joinRes = await mainWc.executeJavaScript(
+                    `(async () => {
+                        ${FIND_DI_HELPER_SRC}
+                        const nav = __findSingleton(
+                            (c) => typeof c.jumpNewAio === 'function' && typeof c.jumpAio === 'function',
+                        );
+                        if (!nav) {
+                            return { ok: false, error: 'nav_not_found' };
+                        }
+                        const avInMain = __findSingleton(
+                            (c) => typeof c.onGroupAudioMemNumChange === 'function' && typeof c.isGroupInCall === 'function',
+                        );
+                        const groupCodeStr = ${groupCodeStrJson};
+                        try {
+                            await nav.jumpNewAio({ peerUid: groupCodeStr, chatType: 2 }, '');
+                        } catch {}
+                        await new Promise((r) => setTimeout(r, 300));
+
+                        const isOngoing = Boolean(avInMain?.isGroupInCall?.(groupCodeStr));
+                        if (isOngoing) {
+                            // Prefer clicking the ongoing group call banner/join button when a room is already live.
+                            const candidates = Array.from(document.querySelectorAll('button, [role=button], [class*=av], [class*=call], [class*=voice]'));
+                            for (const el of candidates) {
+                                const txt = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).trim();
+                                if (/点击加入|加入通话|正在语音通话/.test(txt)) {
+                                    el.click();
+                                    await new Promise((r) => setTimeout(r, 350));
+                                    const joinBtn = Array.from(document.querySelectorAll('.q-dialog button, button')).find((b) =>
+                                        /^(加入|加入通话|确定)$/.test((b.innerText || '').trim()),
+                                    );
+                                    if (joinBtn) {
+                                        joinBtn.click();
+                                    }
+                                    return { ok: true, method: 'ongoing_banner_click', isOngoing: true };
+                                }
+                            }
+                        }
+
+                        for (let i = 0; i < 20; i++) {
+                            const btn = document.querySelector('[aria-label="语音通话"]');
+                            if (btn) {
+                                btn.click();
+                                // Wait for the NTQQ group member selector dialog and confirm with zero invitees so we never ring everyone.
+                                for (let j = 0; j < 20; j++) {
+                                    await new Promise((r) => setTimeout(r, 120));
+                                    const dlg = document.querySelector('.q-dialog');
+                                    if (dlg) {
+                                        const confirmBtn = Array.from(dlg.querySelectorAll('button')).find(
+                                            (b) => (b.innerText || '').trim() === '确定' && !b.disabled,
+                                        );
+                                        if (confirmBtn) {
+                                            confirmBtn.click();
+                                            return { ok: true, method: isOngoing ? 'header_btn_join_confirm' : 'header_btn_start_confirm', isOngoing };
+                                        }
+                                    }
+                                }
+                                return { ok: true, method: 'header_btn_direct', isOngoing };
+                            }
+                            await new Promise((r) => setTimeout(r, 150));
+                        }
+                        return { ok: false, error: 'group_voice_btn_not_found' };
+                    })()`,
+                    true,
+                )
+                if (!joinRes?.ok) {
+                    resetPendingCall()
+                    sendJson(res, 502, { ok: false, error: joinRes?.error || 'group_join_failed' })
+                    return
+                }
+                console.log(`[voice-hook] group join ok group=${groupCode} via ${joinRes.method} ongoing=${joinRes.isOngoing}`)
+                startGroupParticipantPoller(pc.callId, groupCode)
+                sendJson(res, 200, {
+                    ok: true,
+                    method: joinRes.method,
+                    groupCode,
+                    groupName,
+                    isOngoing: Boolean(joinRes.isOngoing),
+                })
+                return
+            }
+
+            if (pathname === '/hook/group/leave' && method === 'POST') {
+                stopGroupParticipantPoller()
+                const avWc = findAvWc()
+                if (!avWc) {
+                    resetPendingCall()
+                    setTimeout(() => {
+                        syncGroupCallStatusesFromMain().catch(() => {})
+                    }, 1200).unref?.()
+                    sendJson(res, 200, { ok: true, alreadyClosed: true })
+                    return
+                }
+                const avWcId = avWc.id
+                const resAction = await invokeGroupLeave()
+                setTimeout(() => {
+                    const stillWc = state.webContentsMap.get(avWcId)
+                    if (stillWc && !stillWc.isDestroyed()) {
+                        const win = findWindowByWcId(avWcId)
+                        if (win && !win.isDestroyed()) {
+                            console.log(`[voice-hook] AvWindow wcId=${avWcId} still open after group leave, closing`)
+                            win.close()
+                        }
+                    }
+                }, 2500).unref()
+                resetPendingCall()
+                // Refresh global ongoing group call statuses after leaving so any room with remaining participants stays visible.
+                setTimeout(() => {
+                    syncGroupCallStatusesFromMain().catch(() => {})
+                }, 1500).unref?.()
                 sendJson(res, resAction.ok ? 200 : 502, resAction)
                 return
             }

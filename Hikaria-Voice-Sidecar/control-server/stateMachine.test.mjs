@@ -262,3 +262,68 @@ test('ControlWsServer supports send, onConnect, onClose once, and attaching to m
         await new Promise((resolve) => srvB.close(resolve))
     }
 })
+
+test('ongoing group call status stays visible independently of local join and leave lifecycle', () => {
+    const sm = new VoiceStateMachine({ dialTimeoutMs: 0, groupJoinTimeoutMs: 0 })
+    const groupEvents = []
+    const participantEvents = []
+    sm.on('group:callStatus', (e) => groupEvents.push(e))
+    sm.on('call:participants', (e) => participantEvents.push(e))
+
+    sm.updateAuth({ loggedIn: true, selfUin: 10001 })
+    assert.equal(sm.state, 'idle')
+
+    sm.updateGroupCallStatus({
+        groupCode: 555666777,
+        active: true,
+        memberCount: 2,
+        mediaType: 'audio',
+        participantsPreview: [{ uin: 20002 }, { uin: 30003 }],
+    })
+    assert.equal(sm.getGroupCallStatuses().length, 1)
+    assert.equal(sm.getGroupCallStatuses()[0].memberCount, 2)
+    assert.equal(sm.state, 'idle')
+
+    const joinRes = sm.startGroupJoin({ groupCode: 555666777, groupName: 'Sample Group' })
+    assert.equal(joinRes.ok, true)
+    assert.equal(sm.state, 'connecting')
+    assert.equal(sm.activeCall.callType, 'group')
+    assert.equal(sm.markActive('group_room_joined'), true)
+    assert.equal(sm.state, 'active')
+
+    sm.updateParticipants(
+        [
+            { uin: 10001, name: 'Self', muted: false, speaking: true, isSelf: true },
+            { uin: 20002, name: 'Member A', muted: true, speaking: false, isSelf: false },
+        ],
+        555666777,
+    )
+    assert.equal(participantEvents.length, 1)
+    assert.equal(participantEvents[0].participants.length, 2)
+
+    const leaveRes = sm.leaveGroup(joinRes.callId, 'local_leave')
+    assert.equal(leaveRes.ok, true)
+    assert.equal(sm.state, 'idle')
+    assert.equal(sm.activeCall, null)
+
+    // Ongoing group call remains listed so the user can rejoin as long as other members are still inside.
+    assert.equal(sm.getGroupCallStatuses().length, 1)
+    assert.equal(sm.getGroupCallStatuses()[0].groupCode, 555666777)
+    assert.equal(sm.getGroupCallStatuses()[0].memberCount, 2)
+
+    // Rejoining succeeds cleanly.
+    const rejoinRes = sm.startGroupJoin({ groupCode: 555666777, groupName: 'Sample Group' })
+    assert.equal(rejoinRes.ok, true)
+    assert.equal(sm.leaveGroup(rejoinRes.callId, 'local_leave').ok, true)
+
+    // Only clearing memberCount to 0 removes the ongoing group call entry.
+    sm.updateGroupCallStatus({ groupCode: 555666777, active: false, memberCount: 0, mediaType: 'audio' })
+    assert.equal(sm.getGroupCallStatuses().length, 0)
+    assert.equal(groupEvents.length, 2)
+
+    // Logout also clears ongoing statuses.
+    sm.updateGroupCallStatus({ groupCode: 888999000, active: true, memberCount: 1 })
+    assert.equal(sm.getGroupCallStatuses().length, 1)
+    sm.updateAuth({ loggedIn: false })
+    assert.equal(sm.getGroupCallStatuses().length, 0)
+})
