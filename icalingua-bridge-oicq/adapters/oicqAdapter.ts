@@ -203,6 +203,7 @@ let lastReconnectSyncAt = 0
 let activeBatchSyncPromise: Promise<Fetch7DaysHistoryResult> | null = null
 let latestHistorySyncProgress: HistorySyncProgress | null = null
 let batchSyncPriorityRoomId: number | undefined
+let batchSyncStopRequested = false
 const activeRoomFetches = new Map<number, { promise: Promise<FetchRoomHistoryResult>; stopRequested: boolean }>()
 const lastCheckedGroupSeq = new Map<number, number>()
 const inFlightHistoryMessages = new Map<string, Message>()
@@ -3127,11 +3128,19 @@ const adapter = {
     async revealMessage(roomId: number, messageId: string | number) {
         await storage.updateMessage(roomId, messageId, { hide: false, reveal: true })
     },
+    stopHistorySync() {
+        if (activeBatchSyncPromise) {
+            batchSyncStopRequested = true
+        }
+    },
     stopFetchingHistory(roomId?: number) {
         if (typeof roomId === 'number' && Number.isFinite(roomId) && roomId !== 0) {
             const entry = activeRoomFetches.get(roomId)
             if (entry) entry.stopRequested = true
             return
+        }
+        if (activeBatchSyncPromise) {
+            batchSyncStopRequested = true
         }
         for (const entry of activeRoomFetches.values()) {
             entry.stopRequested = true
@@ -3142,7 +3151,12 @@ const adapter = {
         roomId: number,
         currentLoadedMessagesCount: number = 0,
         ack?: (res: FetchRoomHistoryResult) => void,
-        internalOptions?: { isAuto?: boolean; priorityRoomId?: number; onPageSynced?: (deltaNewCount: number) => void },
+        internalOptions?: {
+            isAuto?: boolean
+            priorityRoomId?: number
+            onPageSynced?: (deltaNewCount: number) => void
+            shouldStop?: () => boolean
+        },
     ): Promise<FetchRoomHistoryResult> {
         const isAuto = Boolean(internalOptions?.isAuto)
         if (!isValidOicqMessageId(messageId)) {
@@ -3209,7 +3223,7 @@ const adapter = {
             try {
                 let cursorMessageId = messageId
                 while (true) {
-                    if (fetchState?.stopRequested) {
+                    if (fetchState?.stopRequested || internalOptions?.shouldStop?.()) {
                         stopped = true
                         break
                     }
@@ -3361,7 +3375,7 @@ const adapter = {
                     }
 
                     const nextAnchor = String(activeRawList[0]?.message_id || '')
-                    const stopRequestedNow = Boolean(fetchState?.stopRequested)
+                    const stopRequestedNow = Boolean(fetchState?.stopRequested || internalOptions?.shouldStop?.())
                     if (stopRequestedNow) stopped = true
                     const willStop =
                         reachedMinDate ||
@@ -3549,6 +3563,7 @@ const adapter = {
         const runBatchSync = async (): Promise<Fetch7DaysHistoryResult> => {
             console.log(`正在同步近期会话历史消息 (reason=${reason})`)
             isAutoFetching = true
+            batchSyncStopRequested = false
             batchSyncPriorityRoomId = options.priorityRoomId
             let updatedRooms = 0
             let syncedMessages = 0
@@ -3653,7 +3668,7 @@ const adapter = {
                 }
 
                 for (let i = 0; i < candidateGroupIds.length; i += 30) {
-                    if (!bot?.isOnline()) break
+                    if (!bot?.isOnline() || batchSyncStopRequested) break
                     const seqInfos = await getSeqInfos(candidateGroupIds.slice(i, i + 30))
                     for (const j of seqInfos) {
                         const groupRoomId = -j.groupId
@@ -3706,15 +3721,17 @@ const adapter = {
                 }
 
                 const { aborted } =
-                    orderedTargets.length > 0
+                    !batchSyncStopRequested && orderedTargets.length > 0
                         ? await runWithDynamicConcurrency(
                               orderedTargets,
                               6,
                               async (target) => {
+                                  if (batchSyncStopRequested || !bot?.isOnline()) return
                                   let pageCallbackAdded = false
                                   const roomRes = await adapter.fetchHistory(target.id, target.roomId, 0, undefined, {
                                       isAuto: true,
                                       priorityRoomId: batchSyncPriorityRoomId ?? options.priorityRoomId,
+                                      shouldStop: () => batchSyncStopRequested || !bot?.isOnline(),
                                       onPageSynced: (deltaNew) => {
                                           if (deltaNew > 0) {
                                               pageCallbackAdded = true
@@ -3741,7 +3758,7 @@ const adapter = {
                                   emitThrottledProgress(target.roomId)
                               },
                               {
-                                  shouldAbort: () => !bot?.isOnline(),
+                                  shouldAbort: () => batchSyncStopRequested || !bot?.isOnline(),
                                   consumePriorityRoomId: () => {
                                       const next = batchSyncPriorityRoomId
                                       batchSyncPriorityRoomId = undefined
@@ -3749,16 +3766,19 @@ const adapter = {
                                   },
                               },
                           )
-                        : { aborted: false }
+                        : { aborted: batchSyncStopRequested || !bot?.isOnline() }
 
                 if (updatedRooms > 0 || reason === 'manual') {
                     await clients.refreshRooms(storage)
                 }
 
-                const finalError = aborted ? '同步中断：QQ 连接已断开' : undefined
+                const stopped = batchSyncStopRequested
+                const disconnected = aborted && !stopped
+                const finalError = disconnected ? '同步中断：QQ 连接已断开' : undefined
+                const finalPhase = stopped ? 'stopped' : disconnected ? 'error' : 'done'
                 emitSyncProgress({
                     active: false,
-                    phase: aborted ? 'error' : 'done',
+                    phase: finalPhase,
                     reason,
                     completedRooms,
                     totalRooms,
@@ -3767,17 +3787,27 @@ const adapter = {
                     ...(finalError ? { error: finalError } : {}),
                 })
                 latestHistorySyncProgress = null
-                if (syncedMessages > 0) {
-                    clients.messageSuccess(`历史消息同步完成，新增 ${syncedMessages} 条消息`)
+                if (stopped) {
+                    if (syncedMessages > 0) {
+                        clients.messageSuccess(`已停止历史消息同步，已保存 ${syncedMessages} 条消息`)
+                    }
+                    console.log(
+                        `历史消息同步已手动停止: totalRooms=${totalRooms}, completedRooms=${completedRooms}, updatedRooms=${updatedRooms}, syncedMessages=${syncedMessages}`,
+                    )
+                } else {
+                    if (syncedMessages > 0) {
+                        clients.messageSuccess(`历史消息同步完成，新增 ${syncedMessages} 条消息`)
+                    }
+                    console.log(
+                        `历史消息获取完成: totalRooms=${totalRooms}, updatedRooms=${updatedRooms}, syncedMessages=${syncedMessages}`,
+                    )
                 }
-                console.log(
-                    `历史消息获取完成: totalRooms=${totalRooms}, updatedRooms=${updatedRooms}, syncedMessages=${syncedMessages}`,
-                )
                 return {
-                    ok: !aborted,
+                    ok: !disconnected,
                     totalRooms,
                     updatedRooms,
                     syncedMessages,
+                    ...(stopped ? { stopped: true } : {}),
                     ...(finalError ? { error: finalError } : {}),
                 }
             } catch (e) {
@@ -3802,6 +3832,7 @@ const adapter = {
                 }
             } finally {
                 isAutoFetching = false
+                batchSyncStopRequested = false
                 batchSyncPriorityRoomId = undefined
                 latestHistorySyncProgress = null
             }
