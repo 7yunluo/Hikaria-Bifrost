@@ -1,237 +1,223 @@
-# Icalingua++ Bridge OICQ
+# Hikaria-Bifröst Bridge（`icalingua-bridge-oicq`）
 
 [![GitHub package.json dependency version (prod)](https://img.shields.io/github/package-json/dependency-version/Icalingua-plus-plus/Icalingua-plus-plus/oicq-icalingua-plus-plus?filename=icalingua-bridge-oicq%2Fpackage.json)](https://github.com/takayama-lily/oicq)
 
-基于 OICQ 的 Icalingua++ 中继，可以部署在自己的服务器上，服务器通过 OICQ 库与上级服务器通信，本地电脑与自己的服务器通信。这样可以实现一些原先无法实现的功能：
+基于 [Icalingua-plus-plus](https://github.com/Icalingua-plus-plus/Icalingua-plus-plus) 的 **Hikaria-Bifröst** 定制 Bridge 服务，用于连接 **Hikaria**（Android / Desktop）及兼容 Icalingua Socket.IO 协议的客户端与 QQ 上游协议（内置 `oicq` 或可选 `milky` / `onebot`）。
 
--   在电脑关闭时保持在线和消息同步
--   在多个地点同时使用一个帐号
--   通过创建不同实例同时登录多个账号
+相比上游，本分支新增了能力协商、表情包与草稿跨设备同步、按日消息日历索引、群管理/精华/荣誉/好友/个人资料接口、SHA-256 秒传缓存与 QQNT 视频/群文件 Highway 上传、SILK 语音编码、通知模式同步以及可选的 **Hikaria-Voice**（私聊 + 群语音）实时通话模块。完整差异清单见根目录 [../README.md](../README.md)。
 
-**警告⚠：若需在公网或不可信网络中连接 Bridge，请务必使用 HTTPS 反向代理！！请务必使用 HTTPS 反向代理！！请务必使用 HTTPS 反向代理！！否则流量将以未加密的方式传输，可能导致密码/聊天记录泄露！！**
+> [!CAUTION]
+> **警告**：若需在公网或不可信网络中连接 Bridge，**请务必使用 HTTPS 反向代理**（否则聊天记录、凭据等流量将以明文传输）。  
+> Ed25519 公私钥仅用于客户端身份认证，**不提供传输层加密**。
 
-## 安装方法
+## 部署方法
 
-**注意：**
-建议不要使用淘宝源，容易造成依赖丢失；你可以使用 nrm 命令快速地切换源，安装命令如下： `npm i -g nrm`。
+### 源码安装与运行
 
-使用方法，例如：
+1. 服务器需安装 `pnpm`（`10.x`）和 `ffmpeg`；默认使用内置 SQLite（零外部依赖），也可按需自备 MongoDB / MySQL / MariaDB / PostgreSQL / Redis。
+2. 在**仓库根目录**安装依赖：
 
-```bash
-nrm use npm
-```
+    ```bash
+    pnpm install
+    ```
 
-### 常规安装
+3. 进入 `icalingua-bridge-oicq/` 目录并构建（Linux、macOS、Windows 统一入口，使用 esbuild 打包；旧的 `pnpm compile` / `pnpm compile:win` 已弃用）：
 
-1. 服务器需要安装 pnpm 和 `ffmpeg` ，选装 MongoDB / MySQL / MariaDB / PostgreSQL / Redis 作为默认数据库 SQLite 的替代
+    ```bash
+    cd icalingua-bridge-oicq
+    pnpm build
+    ```
 
-2. 在项目根目录运行 `pnpm install` 安装必要依赖
-
-3. 进入目录 icalingua-bridge-oicq 中，运行 `pnpm build` 构建 Bridge（Linux、macOS 和 Windows 使用同一个入口）。原有的 `pnpm compile` 和 `pnpm compile:win` 命令仍可用，但已弃用。
-
-4. 在 Bridge 目录下运行以下命令生成一组 Ed25519 密钥对，记录输出的 `pubKey`（公钥）和 `privateKey`（私钥）备用：
+4. 生成一组专属 Ed25519 密钥对，保存输出的 `pubKey`（填入服务端 `config.yaml`）与 `privateKey`（填入客户端）：
 
     ```bash
     pnpm keygen
-    # 或直接运行（无需安装依赖）
+    # 或无需安装依赖直接运行：
     node keygen.mjs
     ```
 
-    **注意：**
+    > **安全提示**：请勿在公网使用仓库示例自带的默认测试公钥  
+    > `207a067892821e25d770f1fba0c47c11ff4b813e54162ece9eb839e076231ab6`  
+    > （对应公开测试私钥 `0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`）。
 
-    请不要使用自带的公钥 `207a067892821e25d770f1fba0c47c11ff4b813e54162ece9eb839e076231ab6`；
-
-    它对应的私钥为 `0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`。
-
-    **该密钥仅适用于本地环境及测试环境，暴露在公网中是非常危险的。**
-
-    **注意配置的密钥仅用于客户端认证，并非用于数据加密！！**
-
-5. 修改 `config.yaml`，内容如下：
+5. 编辑 `config.yaml`（完整字段见下方 [config.yaml 配置参考](#configyaml-配置参考)）：
 
     ```yaml
-    host: 0.0.0.0 # 监听地址。如果有反代工具，可以改成 localhost 或者 127.0.0.1
-    pubKey: # 上一步生成的公钥
-    custom: false # 自定义插件功能，默认禁用
-    port: 6789 # 如果需要运行多个实例，可以设置不同端口
+    host: 0.0.0.0 # 若有本机反向代理，建议改为 127.0.0.1
+    port: 6789
+    pubKey: '<上一步生成的 Ed25519 公钥>'
+    custom: false
     ```
 
-6. 执行 `node build`，然后软件将监听在你设置的端口（默认 `6789`）。可以通过 HTTP(S) 反向代理的软件（如 Caddy , Nginx 等）将端口绑定到域名（虚拟主机）上，并安装 SSL 证书；或者直接暴露 HTTP 端口（不建议，**因为这样的话流量将以未加密的方式传输**）， 关于反向代理的配置文件示例，可以参考仓库当前目录下的 [nginx.example.conf](https://github.com/Icalingua-plus-plus/Icalingua-plus-plus/blob/develop/icalingua-bridge-oicq/nginx.example.conf)。
-
-### 安装预打包的 bridge
-
-1. 服务器需要安装 pnpm 和 `ffmpeg` 命令，选装 MongoDB / MySQL / MariaDB / PostgreSQL / Redis 作为默认数据库 SQLite 的替代
-
-2. 从 [GitHub Actions](https://github.com/Icalingua-plus-plus/Icalingua-plus-plus/actions) 中下载所需版本的 `bridge-oicq` 并解压
-
-3. 运行 `pnpm install` 安装必要依赖，同时自行补充缺失的依赖
-
-4. 转到常规步骤第四步
-
-### Docker 部署
-
-使用 Docker 部署是一件非常简单的事情，必要的依赖已经全部打包进去，仅仅需要一份 `docker-compose.yml` 以及一份 `config.yaml` 即可。
-
-同时，修改 `docker-compose.yml` 中的 `ports` , `network` 以及 `container_name` 即可快速地部署多个实例。
-
-目前支持了 `x86_64` 和 `arm64` 两种架构的镜像。
-
-注意：该 `docker-compose.yml` 默认使用 SQLite，数据库文件会通过 `/app/data` 挂载持久化到宿主机的 `./data/config/databases/` 目录，不需要额外的数据库容器。
-
-如果你需要使用 MongoDB、MySQL、PostgreSQL 或 Redis，请在登录配置中选择对应的数据库，并自行提供可访问的数据库服务。
-
-#### 如何使用？
-
-安装 Docker 和 Docker Compose(已有 Docker 环境略过)
-
-```bash
-curl -fsSL https://get.docker.com | bash -s docker
-```
-
-如果你是国内服务器，可以使用 --mirror 参数指定国内镜像源
-
-```bash
-curl -fsSL https://get.docker.com | bash -s docker --mirror Aliyun
-```
-
-#### 下载所需文件
-
-使用 wget 来获取所需文件
-
-```bash
-mkdir qq-bridge && cd qq-bridge
-
-# 下载 docker-compose.yml
-wget https://fastly.jsdelivr.net/gh/Icalingua-plus-plus/Icalingua-plus-plus@develop/icalingua-bridge-oicq/docker-compose.yml
-
-# 下载 config.yaml
-wget https://fastly.jsdelivr.net/gh/Icalingua-plus-plus/Icalingua-plus-plus@develop/icalingua-bridge-oicq/config.yaml
-```
-
-#### 修改配置文件
-
-运行以下命令生成一组 Ed25519 密钥对（如果本机已有 Node.js 环境，也可直接参考 [常规安装](#常规安装) 第 4 步）：
-
-```bash
-docker run --rm icalinguaplusplus/icalingua-bridge-oicq:latest node build/keygen.mjs
-```
-
-然后参考 [常规安装](#常规安装) 第 5 步，将输出的 `pubKey` 填入 `config.yaml`，并保存 `privateKey` 供客户端连接时使用。
-
-#### 启动
-
-使用 docker compose 来启动
-
-```bash
-docker compose up -d
-```
-
-当然，仅仅如此也是比较不安全的，你仍然需要反向代理等过程，以保证安全性。
-
-反向代理时，需要代理的地址为`http://127.0.0.1:6789`，即容器映射后的端口，具体请根据实际情况修改。
-
-关于反向代理的配置文件示例，可以参考仓库当前目录下的 [nginx.example.conf](https://github.com/Icalingua-plus-plus/Icalingua-plus-plus/blob/develop/icalingua-bridge-oicq/nginx.example.conf)。
-
-## 可选的第三方协议适配器（OneBot / Milky）
-
-Bridge 默认使用内置的 `oicq` 协议。OneBot 和 Milky 适配器是可选项，主要用于 QQ 已经由第三方机器人实现登录、且希望 Icalingua++ 与机器人共存的场景。它们不会在 Bridge 内直接登录 QQ，而是把 Bridge 连接到已经运行的 OneBot/Milky 服务。
-
-如果没有共存需求，推荐优先使用内置 `oicq` 协议：内置协议的功能覆盖最完整；第三方适配器能否执行某项操作还取决于对应的机器人实现，部分功能可能不可用或行为不同。
-
-### 适配器选择规则
-
-适配器配置写在 Bridge 的 `config.yaml` 中，不是 Icalingua++ 客户端的配置文件。单个 Bridge 实例只能选择一个上游协议：
-
-| Bridge 配置 | 实际使用的适配器 |
-| --- | --- |
-| 没有 `milky`，也没有 `onebot` | 内置 `oicq`（默认） |
-| 配置了 `onebot` | OneBot |
-| 配置了 `milky` | Milky |
-
-`milky` 的优先级高于 `onebot`。不要在同一个实例中同时填写两项；如果两项都存在，Bridge 会使用 Milky，忽略 OneBot。需要切回内置 OICQ 时，删除（或注释）`onebot` 和 `milky` 配置项即可。
-
-### OneBot 配置
-
-Bridge 会主动连接 `onebot` 指定的 WebSocket 地址，因此第三方机器人需要先启动一个兼容 OneBot v11 的 WebSocket 服务端。这里填写的是 `ws://` 或 `wss://` 地址，不是普通 HTTP API 地址。示例配置如下：
-
-```yaml
-host: 0.0.0.0
-pubKey: your-ed25519-public-key
-custom: false
-port: 6789
-
-# OneBot WebSocket 服务端地址
-onebot: 'ws://127.0.0.1:3001'
-```
-
-当前 OneBot 配置项是一个字符串 URL，不支持 `onebot: { url: ..., accessToken: ... }` 这样的对象写法。适配器不会额外设置 `Authorization` 请求头；如果所使用的 OneBot 实现规定通过 URL 查询参数鉴权，可以按该实现的要求把参数拼到 URL 中，例如：
-
-```yaml
-onebot: 'ws://127.0.0.1:3001/?access_token=replace-with-your-token'
-```
-
-具体路径、鉴权参数名和是否需要 `wss://` 以第三方机器人实现的配置为准。配置文件中的 token 属于敏感信息，不要提交到公开仓库；跨主机或公网连接时请使用加密连接，并继续为 Icalingua++ 与 Bridge 之间的连接配置 HTTPS 反向代理。
-
-### Milky 配置
-
-`milky` 可以写成不带鉴权的 URL 字符串，也可以写成带可选 token 的对象。这里的 `url` 是 Milky API 基地址。示例配置如下：
-
-```yaml
-host: 0.0.0.0
-pubKey: your-ed25519-public-key
-custom: false
-port: 6789
-
-milky:
-  url: 'http://127.0.0.1:8080'
-  accessToken: 'replace-with-your-token'
-```
-
-如果 Milky 服务端不需要 token，也可以使用短写法：
-
-```yaml
-milky: 'http://127.0.0.1:8080'
-```
-
-如果服务端部署在路径下，例如 API 基地址是 `http://127.0.0.1:8080/milky`，则填写该基地址，Bridge 会连接 `http://127.0.0.1:8080/milky/event`。请确认第三方服务同时提供兼容的 Milky API 和事件流，并保证 Bridge 所在机器能够访问它。
-
-### 启动和客户端连接
-
-1. 先启动第三方机器人服务，并确认 OneBot WebSocket 或 Milky API/SSE 地址可以从 Bridge 所在环境访问。
-2. 修改 Bridge 的 `config.yaml`，填写所需的 `onebot` 或 `milky` 配置项。
-3. 在 Bridge 目录启动服务。自编译或预打包版本都可以用 `-c` 指定配置文件：
+6. 启动服务（可用 `-c` 指定配置文件路径）：
 
     ```bash
     node build -c ./config.yaml
+    # 或：
+    pnpm start
     ```
 
-    Docker 部署仍然使用：
+    反向代理示例见同目录下的 [nginx.example.conf](./nginx.example.conf)。
+
+### Docker 部署（从本仓库构建）
+
+> [!IMPORTANT]
+> 仓库内的 `docker-compose.yml` 默认仍指向未包含 Hikaria-Bifröst 定制功能的上游镜像标签。部署时请先在**仓库根目录**构建本地镜像，再将 `docker-compose.yml` 的 `image:` 改为 `hikaria-bifrost:local`。
+
+1. 在**仓库根目录**构建镜像：
+
+    ```bash
+    docker build -t hikaria-bifrost:local .
+    ```
+
+2. 准备部署目录，复制本目录下的 `docker-compose.yml` 和 `config.yaml`：
+
+    - 将 `docker-compose.yml` 中的 `image:` 改为 `hikaria-bifrost:local`（可按需修改容器名、映射端口与网络）。
+    - 生成 Ed25519 密钥对并写入 `config.yaml`：
+
+        ```bash
+        docker run --rm hikaria-bifrost:local node build/keygen.mjs
+        ```
+
+3. 启动容器：
 
     ```bash
     docker compose up -d
     ```
 
-    `docker-compose.yml` 会把宿主机的 `config.yaml` 挂载到容器内的 `/app/config.yaml`。如果第三方机器人运行在宿主机上，容器内的 `127.0.0.1` 指向容器自身，而不是宿主机；请改用 Docker 可达的宿主机地址，或把两个服务放入同一个 Docker network 后使用服务名连接。
+4. 验证健康检查：
 
-4. Icalingua++ 客户端仍然使用 `adapter: socketIo` 连接 Bridge；`onebot`/`milky` 只决定 Bridge 如何连接上游机器人。首次连接时按客户端提示完成数据库和会话配置。
+    ```bash
+    docker exec icalingua-bridge-oicq curl -fsS http://127.0.0.1:6789/ping
+    ```
 
-如果日志显示连接不上上游，优先检查协议前缀（OneBot 应为 `ws://`/`wss://`，Milky 应为 API 的 `http://`/`https://`）、容器网络地址、第三方服务是否已启动，以及鉴权配置是否匹配。
+    返回 `{"code":"200","status":"success","data":"pong"}` 即表示服务就绪。
+
+#### Docker 数据挂载说明
+
+| 容器路径 | 宿主机默认挂载 | 用途 |
+| --- | --- | --- |
+| `/app/config.yaml` | `./config.yaml` | Bridge 主配置文件（bind mount） |
+| `/app/data` | `./data/config` | 账号配置 `<port>.json`、SQLite 数据库、表情包/草稿同步默认目录 |
+| `/app/build/data/` | `./data/icalingua-bridge-oicq` | 运行时数据与语音录音目录（`records`） |
+
+> 若需使用 MongoDB、MySQL、PostgreSQL 或 Redis，请在客户端首次登录配置中选择对应后端，并自行提供容器可达的数据库地址。
+
+## `config.yaml` 配置参考
+
+以下配置项与 [`providers/configManager.ts`](./providers/configManager.ts) 保持严格一致：
+
+| 配置项 | 类型 | 默认值 / 说明 |
+| --- | --- | --- |
+| `host` | `string` | `0.0.0.0`（监听地址；配合本地反代可改为 `127.0.0.1`） |
+| `port` | `number` | `6789`（HTTP 与 Socket.IO 监听端口） |
+| `unix` | `string?` | 可选；若设置则改为监听 Unix Socket 路径 |
+| `pubKey` | `string` | **必填**；Ed25519 公钥（留空或无效将拒绝所有鉴权请求） |
+| `custom` | `boolean` | `false`（是否启用自定义插件） |
+| `onebot` | `string?` | 可选；OneBot v11 WebSocket 服务端地址（`ws://` 或 `wss://`） |
+| `milky` | `string \| { url, accessToken? }?` | 可选；Milky HTTP API 基地址（优先级高于 `onebot`） |
+| `fetchHistoryMinDate` | `string?` | 可选；限制历史消息同步的最早日期 |
+| `tempDir` | `string?` | 可选；分片上传临时目录（默认 `<os.tmpdir()>/icalingua-uploads`） |
+| `uploadCacheMaxBytes` | `number?` | 可选；已完成上传秒传缓存字节上限（默认 `536870912`，即 512 MiB） |
+| `uploadCacheTtlMs` | `number?` | 可选；秒传缓存过期时间（默认 `86400000` ms，即 24 小时） |
+| `stickerSyncDir` | `string?` | 可选；跨设备表情包同步目录（默认 `data/stickers`） |
+| `draftSyncFile` | `string?` | 可选；跨设备草稿同步文件路径（默认 `data/drafts.json`） |
+| `autoSyncNotificationSettings` | `boolean?` | `false`（是否在上线时自动从 QQ 同步群通知模式，避免覆盖本地优先级设置） |
+| `voiceSidecar` | `object?` | 可选；**Hikaria-Voice** Sidecar 接入配置（详见下方章节） |
+
+`voiceSidecar` 子字段（对应 [`packages/types/VoiceCall.d.ts`](../packages/types/VoiceCall.d.ts)）：
+
+- `enabled`: `boolean`（默认关闭；设 `true` 后向客户端下发 `voiceCall: true` 能力）
+- `controlUrl`: `string`（Sidecar HTTP 控制地址，如 `http://hikaria-voice-sidecar:7890`）
+- `wsUrl`: `string`（Sidecar 控制面 WS 地址，如 `ws://hikaria-voice-sidecar:7890/control/ws`）
+- `secret`: `string`（与 Sidecar `.env` 的 `VOICE_SIDECAR_SECRET` 一致）
+- `iceServers`: `Array<{ urls, username?, credential? }>?`（可选；客户端 WebRTC STUN/TURN 列表，未配置时从 Sidecar 透传）
+- `ownerDisconnectHangupMs`: `number?`（可选；通话持有客户端异常断连后的自动挂断/退群宽限时间，默认 `15000` ms）
+
+## 可选的第三方协议适配器（OneBot / Milky）
+
+单个 Bridge 实例只能使用一种上游协议：
+
+| Bridge 配置 | 实际使用的适配器 |
+| --- | --- |
+| 未配置 `milky` 与 `onebot` | 内置 `oicq`（默认，功能最完整） |
+| 配置了 `onebot` | OneBot v11 |
+| 配置了 `milky` | Milky（优先级高于 `onebot`） |
+
+> 若无与机器人框架共存的需求，建议优先使用内置 `oicq`。第三方协议模式下，通知同步、部分群管理/资料/历史行为取决于上游机器人实现（客户端会通过 `disabledFeatures` 与 `syncNotificationSettings` 能力标志自动适配）。
+
+### OneBot 配置
+
+`onebot` 仅支持字符串形式的 WebSocket URL（不支持对象写法）。若上游需查询参数鉴权，请按对方规范拼接到 URL：
+
+```yaml
+onebot: 'ws://127.0.0.1:3001/?access_token=replace-with-your-token'
+```
+
+### Milky 配置
+
+支持对象写法（推荐）或无 token 的短字符串写法：
+
+```yaml
+milky:
+    url: 'http://127.0.0.1:8080'
+    accessToken: 'replace-with-your-token'
+```
+
+若服务端挂载在子路径（例如 `http://127.0.0.1:8080/milky`），Bridge 会自动连接 `<url>/event` 事件流。Docker 部署时容器内的 `127.0.0.1` 指向容器自身，请改用 Docker 同网服务名或宿主机可达地址。
+
+## 可选模块：Hikaria-Voice 实时语音通话
+
+**Hikaria-Voice** 默认关闭，不影响原有消息中继。启用后支持 **1v1 私聊实时语音** 与 **群语音通话**（含全群进行中语音状态同步、个人退出不中断他人通话、成员头像同步、群语音结束自动广播并持久化「语音通话已结束」系统消息）。
+
+1. 按 [../Hikaria-Voice-Sidecar/README.md](../Hikaria-Voice-Sidecar/README.md) 部署 Sidecar 并完成扫码登录（与 Bridge 置于同一 Docker 网络）。
+2. 在 `config.yaml` 中加入 `voiceSidecar` 配置段（`enabled: true`）并重启 Bridge。
+3. 确认日志出现 `[voice] connected to sidecar control WS`。
 
 ## 客户端连接方法
 
-保持 Icalingua++ 在未运行状态下，编辑 Icalingua++ 客户端的配置文件 `config.yaml`（Linux：~/.config/icalingua/config.yaml，Windows：%AppData%\icalingua\config.yaml） 或通过 `-c` 开关自定义的配置文件，修改以下配置项：
+### Hikaria 客户端（Android / Desktop）
+
+1. 在登录或服务器设置中填入 Bridge 地址（例如 `https://bridge.example.com` 或内网 `http://<lan-ip>:6789`）及与服务端 `pubKey` 配对的 Ed25519 `privateKey`。
+2. 首次连接按界面提示完成存储后端与 QQ 账号登录配置。
+3. 鉴权成功后，客户端会自动读取服务端 `authSucceed` 下发的能力标志（如 `stickerSync`、`draftSync`、`messageCalendar`、`nativeVideoSend`、`voiceCall` 等）。
+
+### 兼容 Icalingua++ 客户端
+
+在客户端未运行状态下编辑其 `config.yaml`（Linux：`~/.config/icalingua/config.yaml`，Windows：`%AppData%\icalingua\config.yaml`）：
 
 ```yaml
-adapter: socketIo # 将 Icalingua++ 切换到自有协议
-server: http://127.0.0.1:6789 # http(s)://服务器的地址，若非 HTTP80 或 HTTPS443 需要:端口号
-privateKey: # 安装的步骤中生成的私钥
+adapter: socketIo
+server: http://127.0.0.1:6789 # 公网请务必使用 https://
+privateKey: '<对应的 Ed25519 私钥>'
 ```
 
-首次运行的时候会弹出登录界面，**需要注意的是数据库是相对应服务器的地址**，所以请在服务端配置好你想连接的数据库。
+## 内置 HTTP 端点与握手安全
 
+| 方法 / 路径 | 说明 |
+| --- | --- |
+| `GET /ping` | 健康检查，返回 `{"code":"200","status":"success","data":"pong"}` |
+| `POST /api/:token/sendMessage` | 基于临时令牌的消息发送接口（JSON 上限 `100mb`） |
+| `GET / PUT /api/sticker-sync/file` | 表情包同步文件读写（需 `X-Sticker-Token` 请求头，PUT 上限 `16mb`） |
+| `GET /file-manager` | 群文件管理器静态资源入口 |
+| `GET /records` | 语音文件静态访问路径 |
 
-## 登录握手细节
+**登录握手细节**：客户端建立 Socket.IO 连接后，服务端下发 `requireAuth`（由当前时间戳与 16 字节随机熵生成的 MD5 challenge 以及 `version` / `protocolVersion`）；客户端需在 30 秒内用 Ed25519 私钥签名回传 `auth`，验证通过后加入 `authed` 房间并接收 `authSucceed` 能力对象。注意签名仅作身份认证，**公网部署必须使用 HTTPS 反向代理**。
 
-客户端与服务器建立连接后，服务器将当前时间戳的 MD5 发送给客户端。客户端使用私钥签名发送给服务端验证，服务端验证成功后开放通信
+## 测试与开发命令
 
-注意这是个弱安全性的认证，且流量默认明文传输，如在不可信信道（如公网）中使用，**请务必使用 HTTPS 反向代理以建立可信传输信道！**
+在 `icalingua-bridge-oicq/` 目录下：
+
+```bash
+# 开发模式启动
+pnpm dev
+
+# 构建（esbuild）
+pnpm build
+
+# 运行单元测试示例（Node 原生 node --test）
+node --test -r ts-node/register/transpile-only clients/VoiceSidecarClient.test.ts
+node --test -r ts-node/register/transpile-only utils/uploadFileManager.test.ts
+node --test -r ts-node/register/transpile-only utils/historySync.test.ts
+node --test tests/draftSyncManager.test.cjs tests/stickerSyncManager.test.cjs
+```
