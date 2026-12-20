@@ -1,4 +1,35 @@
 export type VoiceCallState = 'idle' | 'dialing' | 'ringing' | 'connecting' | 'active' | 'ended'
+export type VoiceCallKind = 'c2c' | 'group'
+
+export interface VoiceGroupParticipant {
+    uin: number
+    uid?: string
+    name?: string
+    muted?: boolean
+    speaking?: boolean
+    isSelf?: boolean
+}
+
+export interface VoiceGroupCallStatus {
+    groupCode: number
+    active: boolean
+    memberCount: number
+    mediaType?: 'audio' | 'video'
+    participantsPreview?: VoiceGroupParticipant[]
+    updatedAt?: number
+}
+
+export interface VoiceGroupJoinRequest {
+    groupCode: number
+    groupName?: string
+    mode?: 'audio'
+}
+
+export interface VoiceParticipantsPayload {
+    callId: string
+    groupCode: number
+    participants: VoiceGroupParticipant[]
+}
 
 export interface VoiceIceServerConfig {
     urls: string | string[]
@@ -17,12 +48,16 @@ export interface VoiceSidecarConfig {
 
 export interface VoiceActiveCallInfo {
     callId: string
+    callType?: VoiceCallKind
     peerUin: number
     peerName?: string | null
+    groupCode?: number
+    groupName?: string | null
     direction?: 'outgoing' | 'incoming'
     mode?: string
     startedAt?: number
     connectedAt?: number | null
+    participants?: VoiceGroupParticipant[]
 }
 
 export interface VoiceStatusPayload {
@@ -34,6 +69,7 @@ export interface VoiceStatusPayload {
     activeCall?: VoiceActiveCallInfo | null
     muted?: boolean
     ownerSocketId?: string | null
+    groupCallStatuses?: VoiceGroupCallStatus[]
 }
 
 export interface VoiceIncomingPayload {
@@ -45,8 +81,11 @@ export interface VoiceIncomingPayload {
 
 export interface VoiceStateChangedPayload {
     callId: string
+    callType?: VoiceCallKind
     peerUin: number
     peerName?: string
+    groupCode?: number
+    groupName?: string
     state: VoiceCallState
     reason?: string
     ownerSocketId?: string | null

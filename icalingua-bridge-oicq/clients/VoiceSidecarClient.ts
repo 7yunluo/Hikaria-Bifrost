@@ -1,10 +1,15 @@
 import WebSocket from 'ws'
+import type Message from '@icalingua/types/Message'
 import type {
     VoiceAckResult,
     VoiceActiveCallInfo,
+    VoiceCallKind,
     VoiceCallState,
+    VoiceGroupCallStatus,
+    VoiceGroupParticipant,
     VoiceIceServerConfig,
     VoiceIncomingPayload,
+    VoiceParticipantsPayload,
     VoiceSidecarConfig,
     VoiceSignalPayload,
     VoiceStateChangedPayload,
@@ -14,6 +19,7 @@ import type {
 export interface VoiceEmitter {
     emitToAll: (event: string, payload: unknown) => void
     emitToSocket: (socketId: string, event: string, payload: unknown) => void
+    onSystemMessage?: (roomId: number, message: Message) => void
 }
 
 type WsFactory = (url: string, options: WebSocket.ClientOptions) => WebSocket
@@ -21,6 +27,7 @@ type WsFactory = (url: string, options: WebSocket.ClientOptions) => WebSocket
 const DEFAULT_OWNER_DISCONNECT_HANGUP_MS = 15_000
 const RECONNECT_BASE_MS = 1_000
 const RECONNECT_MAX_MS = 15_000
+const GROUP_ENDED_NOTICE_DEDUP_MS = 3_000
 
 function isActiveMediaState(state: VoiceCallState): boolean {
     return state === 'dialing' || state === 'connecting' || state === 'active'
@@ -50,6 +57,12 @@ export class VoiceSidecarClient {
 
     private activeCallOwnerSocketId: string | null = null
     private activeCallId: string | null = null
+    private activeCallType: VoiceCallKind = 'c2c'
+    private activeGroupCode = 0
+    private activeGroupName: string | undefined
+    private activeParticipants: VoiceGroupParticipant[] = []
+    private groupCallStatuses = new Map<number, VoiceGroupCallStatus>()
+    private lastGroupEndedNoticeAt = new Map<number, number>()
     private lastIncomingPeerUin = 0
     private lastIncomingPeerName: string | undefined
 
@@ -104,6 +117,17 @@ export class VoiceSidecarClient {
         this.connected = false
     }
 
+    getCachedGroupStatuses(): VoiceGroupCallStatus[] {
+        return Array.from(this.groupCallStatuses.values())
+            .filter((s) => s.active && s.memberCount > 0)
+            .map((s) => ({
+                ...s,
+                participantsPreview: Array.isArray(s.participantsPreview)
+                    ? s.participantsPreview.map((p) => ({ ...p }))
+                    : [],
+            }))
+    }
+
     getCachedStatus(): VoiceStatusPayload {
         return {
             enabled: this.enabled,
@@ -114,6 +138,7 @@ export class VoiceSidecarClient {
             activeCall: this.activeCall ? { ...this.activeCall } : null,
             muted: this.muted,
             ownerSocketId: this.activeCallOwnerSocketId,
+            groupCallStatuses: this.getCachedGroupStatuses(),
         }
     }
 
@@ -131,13 +156,36 @@ export class VoiceSidecarClient {
             this.activeCall =
                 d.activeCall && typeof d.activeCall === 'object' ? (d.activeCall as VoiceActiveCallInfo) : null
             this.muted = Boolean(d.muted)
+            if (Array.isArray(d.groupCallStatuses)) {
+                this.replaceGroupStatuses(d.groupCallStatuses)
+            }
             if (this.activeCall?.callId) {
                 this.activeCallId = this.activeCall.callId
+                this.activeCallType = this.activeCall.callType === 'group' ? 'group' : 'c2c'
+                this.activeGroupCode = Number(this.activeCall.groupCode || 0)
+                this.activeGroupName = this.activeCall.groupName || undefined
+                this.activeParticipants = Array.isArray(this.activeCall.participants)
+                    ? this.activeCall.participants
+                    : []
             } else if (this.callState === 'idle') {
                 this.clearCallOwnership()
             }
         }
         return this.getCachedStatus()
+    }
+
+    async getGroupStatuses(): Promise<VoiceAckResult<VoiceGroupCallStatus[]>> {
+        if (!this.enabled) {
+            return { ok: false, error: 'voice_disabled' }
+        }
+        const res = await this.httpRequest('GET', '/call/group/statuses', undefined, 5_000)
+        if (!res.ok) {
+            return { ok: false, error: String(res.data?.error || 'group_statuses_unavailable') }
+        }
+        if (Array.isArray(res.data?.statuses)) {
+            this.replaceGroupStatuses(res.data.statuses)
+        }
+        return { ok: true, data: this.getCachedGroupStatuses() }
     }
 
     async getIceServers(): Promise<VoiceAckResult> {
@@ -201,9 +249,85 @@ export class VoiceSidecarClient {
         }
         const callId = String(res.data?.callId || '')
         this.activeCallId = callId || null
+        this.activeCallType = 'c2c'
+        this.activeGroupCode = 0
+        this.activeGroupName = undefined
+        this.activeParticipants = []
         this.callState = 'dialing'
-        this.activeCall = { callId, peerUin, direction: 'outgoing', mode }
+        this.activeCall = { callId, callType: 'c2c', peerUin, direction: 'outgoing', mode }
         return { ok: true, callId }
+    }
+
+    async joinGroup(
+        socketId: string,
+        groupCode: number,
+        groupName?: string,
+        mode: 'audio' = 'audio',
+    ): Promise<VoiceAckResult> {
+        if (!this.enabled) {
+            return { ok: false, error: 'voice_disabled' }
+        }
+        if (!Number.isInteger(groupCode) || groupCode <= 0) {
+            return { ok: false, error: 'invalid_group_code' }
+        }
+        if (this.activeCallOwnerSocketId && this.activeCallOwnerSocketId !== socketId && this.callState !== 'idle') {
+            return { ok: false, error: 'call_busy' }
+        }
+        this.clearOwnerDisconnectTimer()
+        this.activeCallOwnerSocketId = socketId
+
+        const res = await this.httpRequest(
+            'POST',
+            '/call/group/join',
+            { groupCode, groupName: groupName || undefined, mode },
+            15_000,
+        )
+        if (!res.ok || res.data?.ok === false) {
+            if (this.activeCallOwnerSocketId === socketId && this.callState === 'idle') {
+                this.activeCallOwnerSocketId = null
+            }
+            return { ok: false, error: String(res.data?.error || 'group_join_failed') }
+        }
+        const callId = String(res.data?.callId || '')
+        this.activeCallId = callId || null
+        this.activeCallType = 'group'
+        this.activeGroupCode = groupCode
+        this.activeGroupName = groupName || String(groupCode)
+        this.activeParticipants = []
+        this.callState = 'connecting'
+        this.activeCall = {
+            callId,
+            callType: 'group',
+            peerUin: 0,
+            peerName: this.activeGroupName,
+            groupCode,
+            groupName: this.activeGroupName,
+            direction: 'outgoing',
+            mode,
+            participants: [],
+        }
+        return { ok: true, callId }
+    }
+
+    async leaveGroup(socketId: string, callId?: string): Promise<VoiceAckResult> {
+        if (!this.enabled) {
+            return { ok: false, error: 'voice_disabled' }
+        }
+        const targetCallId = callId || this.activeCallId || ''
+        if (
+            this.activeCallOwnerSocketId &&
+            this.activeCallOwnerSocketId !== socketId &&
+            targetCallId &&
+            targetCallId === this.activeCallId
+        ) {
+            return { ok: false, error: 'not_call_owner' }
+        }
+        const res = await this.httpRequest('POST', '/call/group/leave', { callId: targetCallId }, 10_000)
+        // Leaving only ends the local user's participation; keep groupCallStatuses untouched so active rooms stay joinable.
+        if (!res.ok || res.data?.ok === false) {
+            return { ok: false, error: String(res.data?.error || 'group_leave_failed') }
+        }
+        return { ok: true, callId: targetCallId }
     }
 
     async accept(socketId: string, callId?: string): Promise<VoiceAckResult> {
@@ -357,6 +481,7 @@ export class VoiceSidecarClient {
             return
         }
         const callId = this.activeCallId || ''
+        const isGroupCall = this.activeCallType === 'group'
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
             try {
                 this.ws.send(JSON.stringify({ type: 'webrtc:close', callId }))
@@ -366,8 +491,15 @@ export class VoiceSidecarClient {
         this.ownerDisconnectTimer = setTimeout(() => {
             this.ownerDisconnectTimer = null
             if (this.activeCallOwnerSocketId === socketId && isActiveMediaState(this.callState)) {
-                console.log(`[voice] owner ${socketId} disconnected too long; hanging up callId=${callId}`)
-                void this.httpRequest('POST', '/call/hangup', { callId, reason: 'client_disconnected' }, 6_000)
+                console.log(
+                    `[voice] owner ${socketId} disconnected too long; ${isGroupCall ? 'leaving group' : 'hanging up'} callId=${callId}`,
+                )
+                void this.httpRequest(
+                    'POST',
+                    isGroupCall ? '/call/group/leave' : '/call/hangup',
+                    { callId, reason: 'client_disconnected' },
+                    6_000,
+                )
                 this.clearCallOwnership()
             }
         }, this.ownerDisconnectHangupMs)
@@ -398,7 +530,35 @@ export class VoiceSidecarClient {
                     : typeof data.qrBase64 === 'string'
                       ? data.qrBase64
                       : this.qrBase64
+                if (!this.ntqqLoggedIn) {
+                    this.groupCallStatuses.clear()
+                    this.emitter.emitToAll('voice:groupStatuses', { statuses: [] })
+                }
                 this.emitter.emitToAll('voice:status', this.getCachedStatus())
+                break
+            }
+            case 'group:callStatuses': {
+                this.replaceGroupStatuses(data.statuses, true)
+                this.emitter.emitToAll('voice:groupStatuses', { statuses: this.getCachedGroupStatuses() })
+                break
+            }
+            case 'group:callStatus': {
+                const status = this.upsertGroupStatus(data, true)
+                if (status) {
+                    this.emitter.emitToAll('voice:groupCallStatus', status)
+                }
+                break
+            }
+            case 'call:participants': {
+                const callId = String(data.callId || this.activeCallId || '')
+                const groupCode = Number(data.groupCode || this.activeGroupCode || 0)
+                const participants = this.normalizeParticipants(data.participants)
+                this.activeParticipants = participants
+                if (this.activeCall && this.activeCall.callType === 'group') {
+                    this.activeCall.participants = participants
+                }
+                const payload: VoiceParticipantsPayload = { callId, groupCode, participants }
+                this.emitter.emitToAll('voice:participants', payload)
                 break
             }
             case 'call:incoming': {
@@ -419,13 +579,27 @@ export class VoiceSidecarClient {
             case 'call:state': {
                 const nextState = (typeof data.state === 'string' ? data.state : 'idle') as VoiceCallState
                 const callId = String(data.callId || this.activeCallId || '')
+                const callType: VoiceCallKind =
+                    data.callType === 'group' || data.callType === 'c2c' ? data.callType : this.activeCallType
                 const peerUin = Number(data.peerUin || this.activeCall?.peerUin || 0)
+                const groupCode = Number(data.groupCode || this.activeGroupCode || 0)
+                const groupName =
+                    typeof data.groupName === 'string'
+                        ? data.groupName
+                        : this.activeGroupName || this.activeCall?.groupName || undefined
                 const peerName =
                     typeof data.peerName === 'string'
                         ? data.peerName
                         : this.activeCall?.peerName || this.lastIncomingPeerName
                 const reason = typeof data.reason === 'string' ? data.reason : undefined
                 this.callState = nextState
+                this.activeCallType = callType
+                if (groupCode > 0) {
+                    this.activeGroupCode = groupCode
+                }
+                if (groupName) {
+                    this.activeGroupName = groupName
+                }
                 if (typeof data.muted === 'boolean') {
                     this.muted = data.muted
                 }
@@ -434,8 +608,11 @@ export class VoiceSidecarClient {
                 }
                 const payload: VoiceStateChangedPayload = {
                     callId,
+                    callType,
                     peerUin,
                     peerName,
+                    groupCode: groupCode > 0 ? groupCode : undefined,
+                    groupName,
                     state: nextState,
                     reason,
                     ownerSocketId: this.activeCallOwnerSocketId,
@@ -499,6 +676,126 @@ export class VoiceSidecarClient {
         this.clearOwnerDisconnectTimer()
         this.activeCallOwnerSocketId = null
         this.activeCallId = null
+        this.activeCallType = 'c2c'
+        this.activeGroupCode = 0
+        this.activeGroupName = undefined
+        this.activeParticipants = []
+    }
+
+    private normalizeParticipants(rawList: unknown): VoiceGroupParticipant[] {
+        if (!Array.isArray(rawList)) {
+            return []
+        }
+        const out: VoiceGroupParticipant[] = []
+        for (const item of rawList) {
+            if (!item || typeof item !== 'object') {
+                continue
+            }
+            const obj = item as Record<string, unknown>
+            const uin = Number(obj.uin || 0)
+            if (!Number.isInteger(uin) || uin <= 0) {
+                continue
+            }
+            out.push({
+                uin,
+                uid: typeof obj.uid === 'string' ? obj.uid : undefined,
+                name: typeof obj.name === 'string' ? obj.name : undefined,
+                muted: Boolean(obj.muted),
+                speaking: Boolean(obj.speaking),
+                isSelf: Boolean(obj.isSelf),
+            })
+        }
+        return out
+    }
+
+    private normalizeGroupStatus(raw: unknown): VoiceGroupCallStatus | null {
+        if (!raw || typeof raw !== 'object') {
+            return null
+        }
+        const obj = raw as Record<string, unknown>
+        const groupCode = Number(obj.groupCode || 0)
+        if (!Number.isInteger(groupCode) || groupCode <= 0) {
+            return null
+        }
+        const memberCount = Math.max(0, Number(obj.memberCount || 0))
+        const active = Boolean(obj.active !== false && memberCount > 0)
+        const mediaType: 'audio' | 'video' = obj.mediaType === 'video' ? 'video' : 'audio'
+        return {
+            groupCode,
+            active,
+            memberCount: active ? memberCount : 0,
+            mediaType,
+            participantsPreview: active ? this.normalizeParticipants(obj.participantsPreview) : [],
+            updatedAt: typeof obj.updatedAt === 'number' ? obj.updatedAt : Date.now(),
+        }
+    }
+
+    private emitGroupVoiceEndedNotice(groupCode: number): void {
+        const nowMs = Date.now()
+        const lastAt = this.lastGroupEndedNoticeAt.get(groupCode) ?? 0
+        if (nowMs - lastAt < GROUP_ENDED_NOTICE_DEDUP_MS) {
+            return
+        }
+        this.lastGroupEndedNoticeAt.set(groupCode, nowMs)
+        const d = new Date(nowMs)
+        const pad2 = (n: number) => String(n).padStart(2, '0')
+        const timestamp = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+        const date = `${d.getFullYear()}/${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}`
+        const roomId = -groupCode
+        const message: Message = {
+            _id: `voice-ended-${groupCode}-${nowMs}`,
+            content: '语音通话已结束',
+            username: '',
+            senderId: 0,
+            system: true,
+            time: nowMs,
+            timestamp,
+            date,
+            files: [],
+        }
+        this.emitter.emitToAll('addMessage', { roomId, message })
+        this.emitter.onSystemMessage?.(roomId, message)
+    }
+
+    private upsertGroupStatus(raw: unknown, emitEnded = false): VoiceGroupCallStatus | null {
+        const normalized = this.normalizeGroupStatus(raw)
+        if (!normalized) {
+            return null
+        }
+        const wasActive = Boolean(this.groupCallStatuses.get(normalized.groupCode)?.active)
+        if (normalized.active) {
+            this.groupCallStatuses.set(normalized.groupCode, normalized)
+        } else {
+            this.groupCallStatuses.delete(normalized.groupCode)
+            if (emitEnded && wasActive) {
+                this.emitGroupVoiceEndedNotice(normalized.groupCode)
+            }
+        }
+        return normalized
+    }
+
+    private replaceGroupStatuses(rawList: unknown, emitEnded = false): void {
+        const nextMap = new Map<number, VoiceGroupCallStatus>()
+        if (Array.isArray(rawList)) {
+            for (const raw of rawList) {
+                const normalized = this.normalizeGroupStatus(raw)
+                if (normalized && normalized.active) {
+                    nextMap.set(normalized.groupCode, normalized)
+                }
+            }
+        }
+        const endedCodes: number[] = []
+        if (emitEnded && this.ntqqLoggedIn) {
+            for (const [prevCode, prevStatus] of this.groupCallStatuses.entries()) {
+                if (prevStatus.active && !nextMap.has(prevCode)) {
+                    endedCodes.push(prevCode)
+                }
+            }
+        }
+        this.groupCallStatuses = nextMap
+        for (const groupCode of endedCodes) {
+            this.emitGroupVoiceEndedNotice(groupCode)
+        }
     }
 
     private clearOwnerDisconnectTimer(): void {
@@ -534,6 +831,7 @@ export class VoiceSidecarClient {
             console.log('[voice] connected to sidecar control WS')
             void this.getStatus().then((status) => {
                 this.emitter.emitToAll('voice:status', status)
+                this.emitter.emitToAll('voice:groupStatuses', { statuses: this.getCachedGroupStatuses() })
             })
         })
 

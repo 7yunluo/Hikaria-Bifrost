@@ -3,12 +3,13 @@ import type {
     VoiceAckResult,
     VoiceCallActionRequest,
     VoiceDialRequest,
+    VoiceGroupJoinRequest,
     VoiceMuteRequest,
     VoiceSignalPayload,
 } from '@icalingua/types/VoiceCall'
 import { getVoiceSidecarClient } from '../clients/VoiceSidecarClient'
 
-type AckFn = (res: VoiceAckResult) => void
+type AckFn = (res: VoiceAckResult<unknown>) => void
 
 export default function registerVoiceHandlers(_io: Server, socket: Socket): void {
     const client = getVoiceSidecarClient()
@@ -17,10 +18,16 @@ export default function registerVoiceHandlers(_io: Server, socket: Socket): void
     }
 
     socket.emit('voice:status', client.getCachedStatus())
+    socket.emit('voice:groupStatuses', { statuses: client.getCachedGroupStatuses() })
 
     socket.on('voice:getStatus', async (ack?: AckFn) => {
         const status = await client.getStatus()
         ack?.({ ok: true, data: status as unknown as Record<string, unknown> })
+    })
+
+    socket.on('voice:getGroupStatuses', async (ack?: AckFn) => {
+        const res = await client.getGroupStatuses()
+        ack?.(res)
     })
 
     socket.on('voice:getIceServers', async (ack?: AckFn) => {
@@ -52,6 +59,18 @@ export default function registerVoiceHandlers(_io: Server, socket: Socket): void
 
     socket.on('voice:hangup', async (payload: VoiceCallActionRequest, ack?: AckFn) => {
         const res = await client.hangup(socket.id, payload?.callId)
+        ack?.(res)
+    })
+
+    socket.on('voice:groupJoin', async (payload: VoiceGroupJoinRequest, ack?: AckFn) => {
+        const groupCode = Number(payload?.groupCode)
+        const groupName = typeof payload?.groupName === 'string' ? payload.groupName : undefined
+        const res = await client.joinGroup(socket.id, groupCode, groupName, 'audio')
+        ack?.(res)
+    })
+
+    socket.on('voice:groupLeave', async (payload: VoiceCallActionRequest, ack?: AckFn) => {
+        const res = await client.leaveGroup(socket.id, payload?.callId)
         ack?.(res)
     })
 

@@ -57,6 +57,17 @@ export const init = (adapter: typeof oicqAdapter) => {
         emitToSocket: (socketId, event, payload) => {
             io.to(socketId).emit(event, payload)
         },
+        onSystemMessage: (roomId, message) => {
+            const maybeAdapter = adapter as unknown as {
+                appendSystemMessage?: (roomId: number, msg: unknown) => Promise<void> | void
+            }
+            void Promise.resolve(maybeAdapter.appendSystemMessage?.(roomId, message)).catch((err) => {
+                console.warn(
+                    '[voice] failed to persist system message:',
+                    err instanceof Error ? err.message : String(err),
+                )
+            })
+        },
     })
     io.on('connection', (socket) => {
         console.log('new client connected')
