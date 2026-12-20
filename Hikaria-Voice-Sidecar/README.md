@@ -1,6 +1,6 @@
 # Hikaria-Voice（可选实时语音通话 Sidecar 模块）
 
-**Hikaria-Voice** 是面向 [Hikaria-Bifröst](../README.md) 与 **Hikaria** 双端客户端的可选实时语音通话模块。它以独立 Docker 容器（`Hikaria-Voice-Sidecar/`）运行，内置固定版本的 Linux NTQQ、隔离的 PulseAudio 虚拟声卡、进程内通话控制 Hook 与 Go `pion/webrtc` + `libopus` 媒体网关，并通过可选配置接入 `icalingua-bridge-oicq` 的 Socket.IO + Ed25519 鉴权信令通道。
+**Hikaria-Voice** 是面向 [Hikaria-Bifröst](../README.md) 与 **Hikaria** 双端客户端的可选实时语音通话模块，支持 **1v1 私聊与群语音通话**。它以独立 Docker 容器（`Hikaria-Voice-Sidecar/`）运行，内置固定版本的 Linux NTQQ、隔离的 PulseAudio 虚拟声卡、进程内通话控制 Hook 与 Go `pion/webrtc` + `libopus` 媒体网关，并通过可选配置接入 `icalingua-bridge-oicq` 的 Socket.IO + Ed25519 鉴权信令通道。
 
 - **零侵入设计**：Bridge 默认不启用（`voiceSidecar.enabled: false`），不启动该容器时原有消息中继功能完全不受影响。
 - **零自动已读**：进程内 `ipcMain` 拦截器会本地拦截并吞掉 `set*MsgRead` / `markMsgRead` 等已读上报 RPC，避免干扰 `oicq` 消息未读态。
@@ -99,7 +99,7 @@ voiceSidecar:
         #   credential: '<pass>'
 ```
 
-重启 `icalingua-bridge-oicq` 后，日志出现 `[voice] connected to sidecar control WS` 即表示接入成功。Hikaria 客户端鉴权时会自动识别 `voiceCall` 能力并在私聊顶栏显示语音通话按钮。
+重启 `icalingua-bridge-oicq` 后，日志出现 `[voice] connected to sidecar control WS` 即表示接入成功。Hikaria 客户端鉴权时会自动识别 `voiceCall` 能力，在私聊与群聊顶栏显示语音入口，并同步展示进行中的群语音状态、成员头像与发言状态；个人退出群语音不会中断其他成员通话，当群语音全部结束时 Bridge 会自动向群聊写入并持久化「语音通话已结束」系统提示消息。
 
 ## 网络与 NAT 穿透说明
 
