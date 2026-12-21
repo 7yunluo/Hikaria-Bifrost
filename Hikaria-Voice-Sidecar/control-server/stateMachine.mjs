@@ -199,6 +199,7 @@ export class VoiceStateMachine extends EventEmitter {
             return { ok: false, error: 'call_busy', state: this._state }
         }
         const id = callId || crypto.randomUUID()
+        this._muted = false
         this._activeCall = {
             callId: id,
             callType: 'c2c',
@@ -230,6 +231,7 @@ export class VoiceStateMachine extends EventEmitter {
             return { ok: false, error: 'call_busy', state: this._state }
         }
         const id = callId || crypto.randomUUID()
+        this._muted = false
         this._activeCall = {
             callId: id,
             callType: 'group',
@@ -336,6 +338,7 @@ export class VoiceStateMachine extends EventEmitter {
         if (callId && callId !== this._activeCall.callId) {
             return { ok: false, error: 'call_id_mismatch' }
         }
+        this._muted = false
         this._transition('connecting', 'local_accept')
         return { ok: true, callId: this._activeCall.callId }
     }

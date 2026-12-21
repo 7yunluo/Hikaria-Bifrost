@@ -668,6 +668,7 @@ async function requestHandler(req, res) {
                 sendJson(res, 409, startRes)
                 return
             }
+            setPulseMicMute(false).catch(() => {})
             const hookRes = await callHook('POST', '/hook/dial', {
                 callId: startRes.callId,
                 peerUin,
@@ -693,6 +694,7 @@ async function requestHandler(req, res) {
                 sendJson(res, 409, acceptRes)
                 return
             }
+            setPulseMicMute(false).catch(() => {})
             const hookRes = await callHook('POST', '/hook/accept', { callId: acceptRes.callId })
             if (!hookRes.ok || hookRes.data?.ok === false) {
                 sm.endCall('accept_failed')
@@ -772,6 +774,7 @@ async function requestHandler(req, res) {
                 sendJson(res, 409, startRes)
                 return
             }
+            setPulseMicMute(false).catch(() => {})
             const hookRes = await callHook(
                 'POST',
                 '/hook/group/join',
