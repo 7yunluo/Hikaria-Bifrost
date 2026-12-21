@@ -2,9 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -297,5 +300,175 @@ func TestSessionManagerWebRTCLoopback(t *testing.T) {
 	after := mgr.Stats()
 	if after.HasSession || after.ParecAlive || after.PacatAlive {
 		t.Fatalf("expected clean state after close, got %+v", after)
+	}
+}
+
+func TestParseExternalEndpointsAndCloneCandidate(t *testing.T) {
+	primary, extras := ParseExternalEndpoints([]string{"10.10.1.8", "139.224.131.84:42186"})
+	if primary != "10.10.1.8" {
+		t.Fatalf("unexpected primary IP: %q", primary)
+	}
+	if len(extras) != 1 || extras[0].IP != "139.224.131.84" || extras[0].Port != 42186 {
+		t.Fatalf("unexpected extras: %+v", extras)
+	}
+
+	udpCand := webrtc.ICECandidateInit{
+		Candidate: "candidate:4023711522 1 udp 2130706431 10.10.1.8 40000 typ host ufrag abc",
+	}
+	clonedUDP, ok := cloneCandidateForEndpoint(udpCand, primary, extras[0], 0)
+	if !ok {
+		t.Fatalf("expected UDP clone to succeed")
+	}
+	if !strings.Contains(clonedUDP.Candidate, "candidate:4023711522ext0 ") ||
+		!strings.Contains(clonedUDP.Candidate, " 139.224.131.84 42186 ") ||
+		!strings.Contains(clonedUDP.Candidate, " 2130706331 ") {
+		t.Fatalf("unexpected cloned UDP candidate: %s", clonedUDP.Candidate)
+	}
+
+	tcpCand := webrtc.ICECandidateInit{
+		Candidate: "candidate:1378322114 1 tcp 1671430143 10.10.1.8 40000 typ host tcptype passive ufrag abc",
+	}
+	clonedTCP, ok := cloneCandidateForEndpoint(tcpCand, primary, extras[0], 0)
+	if !ok || !strings.Contains(clonedTCP.Candidate, " 139.224.131.84 42186 typ host tcptype passive ") {
+		t.Fatalf("unexpected cloned TCP candidate: ok=%v cand=%s", ok, clonedTCP.Candidate)
+	}
+
+	sdp := "v=0\r\na=" + udpCand.Candidate + "\r\n"
+	rewritten := injectClonedSDPCandidates(sdp, primary, extras)
+	if !strings.Contains(rewritten, "a="+clonedUDP.Candidate) {
+		t.Fatalf("expected injected candidate in SDP: %s", rewritten)
+	}
+
+	protoPrimary, protoExtras := ParseExternalEndpoints([]string{
+		"10.10.1.8",
+		"udp:139.224.131.84:24454",
+		"tcp:139.224.131.84:7777",
+	})
+	if protoPrimary != "10.10.1.8" || len(protoExtras) != 2 {
+		t.Fatalf("unexpected proto parse: primary=%q extras=%+v", protoPrimary, protoExtras)
+	}
+	if _, ok := cloneCandidateForEndpoint(tcpCand, protoPrimary, protoExtras[0], 0); ok {
+		t.Fatalf("expected udp-scoped endpoint to reject tcp candidate")
+	}
+	if cloned, ok := cloneCandidateForEndpoint(udpCand, protoPrimary, protoExtras[0], 0); !ok ||
+		!strings.Contains(cloned.Candidate, " 139.224.131.84 24454 ") {
+		t.Fatalf("expected udp-scoped endpoint to clone udp candidate: ok=%v cand=%s", ok, cloned.Candidate)
+	}
+	if _, ok := cloneCandidateForEndpoint(udpCand, protoPrimary, protoExtras[1], 1); ok {
+		t.Fatalf("expected tcp-scoped endpoint to reject udp candidate")
+	}
+	if cloned, ok := cloneCandidateForEndpoint(tcpCand, protoPrimary, protoExtras[1], 1); !ok ||
+		!strings.Contains(cloned.Candidate, " 139.224.131.84 7777 typ host tcptype passive ") {
+		t.Fatalf("expected tcp-scoped endpoint to clone tcp candidate: ok=%v cand=%s", ok, cloned.Candidate)
+	}
+}
+
+func TestSinglePortMuxConnectsViaClonedExternalEndpoint(t *testing.T) {
+	udpProbe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := uint16(udpProbe.LocalAddr().(*net.UDPAddr).Port)
+	_ = udpProbe.Close()
+
+	var clientPC *webrtc.PeerConnection
+	var clientMu sync.Mutex
+	var pending []webrtc.ICECandidateInit
+
+	ctrlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var evt struct {
+			Type string `json:"type"`
+			Data struct {
+				Candidate webrtc.ICECandidateInit `json:"candidate"`
+			} `json:"data"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&evt); err == nil && evt.Type == "webrtc:ice" {
+			// Only deliver the cloned external 127.0.0.1 candidate, simulating a remote FRP client!
+			if strings.Contains(evt.Data.Candidate.Candidate, " 127.0.0.1 ") {
+				clientMu.Lock()
+				if clientPC != nil && clientPC.RemoteDescription() != nil {
+					_ = clientPC.AddICECandidate(evt.Data.Candidate)
+				} else {
+					pending = append(pending, evt.Data.Candidate)
+				}
+				clientMu.Unlock()
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ctrlSrv.Close()
+
+	mgr := NewSessionManager(GatewayConfig{
+		Secret:          "test-secret",
+		ControlBaseURL:  ctrlSrv.URL,
+		UDPMuxPort:      port,
+		TCPMuxPort:      port,
+		NAT1To1IPs:      []string{"10.10.1.8", fmt.Sprintf("127.0.0.1:%d", port)},
+		ICEServers:      []webrtc.ICEServer{},
+		IncludeLoopback: false,
+		AudioBridgeMaker: func() AudioBridge {
+			return newMockAudioBridge()
+		},
+	})
+	defer mgr.Close()
+
+	var se webrtc.SettingEngine
+	se.SetIncludeLoopbackCandidate(true)
+	clientAPI := webrtc.NewAPI(webrtc.WithSettingEngine(se))
+	pc, err := clientAPI.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio); err != nil {
+		t.Fatal(err)
+	}
+
+	clientMu.Lock()
+	clientPC = pc
+	clientMu.Unlock()
+
+	connectedCh := make(chan struct{}, 1)
+	pc.OnICEConnectionStateChange(func(s webrtc.ICEConnectionState) {
+		if s == webrtc.ICEConnectionStateConnected {
+			select {
+			case connectedCh <- struct{}{}:
+			default:
+			}
+		}
+	})
+	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c != nil {
+			_ = mgr.AddICECandidate("mux-ext-1", c.ToJSON())
+		}
+	})
+
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pc.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	answerSDP, err := mgr.HandleOffer("mux-ext-1", offer.SDP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answerSDP}); err != nil {
+		t.Fatal(err)
+	}
+
+	clientMu.Lock()
+	queued := append([]webrtc.ICECandidateInit(nil), pending...)
+	pending = nil
+	clientMu.Unlock()
+	for _, c := range queued {
+		_ = pc.AddICECandidate(c)
+	}
+
+	select {
+	case <-connectedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for cloned external endpoint ICE connected; stats=%+v", mgr.Stats())
 	}
 }

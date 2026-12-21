@@ -5,13 +5,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
+	"github.com/pion/logging"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 )
@@ -19,7 +23,13 @@ import (
 const opusPayloadType webrtc.PayloadType = 111
 
 var defaultICEServers = []webrtc.ICEServer{
-	{URLs: []string{"stun:stun.miwifi.com:3478", "stun:stun.l.google.com:19302"}},
+	{URLs: []string{"stun:stun.miwifi.com:3478", "stun:stun.qq.com:3478"}},
+}
+
+type ExternalEndpoint struct {
+	Proto string
+	IP    string
+	Port  uint16
 }
 
 type GatewayConfig struct {
@@ -28,6 +38,8 @@ type GatewayConfig struct {
 	ControlBaseURL   string
 	UDPMin           uint16
 	UDPMax           uint16
+	UDPMuxPort       uint16
+	TCPMuxPort       uint16
 	NAT1To1IPs       []string
 	ICEServers       []webrtc.ICEServer
 	IncludeLoopback  bool
@@ -80,6 +92,95 @@ func ParseNAT1To1IPs(raw string) []string {
 		}
 	}
 	return out
+}
+
+func ParseExternalEndpoints(entries []string) (primaryIP string, extras []ExternalEndpoint) {
+	for _, raw := range entries {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		var proto string
+		lower := strings.ToLower(entry)
+		if strings.HasPrefix(lower, "udp:") {
+			proto = "udp"
+			entry = strings.TrimSpace(entry[4:])
+		} else if strings.HasPrefix(lower, "tcp:") {
+			proto = "tcp"
+			entry = strings.TrimSpace(entry[4:])
+		}
+		var ip string
+		var port uint16
+		if host, portStr, err := net.SplitHostPort(entry); err == nil {
+			ip = strings.TrimSpace(host)
+			if p, pErr := strconv.Atoi(strings.TrimSpace(portStr)); pErr == nil && p > 0 && p <= 65535 {
+				port = uint16(p)
+			}
+		} else {
+			ip = entry
+		}
+		if ip == "" {
+			continue
+		}
+		if primaryIP == "" && proto == "" {
+			primaryIP = ip
+			continue
+		}
+		extras = append(extras, ExternalEndpoint{Proto: proto, IP: ip, Port: port})
+	}
+	return primaryIP, extras
+}
+
+func cloneCandidateForEndpoint(cand webrtc.ICECandidateInit, fromIP string, ep ExternalEndpoint, idx int) (webrtc.ICECandidateInit, bool) {
+	if fromIP == "" || ep.IP == "" {
+		return webrtc.ICECandidateInit{}, false
+	}
+	fields := strings.Fields(cand.Candidate)
+	if len(fields) < 8 || fields[4] != fromIP {
+		return webrtc.ICECandidateInit{}, false
+	}
+	if ep.Proto != "" && !strings.EqualFold(fields[2], ep.Proto) {
+		return webrtc.ICECandidateInit{}, false
+	}
+	fields[0] = fmt.Sprintf("%sext%d", fields[0], idx)
+	if prio, err := strconv.ParseUint(fields[3], 10, 32); err == nil {
+		penalty := uint64(100 * (idx + 1))
+		if prio > penalty+1000 {
+			fields[3] = strconv.FormatUint(prio-penalty, 10)
+		}
+	}
+	fields[4] = ep.IP
+	if ep.Port > 0 {
+		fields[5] = strconv.Itoa(int(ep.Port))
+	}
+	out := cand
+	out.Candidate = strings.Join(fields, " ")
+	return out, true
+}
+
+func injectClonedSDPCandidates(sdp, fromIP string, extras []ExternalEndpoint) string {
+	if fromIP == "" || len(extras) == 0 || sdp == "" {
+		return sdp
+	}
+	sep := "\r\n"
+	if !strings.Contains(sdp, "\r\n") {
+		sep = "\n"
+	}
+	lines := strings.Split(sdp, sep)
+	out := make([]string, 0, len(lines)+len(extras)*2)
+	for _, line := range lines {
+		out = append(out, line)
+		if !strings.HasPrefix(line, "a=candidate:") {
+			continue
+		}
+		candText := strings.TrimPrefix(line, "a=")
+		for idx, ep := range extras {
+			if cloned, ok := cloneCandidateForEndpoint(webrtc.ICECandidateInit{Candidate: candText}, fromIP, ep, idx); ok {
+				out = append(out, "a="+cloned.Candidate)
+			}
+		}
+	}
+	return strings.Join(out, sep)
 }
 
 type activeSession struct {
@@ -142,10 +243,17 @@ func (s *activeSession) close() {
 }
 
 type SessionManager struct {
-	cfg        GatewayConfig
-	httpClient *http.Client
-	mu         sync.Mutex
-	current    *activeSession
+	cfg            GatewayConfig
+	httpClient     *http.Client
+	primaryIP      string
+	extraEndpoints []ExternalEndpoint
+	udpConn        *net.UDPConn
+	udpMux         ice.UDPMux
+	tcpListener    *net.TCPListener
+	tcpMux         ice.TCPMux
+	closeOnce      sync.Once
+	mu             sync.Mutex
+	current        *activeSession
 }
 
 func NewSessionManager(cfg GatewayConfig) *SessionManager {
@@ -158,12 +266,53 @@ func NewSessionManager(cfg GatewayConfig) *SessionManager {
 	if len(cfg.ICEServers) == 0 {
 		cfg.ICEServers = append([]webrtc.ICEServer(nil), defaultICEServers...)
 	}
-	return &SessionManager{
-		cfg: cfg,
+	primaryIP, extras := ParseExternalEndpoints(cfg.NAT1To1IPs)
+	m := &SessionManager{
+		cfg:            cfg,
+		primaryIP:      primaryIP,
+		extraEndpoints: extras,
 		httpClient: &http.Client{
 			Timeout: 3 * time.Second,
 		},
 	}
+	lf := logging.NewDefaultLoggerFactory()
+	if cfg.UDPMuxPort > 0 {
+		udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: int(cfg.UDPMuxPort)})
+		if err != nil {
+			log.Printf("[webrtc] WARNING: failed to bind UDP mux port %d: %v (falling back to port range)", cfg.UDPMuxPort, err)
+		} else {
+			m.udpConn = udpConn
+			m.udpMux = webrtc.NewICEUDPMux(lf.NewLogger("udp-mux"), udpConn)
+		}
+	}
+	if cfg.TCPMuxPort > 0 {
+		tcpListener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4zero, Port: int(cfg.TCPMuxPort)})
+		if err != nil {
+			log.Printf("[webrtc] WARNING: failed to bind TCP mux port %d: %v (ICE-TCP disabled)", cfg.TCPMuxPort, err)
+		} else {
+			m.tcpListener = tcpListener
+			m.tcpMux = webrtc.NewICETCPMux(lf.NewLogger("tcp-mux"), tcpListener, 8)
+		}
+	}
+	return m
+}
+
+func (m *SessionManager) Close() {
+	m.closeOnce.Do(func() {
+		m.CloseSession("")
+		if m.udpMux != nil {
+			_ = m.udpMux.Close()
+		}
+		if m.udpConn != nil {
+			_ = m.udpConn.Close()
+		}
+		if m.tcpMux != nil {
+			_ = m.tcpMux.Close()
+		}
+		if m.tcpListener != nil {
+			_ = m.tcpListener.Close()
+		}
+	})
 }
 
 func (m *SessionManager) ICEServers() []webrtc.ICEServer {
@@ -192,13 +341,19 @@ func (m *SessionManager) buildAPI() (*webrtc.API, error) {
 	}
 
 	se := webrtc.SettingEngine{}
-	if m.cfg.UDPMin > 0 && m.cfg.UDPMax >= m.cfg.UDPMin {
+	if m.udpMux != nil {
+		se.SetICEUDPMux(m.udpMux)
+	} else if m.cfg.UDPMin > 0 && m.cfg.UDPMax >= m.cfg.UDPMin {
 		if err := se.SetEphemeralUDPPortRange(m.cfg.UDPMin, m.cfg.UDPMax); err != nil {
 			return nil, fmt.Errorf("set udp port range: %w", err)
 		}
 	}
-	if len(m.cfg.NAT1To1IPs) > 0 {
-		se.SetNAT1To1IPs(m.cfg.NAT1To1IPs, webrtc.ICECandidateTypeHost)
+	if m.tcpMux != nil {
+		se.SetICETCPMux(m.tcpMux)
+		se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeTCP4})
+	}
+	if m.primaryIP != "" {
+		se.SetNAT1To1IPs([]string{m.primaryIP}, webrtc.ICECandidateTypeHost)
 	}
 	se.SetIncludeLoopbackCandidate(m.cfg.IncludeLoopback)
 
@@ -287,10 +442,19 @@ func (m *SessionManager) HandleOffer(callID, offerSDP string) (string, error) {
 		if c == nil || sess.closed.Load() {
 			return
 		}
+		init := c.ToJSON()
 		go m.postEvent("webrtc:ice", map[string]any{
 			"callId":    sess.callID,
-			"candidate": c.ToJSON(),
+			"candidate": init,
 		})
+		for idx, ep := range m.extraEndpoints {
+			if cloned, ok := cloneCandidateForEndpoint(init, m.primaryIP, ep, idx); ok {
+				go m.postEvent("webrtc:ice", map[string]any{
+					"callId":    sess.callID,
+					"candidate": cloned,
+				})
+			}
+		}
 	})
 
 	pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) {
@@ -323,6 +487,7 @@ func (m *SessionManager) HandleOffer(callID, offerSDP string) (string, error) {
 		if !strings.EqualFold(remoteTrack.Codec().MimeType, webrtc.MimeTypeOpus) {
 			return
 		}
+		log.Printf("[webrtc] callId=%s remote opus track started ssrc=%d", sess.callID, remoteTrack.SSRC())
 		go m.pumpRemoteTrack(sess, remoteTrack)
 	})
 
@@ -365,14 +530,17 @@ func (m *SessionManager) HandleOffer(callID, offerSDP string) (string, error) {
 			Data:     sampleData,
 			Duration: 20 * time.Millisecond,
 		}); writeErr == nil {
-			sess.txPackets.Add(1)
+			iceSt := sess.getICEState()
+			if iceSt == "connected" || iceSt == "completed" {
+				sess.txPackets.Add(1)
+			}
 		}
 	}); err != nil {
 		m.CloseSession(callID)
 		return "", fmt.Errorf("start audio bridge: %w", err)
 	}
 
-	return answer.SDP, nil
+	return injectClonedSDPCandidates(answer.SDP, m.primaryIP, m.extraEndpoints), nil
 }
 
 func (m *SessionManager) pumpRemoteTrack(sess *activeSession, remoteTrack *webrtc.TrackRemote) {
