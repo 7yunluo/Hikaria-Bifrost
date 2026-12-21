@@ -77,6 +77,8 @@ func main() {
 		ControlBaseURL:  "http://127.0.0.1:" + controlPort,
 		UDPMin:          envUint16("WEBRTC_UDP_MIN", 40000),
 		UDPMax:          envUint16("WEBRTC_UDP_MAX", 40050),
+		UDPMuxPort:      envUint16("WEBRTC_UDP_MUX_PORT", 40000),
+		TCPMuxPort:      envUint16("WEBRTC_TCP_MUX_PORT", 40000),
 		NAT1To1IPs:      ParseNAT1To1IPs(os.Getenv("WEBRTC_NAT_1TO1_IPS")),
 		ICEServers:      iceServers,
 		IncludeLoopback: false,
@@ -195,14 +197,14 @@ func main() {
 	go func() {
 		<-sigCh
 		log.Println("[webrtc] shutting down...")
-		manager.CloseSession("")
+		manager.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = server.Shutdown(ctx)
 	}()
 
-	log.Printf("[webrtc] listening on http://%s (udp=%d-%d, nat1to1=%v, iceServers=%d)",
-		cfg.ListenAddr, cfg.UDPMin, cfg.UDPMax, cfg.NAT1To1IPs, len(cfg.ICEServers))
+	log.Printf("[webrtc] listening on http://%s (udp=%d-%d, udpMuxPort=%d, tcpMuxPort=%d, nat1to1=%v, iceServers=%d)",
+		cfg.ListenAddr, cfg.UDPMin, cfg.UDPMax, cfg.UDPMuxPort, cfg.TCPMuxPort, cfg.NAT1To1IPs, len(cfg.ICEServers))
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("[webrtc] server error: %v", err)
 	}
