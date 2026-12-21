@@ -38,6 +38,8 @@ const state = {
     groupParticipantTimer: null,
     lastParticipantsSig: '',
     groupSyncScheduled: false,
+    desiredMuted: false,
+    lastAutoUnmuteAt: 0,
 }
 
 function makeEmptyPendingCall() {
@@ -74,6 +76,7 @@ function resetPendingCall() {
         clearTimeout(state.pendingCall.activeTimer)
     }
     state.pendingCall = null
+    state.desiredMuted = false
 }
 
 function normalizeGroupMemberPreview(memberUins) {
@@ -360,6 +363,14 @@ function startGroupParticipantPoller(callId, groupCode) {
                 if (a.isSelf !== b.isSelf) return a.isSelf ? -1 : 1
                 return a.uin - b.uin
             })
+            if (
+                !state.desiredMuted &&
+                mergedList.some((p) => p.isSelf && p.muted) &&
+                Date.now() - state.lastAutoUnmuteAt > 4000
+            ) {
+                state.lastAutoUnmuteAt = Date.now()
+                ensureAvWindowMicOpen('group_poller_self_muted').catch(() => {})
+            }
             const sig = JSON.stringify(mergedList)
             if (sig !== state.lastParticipantsSig) {
                 state.lastParticipantsSig = sig
@@ -815,6 +826,10 @@ function inspectAuthHints(channel, args) {
 }
 
 function pushEvent(type, data) {
+    if (type === 'call:active') {
+        setTimeout(() => ensureAvWindowMicOpen('call_active_400ms').catch(() => {}), 400).unref?.()
+        setTimeout(() => ensureAvWindowMicOpen('call_active_1500ms').catch(() => {}), 1500).unref?.()
+    }
     if (!SECRET) {
         return
     }
@@ -947,6 +962,115 @@ function findAvWc() {
         } catch {}
     }
     return null
+}
+
+async function waitForAvWindow(timeoutMs = 2500, intervalMs = 150) {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+        updateLoggedInFromUrls()
+        const wc = findAvWc()
+        if (wc) {
+            return wc
+        }
+        await new Promise((r) => setTimeout(r, intervalMs))
+    }
+    updateLoggedInFromUrls()
+    return findAvWc()
+}
+
+async function ensureAvWindowMicOpen(reason = 'check') {
+    if (state.desiredMuted) {
+        return { ok: true, skipped: 'desired_muted' }
+    }
+    const avWc = findAvWc()
+    if (!avWc) {
+        return { ok: false, skipped: 'no_av_window' }
+    }
+    const selfUinJson = JSON.stringify(Number(state.selfUin || 0))
+    const selfUidJson = JSON.stringify(String(state.selfUid || ''))
+    const res = await avWc
+        .executeJavaScript(
+            `(async () => {
+                ${FIND_DI_HELPER_SRC}
+                const selfUin = ${selfUinJson};
+                const selfUid = ${selfUidJson};
+                const avStore = __findSingleton((c) => 'membersInCall' in c || 'isMicroOpen' in c);
+                const avWrap =
+                    __findSingleton((c) => typeof c.onGroupReject === 'function' && typeof c.quit === 'function') ||
+                    __findSingleton((c) => typeof c.onC2CReject === 'function' && typeof c.quit === 'function');
+
+                let micOffByAdmin = false;
+                let storeClosed = false;
+                if (avStore) {
+                    if (avStore.isMicroOpen === false) {
+                        storeClosed = true;
+                    }
+                    const buckets = [];
+                    if (Array.isArray(avStore.membersInCall)) buckets.push(...avStore.membersInCall);
+                    if (Array.isArray(avStore.members)) buckets.push(...avStore.members);
+                    else if (avStore.members instanceof Map) buckets.push(...avStore.members.values());
+                    else if (avStore.members && typeof avStore.members === 'object') buckets.push(...Object.values(avStore.members));
+                    for (const m of buckets) {
+                        if (!m || typeof m !== 'object') continue;
+                        const isSelf =
+                            Boolean(m.isSelf) ||
+                            (selfUin > 0 && Number(m.uin || m.memberUin || 0) === selfUin) ||
+                            (selfUid && String(m.uid || '') === selfUid);
+                        if (isSelf) {
+                            if (Number(m.isMicOffByAdmin || 0) !== 0) {
+                                micOffByAdmin = true;
+                            } else if (m.isMicroOpen === false) {
+                                storeClosed = true;
+                            }
+                        }
+                    }
+                }
+                if (micOffByAdmin) {
+                    return { ok: true, skipped: 'mic_off_by_admin' };
+                }
+
+                const openMicBtn = Array.from(
+                    document.querySelectorAll('button, [role=button], [aria-label], [title]'),
+                ).find((el) => {
+                    const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).trim();
+                    const text = (el.innerText || '').trim();
+                    const combined = label || text;
+                    if (/关闭麦克风|禁用麦克风/.test(combined)) return false;
+                    return /^(开启麦克风|打开麦克风|取消静音)$/.test(combined);
+                });
+
+                if (!storeClosed && !openMicBtn) {
+                    return { ok: true, alreadyOpen: true };
+                }
+                if (openMicBtn) {
+                    openMicBtn.click();
+                    return { ok: true, method: 'dom_open_mic' };
+                }
+                if (avWrap && typeof avWrap.setMicroOpen === 'function') {
+                    await avWrap.setMicroOpen(true);
+                    return { ok: true, method: 'avWrap.setMicroOpen' };
+                }
+                if (avWrap && typeof avWrap.openMicro === 'function') {
+                    await avWrap.openMicro();
+                    return { ok: true, method: 'avWrap.openMicro' };
+                }
+                if (avStore && typeof avStore.setMicroOpen === 'function') {
+                    await avStore.setMicroOpen(true);
+                    return { ok: true, method: 'avStore.setMicroOpen' };
+                }
+                if (avWrap && typeof avWrap.toggleMicro === 'function' && avStore?.isMicroOpen === false) {
+                    await avWrap.toggleMicro();
+                    return { ok: true, method: 'avWrap.toggleMicro' };
+                }
+                return { ok: false, error: 'mic_unmute_unavailable', storeClosed };
+            })()`,
+            true,
+        )
+        .catch((err) => ({ ok: false, error: String(err) }))
+    if (res?.method) {
+        console.log(`[voice-hook] ensured AvWindow mic open (${reason}): ${res.method}`)
+    }
+    return res
 }
 
 function findWindowByWcId(wcId) {
@@ -1732,6 +1856,7 @@ function startHookServer() {
                     return
                 }
                 resetPendingCall()
+                state.desiredMuted = false
                 const pc = ensurePendingCall()
                 pc.callId = body?.callId || null
                 pc.direction = 'outgoing'
@@ -1817,6 +1942,7 @@ function startHookServer() {
             }
 
             if (pathname === '/hook/accept' && method === 'POST') {
+                state.desiredMuted = false
                 const resAction = await invokeAvWrapAction('accept', state.pendingCall?.peerUid || '')
                 sendJson(res, resAction.ok ? 200 : 502, resAction)
                 return
@@ -1889,6 +2015,7 @@ function startHookServer() {
                 const groupInfo = await lookupGroup(groupCode).catch(() => null)
                 const groupName = body?.groupName || groupInfo?.groupName || String(groupCode)
                 resetPendingCall()
+                state.desiredMuted = false
                 const pc = ensurePendingCall()
                 pc.callId = body?.callId || null
                 pc.callType = 'group'
@@ -1897,7 +2024,7 @@ function startHookServer() {
                 pc.direction = 'outgoing'
 
                 const groupCodeStrJson = JSON.stringify(String(groupCode))
-                const joinRes = await mainWc.executeJavaScript(
+                const stepARes = await mainWc.executeJavaScript(
                     `(async () => {
                         ${FIND_DI_HELPER_SRC}
                         const nav = __findSingleton(
@@ -1913,67 +2040,152 @@ function startHookServer() {
                         try {
                             await nav.jumpNewAio({ peerUid: groupCodeStr, chatType: 2 }, '');
                         } catch {}
-                        await new Promise((r) => setTimeout(r, 300));
+                        await new Promise((r) => setTimeout(r, 350));
 
                         const isOngoing = Boolean(avInMain?.isGroupInCall?.(groupCodeStr));
-                        if (isOngoing) {
-                            // Prefer clicking the ongoing group call banner/join button when a room is already live.
-                            const candidates = Array.from(document.querySelectorAll('button, [role=button], [class*=av], [class*=call], [class*=voice]'));
-                            for (const el of candidates) {
-                                const txt = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).trim();
-                                if (/点击加入|加入通话|正在语音通话/.test(txt)) {
-                                    el.click();
-                                    await new Promise((r) => setTimeout(r, 350));
-                                    const joinBtn = Array.from(document.querySelectorAll('.q-dialog button, button')).find((b) =>
-                                        /^(加入|加入通话|确定)$/.test((b.innerText || '').trim()),
-                                    );
-                                    if (joinBtn) {
-                                        joinBtn.click();
-                                    }
-                                    return { ok: true, method: 'ongoing_banner_click', isOngoing: true };
-                                }
-                            }
-                        }
+                        const joinRe = /^(立即加入|点击加入|加入通话|加入)$/;
+                        const forbiddenRe = /结束|挂断|关闭|取消|退出/;
+                        const dialogConfirmRe = /^(立即加入|点击加入|加入通话|加入|确定|开始)$/;
+                        const readLabel = (el) =>
+                            ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).replace(/\\s+/g, ' ').trim();
 
-                        for (let i = 0; i < 20; i++) {
-                            const btn = document.querySelector('[aria-label="语音通话"]');
-                            if (btn) {
-                                btn.click();
-                                // Wait for the NTQQ group member selector dialog and confirm with zero invitees so we never ring everyone.
-                                for (let j = 0; j < 20; j++) {
+                        for (let i = 0; i < (isOngoing ? 8 : 2); i++) {
+                            const buttons = Array.from(document.querySelectorAll('button, [role=button], .q-button'));
+                            const joinBtn = buttons.find((el) => {
+                                if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                                const ownText = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                                const ariaText = (el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+                                if (forbiddenRe.test(ownText) || forbiddenRe.test(ariaText)) return false;
+                                return joinRe.test(ownText) || joinRe.test(ariaText);
+                            });
+                            if (joinBtn) {
+                                joinBtn.click();
+                                for (let j = 0; j < 5; j++) {
                                     await new Promise((r) => setTimeout(r, 120));
                                     const dlg = document.querySelector('.q-dialog');
                                     if (dlg) {
-                                        const confirmBtn = Array.from(dlg.querySelectorAll('button')).find(
-                                            (b) => (b.innerText || '').trim() === '确定' && !b.disabled,
-                                        );
+                                        const confirmBtn = Array.from(dlg.querySelectorAll('button, [role=button], .q-button')).find((b) => {
+                                            if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+                                            const txt = readLabel(b);
+                                            return !forbiddenRe.test(txt) && dialogConfirmRe.test(txt);
+                                        });
                                         if (confirmBtn) {
                                             confirmBtn.click();
-                                            return { ok: true, method: isOngoing ? 'header_btn_join_confirm' : 'header_btn_start_confirm', isOngoing };
+                                            return { ok: true, clicked: true, method: 'ongoing_banner_btn_confirm', isOngoing };
                                         }
                                     }
                                 }
-                                return { ok: true, method: 'header_btn_direct', isOngoing };
+                                return { ok: true, clicked: true, method: 'ongoing_banner_btn', isOngoing };
                             }
                             await new Promise((r) => setTimeout(r, 150));
                         }
-                        return { ok: false, error: 'group_voice_btn_not_found' };
+                        return { ok: true, clicked: false, method: null, isOngoing };
                     })()`,
                     true,
                 )
-                if (!joinRes?.ok) {
+                if (!stepARes?.ok) {
                     resetPendingCall()
-                    sendJson(res, 502, { ok: false, error: joinRes?.error || 'group_join_failed' })
+                    sendJson(res, 502, { ok: false, error: stepARes?.error || 'group_join_failed' })
                     return
                 }
-                console.log(`[voice-hook] group join ok group=${groupCode} via ${joinRes.method} ongoing=${joinRes.isOngoing}`)
+
+                let isOngoing = Boolean(stepARes.isOngoing)
+                let usedMethod = stepARes.method || null
+                let avWc = stepARes.clicked ? await waitForAvWindow(2500) : findAvWc()
+
+                if (!avWc) {
+                    const stepBRes = await mainWc.executeJavaScript(
+                        `(async () => {
+                            const forbiddenRe = /结束|挂断|关闭|取消|退出/;
+                            const dialogConfirmRe = /^(立即加入|点击加入|加入通话|加入|确定|开始)$/;
+                            const menuItemRe = /^(立即加入|点击加入|加入通话|发起语音通话|语音通话)$/;
+                            const readLabel = (el) =>
+                                ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).replace(/\\s+/g, ' ').trim();
+
+                            for (let i = 0; i < 20; i++) {
+                                const btn = document.querySelector('[aria-label="语音通话"]');
+                                if (btn) {
+                                    btn.click();
+                                    for (let j = 0; j < 20; j++) {
+                                        await new Promise((r) => setTimeout(r, 120));
+                                        const dlg = document.querySelector('.q-dialog');
+                                        if (dlg) {
+                                            const confirmBtn = Array.from(dlg.querySelectorAll('button, [role=button], .q-button')).find((b) => {
+                                                if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+                                                const txt = readLabel(b);
+                                                return !forbiddenRe.test(txt) && dialogConfirmRe.test(txt);
+                                            });
+                                            if (confirmBtn) {
+                                                confirmBtn.click();
+                                                return { ok: true, method: 'header_btn_dialog_confirm' };
+                                            }
+                                        }
+                                        const menuItems = Array.from(
+                                            document.querySelectorAll(
+                                                'button, [role=button], .q-context-menu-item, .q-pulldown-menu-item, [class*=menu-item]',
+                                            ),
+                                        );
+                                        const menuChoice = menuItems.find((el) => {
+                                            if (el === btn || btn.contains(el) || el.contains(btn)) return false;
+                                            if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                                            const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                                            return !forbiddenRe.test(txt) && menuItemRe.test(txt);
+                                        });
+                                        if (menuChoice) {
+                                            menuChoice.click();
+                                            for (let k = 0; k < 5; k++) {
+                                                await new Promise((r) => setTimeout(r, 120));
+                                                const nextDlg = document.querySelector('.q-dialog');
+                                                if (nextDlg) {
+                                                    const nextConfirm = Array.from(
+                                                        nextDlg.querySelectorAll('button, [role=button], .q-button'),
+                                                    ).find((b) => {
+                                                        if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+                                                        const txt = readLabel(b);
+                                                        return !forbiddenRe.test(txt) && dialogConfirmRe.test(txt);
+                                                    });
+                                                    if (nextConfirm) {
+                                                        nextConfirm.click();
+                                                        return { ok: true, method: 'header_btn_menu_confirm' };
+                                                    }
+                                                }
+                                            }
+                                            return { ok: true, method: 'header_btn_menu_click' };
+                                        }
+                                    }
+                                    return { ok: true, method: 'header_btn_direct' };
+                                }
+                                await new Promise((r) => setTimeout(r, 150));
+                            }
+                            return { ok: false, error: 'group_voice_btn_not_found' };
+                        })()`,
+                        true,
+                    )
+                    if (!stepBRes?.ok) {
+                        resetPendingCall()
+                        sendJson(res, 502, { ok: false, error: stepBRes?.error || 'group_join_failed' })
+                        return
+                    }
+                    usedMethod = usedMethod ? `${usedMethod}->${stepBRes.method}` : stepBRes.method
+                    avWc = await waitForAvWindow(3000)
+                }
+
+                if (!avWc) {
+                    console.log(`[voice-hook] group join failed: AvWindow did not open group=${groupCode} ongoing=${isOngoing} method=${usedMethod}`)
+                    resetPendingCall()
+                    sendJson(res, 502, { ok: false, error: 'group_av_window_not_opened' })
+                    return
+                }
+
+                console.log(`[voice-hook] group join ok group=${groupCode} via ${usedMethod} ongoing=${isOngoing} avWcId=${avWc.id}`)
                 startGroupParticipantPoller(pc.callId, groupCode)
+                ensureAvWindowMicOpen('group_join').catch(() => {})
                 sendJson(res, 200, {
                     ok: true,
-                    method: joinRes.method,
+                    method: usedMethod,
                     groupCode,
                     groupName,
-                    isOngoing: Boolean(joinRes.isOngoing),
+                    isOngoing,
                 })
                 return
             }
@@ -2011,8 +2223,16 @@ function startHookServer() {
             }
 
             if (pathname === '/hook/mute' && method === 'POST') {
-                // PulseAudio sink mute on qq_in is authoritative; keep UI hook non-blocking.
-                sendJson(res, 200, { ok: true, mode: 'pulseaudio_authoritative' })
+                const body = await readJsonBody(req).catch(() => ({}))
+                state.desiredMuted = Boolean(body?.muted)
+                if (!state.desiredMuted) {
+                    ensureAvWindowMicOpen('unmute_api').catch(() => {})
+                }
+                sendJson(res, 200, {
+                    ok: true,
+                    mode: 'pulseaudio_authoritative',
+                    desiredMuted: state.desiredMuted,
+                })
                 return
             }
 
