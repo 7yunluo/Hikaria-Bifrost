@@ -489,6 +489,7 @@ function recordIpcEvent(direction, channel, meta, args) {
     try {
         inspectAvWindowPreload(direction, channel, args)
         inspectCallIpc(direction, channel, meta, args)
+        inspectAuthHints(channel, args)
         if (!shouldRecord(channel, args)) {
             return
         }
@@ -503,7 +504,6 @@ function recordIpcEvent(direction, channel, meta, args) {
         if (state.ipcEvents.length > MAX_IPC_EVENTS) {
             state.ipcEvents.shift()
         }
-        inspectAuthHints(entry.channel, args)
     } catch {}
 }
 
@@ -801,26 +801,64 @@ function inspectCallIpc(direction, channel, meta, args) {
     }
 }
 
+function isAuthRelatedArgs(channel, args) {
+    const ch = String(channel || '')
+    if (/login|qr|auth/i.test(ch)) {
+        return true
+    }
+    const body = args?.[1]
+    if (!body || typeof body !== 'object') {
+        return false
+    }
+    if (Array.isArray(body)) {
+        for (const item of body) {
+            const cmd = item && typeof item === 'object' ? String(item.cmdName || '') : ''
+            if (/onQRCodeGetPicture|LoginListener|LoginService|QRCode/i.test(cmd)) {
+                return true
+            }
+        }
+        return false
+    }
+    const cmd = String(body.cmdName || '')
+    if (/onQRCodeGetPicture|LoginListener|LoginService|QRCode/i.test(cmd)) {
+        return true
+    }
+    return false
+}
+
 function inspectAuthHints(channel, args) {
     try {
+        const authRelated = isAuthRelatedArgs(channel, args)
+        if (!authRelated && state.selfUin && state.selfUid) {
+            return
+        }
         const serialized = JSON.stringify(args)
         if (!serialized) {
             return
         }
-        if (channel.includes('onQRCodeGetPicture') || serialized.includes('onQRCodeGetPicture')) {
-            const match = serialized.match(/data:image\/png;base64,([A-Za-z0-9+/=]+)/)
-            if (match) {
+        if (
+            authRelated ||
+            String(channel || '').includes('onQRCodeGetPicture') ||
+            serialized.includes('onQRCodeGetPicture') ||
+            serialized.includes('pngBase64QrcodeData')
+        ) {
+            const match = serialized.match(/data:image\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/=]+)/)
+            if (match && match[1].length >= 100) {
                 state.qrBase64 = match[1]
                 pushEvent('auth:state', { loggedIn: false, qrBase64: state.qrBase64 })
             }
         }
-        const uinMatch = serialized.match(/"(?:uin|selfUin|loginUin)"\s*:\s*"?(\d{5,12})"?/)
-        if (uinMatch && !state.selfUin) {
-            state.selfUin = Number(uinMatch[1])
+        if (!state.selfUin) {
+            const uinMatch = serialized.match(/"(?:uin|selfUin|loginUin)"\s*:\s*"?(\d{5,12})"?/)
+            if (uinMatch) {
+                state.selfUin = Number(uinMatch[1])
+            }
         }
-        const uidMatch = serialized.match(/"(?:uid|selfUid)"\s*:\s*"(u_[A-Za-z0-9_-]+)"/)
-        if (uidMatch && !state.selfUid) {
-            state.selfUid = uidMatch[1]
+        if (!state.selfUid) {
+            const uidMatch = serialized.match(/"(?:uid|selfUid)"\s*:\s*"(u_[A-Za-z0-9_-]+)"/)
+            if (uidMatch) {
+                state.selfUid = uidMatch[1]
+            }
         }
     } catch {}
 }
@@ -865,6 +903,19 @@ function pushEvent(type, data) {
     }
 }
 
+function isLoginUrl(url) {
+    if (!url || url.startsWith('devtools://')) {
+        return false
+    }
+    return (
+        url.includes('login.html') ||
+        url.includes('newLogin.html') ||
+        url.includes('#/login') ||
+        url.includes('/login') ||
+        url.includes('renderer/index.html#/login')
+    )
+}
+
 function updateLoggedInFromUrls() {
     let sawMain = false
     let sawLogin = false
@@ -876,7 +927,7 @@ function updateLoggedInFromUrls() {
             const url = wc.getURL() || ''
             if (url.includes('#/main/') || url.includes('renderer/index.html#/main')) {
                 sawMain = true
-            } else if (url.includes('login.html') || url.includes('newLogin.html')) {
+            } else if (isLoginUrl(url)) {
                 sawLogin = true
             }
             if (url.includes('/av') || url.includes('#/av')) {
@@ -927,18 +978,136 @@ function findMainWc() {
 }
 
 function findLoginWc() {
+    let fallbackRendererWc = null
     for (const wc of state.webContentsMap.values()) {
         try {
             if (wc.isDestroyed()) {
                 continue
             }
             const url = wc.getURL() || ''
-            if (url.includes('login.html') || url.includes('newLogin.html')) {
+            if (isLoginUrl(url)) {
                 return wc
+            }
+            if (
+                !fallbackRendererWc &&
+                url.includes('renderer/index.html') &&
+                !url.includes('#/main/') &&
+                !url.includes('#/av') &&
+                !url.includes('/av')
+            ) {
+                fallbackRendererWc = wc
             }
         } catch {}
     }
-    return null
+    return fallbackRendererWc
+}
+
+async function readQrFromLoginDom(loginWc) {
+    try {
+        const b64 = await loginWc.executeJavaScript(
+            `(() => {
+                const imgs = Array.from(document.querySelectorAll('img'));
+                for (const img of imgs) {
+                    const src = img.getAttribute('src') || img.src || '';
+                    const m = src.match(/^data:image\\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/=]{120,})$/);
+                    if (!m) continue;
+                    const rect = img.getBoundingClientRect();
+                    if (rect.width >= 80 && rect.height >= 80) {
+                        return m[1];
+                    }
+                }
+                const canvases = Array.from(document.querySelectorAll('canvas'));
+                for (const canvas of canvases) {
+                    const rect = canvas.getBoundingClientRect();
+                    if (rect.width >= 100 && rect.height >= 100 && Math.abs(rect.width - rect.height) <= 24) {
+                        try {
+                            const dataUrl = canvas.toDataURL('image/png');
+                            const m = dataUrl.match(/^data:image\\/png;base64,([A-Za-z0-9+/=]{120,})$/);
+                            if (m) return m[1];
+                        } catch {}
+                    }
+                }
+                return null;
+            })()`,
+            true,
+        )
+        return typeof b64 === 'string' && b64.length >= 120 ? b64 : null
+    } catch {
+        return null
+    }
+}
+
+async function triggerLoginQrRefresh(loginWc, forceRefresh) {
+    const peerId = loginWc.id
+    await loginWc
+        .executeJavaScript(
+            `(() => {
+                const results = [];
+                const force = ${Boolean(forceRefresh)};
+                // 1. If NTQQ is showing expired QR or quick-login screen, click switch/refresh button
+                try {
+                    const clickables = Array.from(document.querySelectorAll('button, [role="button"], a, span, div'));
+                    const matchText = (el, re) => {
+                        const txt = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).replace(/\\s+/g, ' ').trim();
+                        return txt.length > 0 && txt.length <= 24 && re.test(txt);
+                    };
+                    const refreshBtn = clickables.find((el) => {
+                        const rect = el.getBoundingClientRect();
+                        return rect.width > 12 && rect.height > 12 && matchText(el, /刷新二维码|二维码已失效|点击刷新/);
+                    });
+                    if (refreshBtn) {
+                        refreshBtn.click();
+                        results.push('clicked_refresh');
+                    } else if (!force) {
+                        const qrTabBtn = clickables.find((el) => {
+                            const rect = el.getBoundingClientRect();
+                            return rect.width > 12 && rect.height > 12 && matchText(el, /扫码登录|二维码登录/);
+                        });
+                        if (qrTabBtn) {
+                            qrTabBtn.click();
+                            results.push('clicked_qr_tab');
+                        }
+                    } else {
+                        const qrTabBtn = clickables.find((el) => {
+                            const rect = el.getBoundingClientRect();
+                            return rect.width > 12 && rect.height > 12 && matchText(el, /扫码登录|二维码登录|刷新/);
+                        });
+                        if (qrTabBtn) {
+                            qrTabBtn.click();
+                            results.push('clicked_qr_or_refresh');
+                        }
+                    }
+                } catch {}
+                // 2. Try NTQQ DI container login service if available
+                try {
+                    ${FIND_DI_HELPER_SRC}
+                    const loginSvc = __findSingleton((c) => typeof c.getQRCodePicture === 'function');
+                    if (loginSvc) {
+                        loginSvc.getQRCodePicture();
+                        results.push('di_getQRCodePicture');
+                    }
+                } catch {}
+                // 3. Fallback to window.ipcRenderer if exposed
+                try {
+                    if (window.ipcRenderer && typeof window.ipcRenderer.send === 'function') {
+                        window.ipcRenderer.send('RM_IPCFROM_RENDERER${peerId}', {
+                            type: 'request',
+                            callbackId: 'voice-qr-' + Date.now(),
+                            eventName: 'ntApi',
+                            peerId: ${peerId},
+                        }, {
+                            cmdName: 'nodeIKernelLoginService/getQRCodePicture',
+                            cmdType: 'invoke',
+                            payload: [],
+                        });
+                        results.push('ipcRenderer_send');
+                    }
+                } catch {}
+                return results;
+            })()`,
+            true,
+        )
+        .catch(() => [])
 }
 
 function findAvWc() {
@@ -1738,42 +1907,69 @@ function startHookServer() {
             }
 
             if (pathname === '/hook/qr' && method === 'GET') {
+                updateLoggedInFromUrls()
                 if (state.loggedIn) {
                     sendJson(res, 200, { ok: true, loggedIn: true })
                     return
                 }
+                const forceRefresh =
+                    parsedUrl.searchParams.get('refresh') === '1' ||
+                    parsedUrl.searchParams.get('refresh') === 'true'
+                const previousQr = state.qrBase64
+                if (forceRefresh) {
+                    state.qrBase64 = null
+                }
                 if (!state.qrBase64) {
                     const loginWc = findLoginWc()
-                    if (loginWc) {
-                        const peerId = loginWc.id
-                        await loginWc
-                            .executeJavaScript(
-                                `(() => {
-                                    if (!window.ipcRenderer) return false;
-                                    window.ipcRenderer.send('RM_IPCFROM_RENDERER${peerId}', {
-                                        type: 'request',
-                                        callbackId: 'voice-qr-' + Date.now(),
-                                        eventName: 'ntApi',
-                                        peerId: ${peerId},
-                                    }, {
-                                        cmdName: 'nodeIKernelLoginService/getQRCodePicture',
-                                        cmdType: 'invoke',
-                                        payload: [],
-                                    });
-                                    return true;
-                                })()`,
-                                true,
-                            )
-                            .catch(() => {})
-                        for (let i = 0; i < 10 && !state.qrBase64; i++) {
-                            await new Promise((r) => setTimeout(r, 200))
+                    if (!loginWc) {
+                        sendJson(res, 503, {
+                            ok: false,
+                            loggedIn: false,
+                            error: 'login_window_not_found',
+                        })
+                        return
+                    }
+                    if (!forceRefresh) {
+                        const existingDomQr = await readQrFromLoginDom(loginWc)
+                        if (existingDomQr) {
+                            state.qrBase64 = existingDomQr
                         }
+                    }
+                    if (!state.qrBase64) {
+                        await triggerLoginQrRefresh(loginWc, forceRefresh)
+                        for (let i = 0; i < 15 && !state.qrBase64 && !state.loggedIn; i++) {
+                            await new Promise((r) => setTimeout(r, 200))
+                            updateLoggedInFromUrls()
+                            if (state.loggedIn || state.qrBase64) {
+                                break
+                            }
+                            if (i % 2 === 1) {
+                                const domQr = await readQrFromLoginDom(loginWc)
+                                if (domQr && (!forceRefresh || domQr !== previousQr || i >= 9)) {
+                                    state.qrBase64 = domQr
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if (state.loggedIn) {
+                        sendJson(res, 200, { ok: true, loggedIn: true })
+                        return
+                    }
+                    if (!state.qrBase64) {
+                        sendJson(res, 503, {
+                            ok: false,
+                            loggedIn: false,
+                            error: 'qr_not_ready',
+                            loginUrl: loginWc.getURL() || undefined,
+                        })
+                        return
                     }
                 }
                 sendJson(res, 200, {
                     ok: true,
                     loggedIn: state.loggedIn,
-                    qrBase64: state.qrBase64 || undefined,
+                    qrBase64: state.qrBase64,
                 })
                 return
             }

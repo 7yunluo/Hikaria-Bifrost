@@ -35,8 +35,13 @@ export default function registerVoiceHandlers(_io: Server, socket: Socket): void
         ack?.(res)
     })
 
-    socket.on('voice:getLoginQr', async (ack?: AckFn) => {
-        const res = await client.getLoginQr()
+    socket.on('voice:getLoginQr', async (payloadOrAck?: unknown, maybeAck?: AckFn) => {
+        const ack = typeof payloadOrAck === 'function' ? (payloadOrAck as AckFn) : maybeAck
+        const refresh =
+            typeof payloadOrAck === 'object' && payloadOrAck !== null
+                ? Boolean((payloadOrAck as { refresh?: unknown }).refresh)
+                : false
+        const res = await client.getLoginQr(refresh)
         ack?.(res)
     })
 

@@ -634,23 +634,44 @@ async function requestHandler(req, res) {
                 sendJson(res, 200, { ok: true, loggedIn: true })
                 return
             }
-            const hookRes = await callHook('GET', '/hook/qr')
+            const refresh =
+                parsedUrl.searchParams.get('refresh') === '1' ||
+                parsedUrl.searchParams.get('refresh') === 'true'
+            if (refresh) {
+                sm.updateAuth({ loggedIn: false, qrBase64: null })
+            }
+            const hookPath = refresh ? '/hook/qr?refresh=1' : '/hook/qr'
+            const hookRes = await callHook('GET', hookPath, undefined, 7000)
             if (!hookRes.ok) {
                 sendJson(res, hookRes.status, {
                     ok: false,
                     loggedIn: false,
-                    qrBase64: sm.qrBase64 || undefined,
+                    qrBase64: refresh ? undefined : sm.qrBase64 || undefined,
                     error: hookRes.data?.error || 'qr_unavailable',
                 })
                 return
             }
+            if (hookRes.data?.loggedIn) {
+                sm.updateAuth({ loggedIn: true, qrBase64: null })
+                sendJson(res, 200, { ok: true, loggedIn: true })
+                return
+            }
+            const qrBase64 = hookRes.data?.qrBase64 || (refresh ? undefined : sm.qrBase64 || undefined)
             if (hookRes.data?.qrBase64) {
                 sm.updateAuth({ loggedIn: false, qrBase64: hookRes.data.qrBase64 })
             }
+            if (!qrBase64) {
+                sendJson(res, 503, {
+                    ok: false,
+                    loggedIn: false,
+                    error: hookRes.data?.error || 'qr_unavailable',
+                })
+                return
+            }
             sendJson(res, 200, {
                 ok: true,
-                loggedIn: Boolean(hookRes.data?.loggedIn),
-                qrBase64: hookRes.data?.qrBase64 || sm.qrBase64 || undefined,
+                loggedIn: false,
+                qrBase64,
             })
             return
         }
