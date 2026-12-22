@@ -203,28 +203,44 @@ export class VoiceSidecarClient {
         return { ok: true, iceServers: list }
     }
 
-    async getLoginQr(): Promise<VoiceAckResult> {
+    async getLoginQr(refresh = false): Promise<VoiceAckResult> {
         if (!this.enabled) {
             return { ok: false, error: 'voice_disabled' }
         }
-        const res = await this.httpRequest('GET', '/auth/qr', undefined, 8_000)
+        if (refresh) {
+            this.qrBase64 = null
+        }
+        const path = refresh ? '/auth/qr?refresh=1' : '/auth/qr'
+        const res = await this.httpRequest('GET', path, undefined, 9_000)
         if (!res.ok) {
             return {
                 ok: false,
                 loggedIn: false,
-                qrBase64: this.qrBase64 || undefined,
+                qrBase64: refresh ? undefined : this.qrBase64 || undefined,
                 error: String(res.data?.error || 'qr_unavailable'),
             }
         }
         const loggedIn = Boolean(res.data?.loggedIn)
-        const qrBase64 = typeof res.data?.qrBase64 === 'string' ? res.data.qrBase64 : this.qrBase64 || undefined
+        const qrBase64 =
+            typeof res.data?.qrBase64 === 'string'
+                ? res.data.qrBase64
+                : refresh
+                  ? undefined
+                  : this.qrBase64 || undefined
         if (loggedIn) {
             this.ntqqLoggedIn = true
             this.qrBase64 = null
-        } else if (qrBase64) {
-            this.qrBase64 = qrBase64
+            return { ok: true, loggedIn: true }
         }
-        return { ok: true, loggedIn, qrBase64 }
+        if (qrBase64) {
+            this.qrBase64 = qrBase64
+            return { ok: true, loggedIn: false, qrBase64 }
+        }
+        return {
+            ok: false,
+            loggedIn: false,
+            error: String(res.data?.error || 'qr_unavailable'),
+        }
     }
 
     async dial(socketId: string, peerUin: number, mode: 'audio' = 'audio'): Promise<VoiceAckResult> {
