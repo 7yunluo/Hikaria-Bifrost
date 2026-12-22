@@ -1944,11 +1944,28 @@ const adapter = {
             if (cached && Date.now() - cached.timestamp < MEMBER_CACHE_TTL) {
                 return cached.info
             }
+            const inMemory = bot?.gml instanceof Map ? bot.gml.get(group)?.get(member) : undefined
+            if (inMemory && (inMemory.card || inMemory.nickname)) {
+                memberInfoCache.set(cacheKey, { info: inMemory, timestamp: Date.now() })
+                return inMemory
+            }
         }
-        const data = (await bot.getGroupMemberList(group, noCache)).data
-        if (!data) return
-        const info = data.get(member)
-        if (info) {
+        let info: MemberInfo | undefined
+        try {
+            const data = (await bot.getGroupMemberList(group, noCache))?.data
+            info = data?.get(member)
+        } catch {
+            // 群成员列表拉取失败时继续回退单成员查询
+        }
+        if (!info || (!info.card && !info.nickname)) {
+            try {
+                const single = (await bot.getGroupMemberInfo(group, member, noCache))?.data
+                if (single) info = single
+            } catch {
+                // 单成员查询失败时保留已有结果
+            }
+        }
+        if (info && (info.card || info.nickname)) {
             memberInfoCache.set(cacheKey, { info, timestamp: Date.now() })
         }
         return info
@@ -2943,6 +2960,7 @@ const adapter = {
 
     getBkn: () => bot.bkn,
     getUin: () => bot.uin,
+    getNickname: () => bot?.nickname || '',
     getGroupFileMeta: async (gin: number, fid: string, resolve) => {
         try {
             const res = await bot.acquireGfs(gin).download(fid)

@@ -1888,31 +1888,38 @@ const adapter: typeof oicqAdapter = {
                 return cached.info
             }
         }
-        const data = await bot.getGroupMemberInfo(group, member, noCache)
-        const m = data.member
-        const info = {
-            group_id: m.group_id,
-            user_id: m.user_id,
-            nickname: m.nickname,
-            card: m.card,
-            sex: m.sex as Gender,
-            age: 0,
-            area: '',
-            join_time: m.join_time,
-            last_sent_time: m.last_sent_time,
-            level: m.level,
-            role: m.role as GroupRole,
-            unfriendly: false,
-            title: m.title,
-            title_expire_time: 0,
-            card_changeable: true,
-            shutup_time: m.shut_up_end_time || 0,
-            rank: '',
-            update_time: 0,
-            subid: 0,
+        try {
+            const data = await bot.getGroupMemberInfo(group, member, noCache)
+            const m = data?.member
+            if (!m) return undefined
+            const info = {
+                group_id: m.group_id,
+                user_id: m.user_id,
+                nickname: m.nickname,
+                card: m.card,
+                sex: m.sex as Gender,
+                age: 0,
+                area: '',
+                join_time: m.join_time,
+                last_sent_time: m.last_sent_time,
+                level: m.level,
+                role: m.role as GroupRole,
+                unfriendly: false,
+                title: m.title,
+                title_expire_time: 0,
+                card_changeable: true,
+                shutup_time: m.shut_up_end_time || 0,
+                rank: '',
+                update_time: 0,
+                subid: 0,
+            }
+            if (info.card || info.nickname) {
+                memberInfoCache.set(cacheKey, { info, timestamp: Date.now() })
+            }
+            return info
+        } catch {
+            return undefined
         }
-        memberInfoCache.set(cacheKey, { info, timestamp: Date.now() })
-        return info
     },
     async getGroupMemberInfo(group: number, member: number, noCache: boolean, resolve) {
         resolve(await adapter._getGroupMemberInfo(group, member, noCache))
@@ -2403,6 +2410,7 @@ const adapter: typeof oicqAdapter = {
         return storage.updateMessage(roomId, messageId, message)
     },
     getUin: () => uin,
+    getNickname: () => nickname || bot?.nickname || '',
     getBkn: () => bkn,
     async renewMessageURL(roomId: number, messageId: string | number, URL) {
         clients.renewMessageURL(messageId, URL)
