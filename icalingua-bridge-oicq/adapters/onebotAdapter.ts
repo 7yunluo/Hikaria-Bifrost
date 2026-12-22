@@ -1379,18 +1379,25 @@ const adapter: typeof oicqAdapter = {
                 return cached.info
             }
         }
-        const data = await bot.getGroupMemberInfo(group, member, noCache)
-        const info = {
-            ...data,
-            rank: '',
-            shutup_time: 0,
-            update_time: 0,
-            sex: data.sex as Gender,
-            level: Number(data.level),
-            role: data.role as GroupRole,
+        try {
+            const data = await bot.getGroupMemberInfo(group, member, noCache)
+            if (!data) return undefined
+            const info = {
+                ...data,
+                rank: '',
+                shutup_time: 0,
+                update_time: 0,
+                sex: data.sex as Gender,
+                level: Number(data.level),
+                role: data.role as GroupRole,
+            }
+            if (info.card || info.nickname) {
+                memberInfoCache.set(cacheKey, { info, timestamp: Date.now() })
+            }
+            return info
+        } catch {
+            return undefined
         }
-        memberInfoCache.set(cacheKey, { info, timestamp: Date.now() })
-        return info
     },
     async getGroupMemberInfo(group: number, member: number, noCache: boolean, resolve) {
         resolve(await adapter._getGroupMemberInfo(group, member, noCache))
@@ -2208,6 +2215,7 @@ const adapter: typeof oicqAdapter = {
 
     // 本地动作
     getUin: () => uin,
+    getNickname: () => nickname || '',
     async renewMessageURL(roomId: number, messageId: string | number, URL) {
         clients.renewMessageURL(messageId, URL)
     },

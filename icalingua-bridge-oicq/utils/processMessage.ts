@@ -11,8 +11,11 @@ import formatDate from './formatDate'
 import { ImgPttElemPlus, MessageElemPlus } from '../types/MessageElemPlus'
 import sleep from './sleep'
 import { encodeIcalinguaAt } from './icalinguaAt'
+import { isPlaceholderAtText, resolveAtDisplayText } from './mentionDisplay'
 import { decodeNTVideoMsgInfoMeta } from './ntVideoUpload'
 import { normalizeImageSummary } from './oicqProtocolPatches'
+
+export { isPlaceholderAtText, resolveAtDisplayText }
 
 type LastMessageLike = {
     content?: string
@@ -176,13 +179,7 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                             lastReply = true
                             break
                         }
-                        if (!m.data.text && (m.data.qq == 0 || m.data.qq == 'all')) {
-                            m.data.text = '@全体成员'
-                        } else if (!m.data.text) {
-                            const info = await adapter._getGroupMemberInfo(Math.abs(roomId), m.data.qq as any, false)
-                            m.data.text = '@' + (info?.card || info?.nickname || String(m.data.qq))
-                        }
-                        if (!m.data.text || m.data.text === '@') m.data.text = `@${String(m.data.qq)}`
+                        m.data.text = await resolveAtDisplayText(m.data.text, m.data.qq, roomId, adapter)
                     // noinspection FallThroughInSwitchStatementJS 确信
                     case 'text':
                         // PCQQ 发送的消息的换行符是 \r，统一转成 \n

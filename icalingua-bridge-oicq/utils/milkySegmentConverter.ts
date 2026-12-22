@@ -6,6 +6,7 @@ import { IncomingSegment, OutgoingSegment } from '@saltify/milky-types'
 import type { MessageElem } from 'oicq-icalingua-plus-plus'
 import { MessageElemPlus } from '../types/MessageElemPlus'
 import { buildMilkyForwardJson } from './forwardMessageMeta'
+import { pickUsableAtName } from './mentionDisplay'
 import { normalizeImageSummary } from './oicqProtocolPatches'
 
 type MilkyReplySegmentData = {
@@ -38,14 +39,18 @@ export function milkyToOicqSegment(segment: IncomingSegment): MessageElem {
                 data: { text: segment.data.text },
             }
 
-        case 'mention':
+        case 'mention': {
+            const userId = Number(segment.data.user_id)
+            const rawName = 'name' in segment.data ? segment.data.name : undefined
+            const usableName = pickUsableAtName(rawName, userId)
             return {
                 type: 'at',
                 data: {
-                    qq: Number(segment.data.user_id),
-                    text: 'name' in segment.data && segment.data.name ? '@' + segment.data.name : undefined,
+                    qq: userId,
+                    text: usableName ? '@' + usableName : undefined,
                 },
             }
+        }
 
         case 'mention_all':
             return {
