@@ -1006,25 +1006,40 @@ async function readQrFromLoginDom(loginWc) {
     try {
         const b64 = await loginWc.executeJavaScript(
             `(() => {
-                const imgs = Array.from(document.querySelectorAll('img'));
-                for (const img of imgs) {
-                    const src = img.getAttribute('src') || img.src || '';
-                    const m = src.match(/^data:image\\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/=]{120,})$/);
-                    if (!m) continue;
-                    const rect = img.getBoundingClientRect();
-                    if (rect.width >= 80 && rect.height >= 80) {
-                        return m[1];
+                const collectAll = (root, out = []) => {
+                    if (!root) return out;
+                    const nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
+                    for (const el of nodes) {
+                        out.push(el);
+                        if (el.shadowRoot) collectAll(el.shadowRoot, out);
                     }
-                }
-                const canvases = Array.from(document.querySelectorAll('canvas'));
-                for (const canvas of canvases) {
-                    const rect = canvas.getBoundingClientRect();
-                    if (rect.width >= 100 && rect.height >= 100 && Math.abs(rect.width - rect.height) <= 24) {
-                        try {
-                            const dataUrl = canvas.toDataURL('image/png');
-                            const m = dataUrl.match(/^data:image\\/png;base64,([A-Za-z0-9+/=]{120,})$/);
-                            if (m) return m[1];
-                        } catch {}
+                    return out;
+                };
+                const all = collectAll(document);
+                const isAvatar = (el) => {
+                    const meta = ((el.className || '') + ' ' + (el.getAttribute('alt') || '') + ' ' + (el.id || '')).toLowerCase();
+                    return meta.includes('avatar');
+                };
+                for (const el of all) {
+                    if (el.tagName === 'IMG') {
+                        if (isAvatar(el)) continue;
+                        const src = el.getAttribute('src') || el.src || '';
+                        const m = src.match(/^data:image\\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/=]{120,})$/);
+                        if (!m) continue;
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width >= 90 && rect.height >= 90 && Math.abs(rect.width - rect.height) <= 24) {
+                            return m[1];
+                        }
+                    } else if (el.tagName === 'CANVAS') {
+                        if (isAvatar(el)) continue;
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width >= 90 && rect.height >= 90 && Math.abs(rect.width - rect.height) <= 24) {
+                            try {
+                                const dataUrl = el.toDataURL('image/png');
+                                const m = dataUrl.match(/^data:image\\/png;base64,([A-Za-z0-9+/=]{120,})$/);
+                                if (m) return m[1];
+                            } catch {}
+                        }
                     }
                 }
                 return null;
@@ -1032,62 +1047,120 @@ async function readQrFromLoginDom(loginWc) {
             true,
         )
         return typeof b64 === 'string' && b64.length >= 120 ? b64 : null
-    } catch {
+    } catch (err) {
+        console.error('[voice-hook] readQrFromLoginDom error:', err?.message || err)
         return null
     }
 }
 
 async function triggerLoginQrRefresh(loginWc, forceRefresh) {
     const peerId = loginWc.id
-    await loginWc
-        .executeJavaScript(
-            `(() => {
+    try {
+        const res = await loginWc.executeJavaScript(
+            `(async () => {
+                const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
                 const results = [];
                 const force = ${Boolean(forceRefresh)};
-                // 1. If NTQQ is showing expired QR or quick-login screen, click switch/refresh button
-                try {
-                    const clickables = Array.from(document.querySelectorAll('button, [role="button"], a, span, div'));
-                    const matchText = (el, re) => {
-                        const txt = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).replace(/\\s+/g, ' ').trim();
-                        return txt.length > 0 && txt.length <= 24 && re.test(txt);
-                    };
-                    const refreshBtn = clickables.find((el) => {
+                ${FIND_DI_HELPER_SRC}
+
+                const collectAll = (root, out = []) => {
+                    if (!root) return out;
+                    const nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
+                    for (const el of nodes) {
+                        out.push(el);
+                        if (el.shadowRoot) collectAll(el.shadowRoot, out);
+                    }
+                    return out;
+                };
+
+                const findByText = (re) => {
+                    const els = collectAll(document);
+                    let best = null;
+                    let bestArea = Infinity;
+                    for (const el of els) {
                         const rect = el.getBoundingClientRect();
-                        return rect.width > 12 && rect.height > 12 && matchText(el, /刷新二维码|二维码已失效|点击刷新/);
-                    });
-                    if (refreshBtn) {
-                        refreshBtn.click();
-                        results.push('clicked_refresh');
-                    } else if (!force) {
-                        const qrTabBtn = clickables.find((el) => {
-                            const rect = el.getBoundingClientRect();
-                            return rect.width > 12 && rect.height > 12 && matchText(el, /扫码登录|二维码登录/);
-                        });
-                        if (qrTabBtn) {
-                            qrTabBtn.click();
-                            results.push('clicked_qr_tab');
-                        }
-                    } else {
-                        const qrTabBtn = clickables.find((el) => {
-                            const rect = el.getBoundingClientRect();
-                            return rect.width > 12 && rect.height > 12 && matchText(el, /扫码登录|二维码登录|刷新/);
-                        });
-                        if (qrTabBtn) {
-                            qrTabBtn.click();
-                            results.push('clicked_qr_or_refresh');
+                        if (rect.width < 10 || rect.height < 10) continue;
+                        const style = window.getComputedStyle(el);
+                        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+                        const aria = (el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+                        const inner = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                        const matched =
+                            (aria && aria.length <= 24 && re.test(aria)) ||
+                            (inner && inner.length <= 24 && re.test(inner));
+                        if (!matched) continue;
+                        const area = rect.width * rect.height;
+                        if (area < bestArea) {
+                            best = el;
+                            bestArea = area;
                         }
                     }
-                } catch {}
-                // 2. Try NTQQ DI container login service if available
+                    return best;
+                };
+
+                const clickEl = (el) => {
+                    if (!el) return;
+                    const target = el.closest('button, a, [role="button"], .q-button') || el;
+                    target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+                    target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+                    target.click();
+                };
+
+                // 1. Dismiss any blocking offline/alert dialog (e.g. "下线通知" -> "确定")
                 try {
-                    ${FIND_DI_HELPER_SRC}
+                    const confirmBtn = findByText(/^(确定|我知道了|知道了)$/);
+                    if (confirmBtn) {
+                        clickEl(confirmBtn);
+                        results.push('clicked_confirm_dialog:' + confirmBtn.tagName);
+                        await sleep(350);
+                    }
+                } catch (e) {
+                    results.push('confirm_err:' + String(e));
+                }
+
+                // 2. Switch from quick-login ("其他登录方式") or password screen ("扫码登录") to QR view, or refresh expired QR
+                try {
+                    const refreshBtn = findByText(/刷新二维码|二维码已失效|点击刷新|重新获取/);
+                    if (refreshBtn) {
+                        clickEl(refreshBtn);
+                        results.push('clicked_refresh:' + refreshBtn.tagName);
+                        await sleep(250);
+                    } else {
+                        const otherBtn = findByText(/^(其他登录方式|使用其他方式登录|切换账号)$/);
+                        if (otherBtn) {
+                            clickEl(otherBtn);
+                            results.push('clicked_other_login:' + otherBtn.tagName);
+                            await sleep(450);
+                        }
+                        const qrTabBtn = findByText(/^(扫码登录|二维码登录|扫码)$/);
+                        if (qrTabBtn) {
+                            clickEl(qrTabBtn);
+                            results.push('clicked_qr_tab:' + qrTabBtn.tagName);
+                            await sleep(300);
+                        } else if (force) {
+                            const forceRefreshBtn = findByText(/刷新/);
+                            if (forceRefreshBtn) {
+                                clickEl(forceRefreshBtn);
+                                results.push('clicked_force_refresh:' + forceRefreshBtn.tagName);
+                                await sleep(200);
+                            }
+                        }
+                    }
+                } catch (e) {
+                    results.push('nav_err:' + String(e));
+                }
+
+                // 3. Try NTQQ DI container login service if available
+                try {
                     const loginSvc = __findSingleton((c) => typeof c.getQRCodePicture === 'function');
                     if (loginSvc) {
                         loginSvc.getQRCodePicture();
                         results.push('di_getQRCodePicture');
                     }
-                } catch {}
-                // 3. Fallback to window.ipcRenderer if exposed
+                } catch (e) {
+                    results.push('di_err:' + String(e));
+                }
+
+                // 4. Fallback to window.ipcRenderer if exposed
                 try {
                     if (window.ipcRenderer && typeof window.ipcRenderer.send === 'function') {
                         window.ipcRenderer.send('RM_IPCFROM_RENDERER${peerId}', {
@@ -1103,11 +1176,18 @@ async function triggerLoginQrRefresh(loginWc, forceRefresh) {
                         results.push('ipcRenderer_send');
                     }
                 } catch {}
-                return results;
+
+                const visibleText = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 160);
+                return { results, visibleText };
             })()`,
             true,
         )
-        .catch(() => [])
+        console.log('[voice-hook] triggerLoginQrRefresh:', JSON.stringify(res))
+        return res
+    } catch (err) {
+        console.error('[voice-hook] triggerLoginQrRefresh error:', err?.message || err)
+        return { results: [], error: err?.message || String(err) }
+    }
 }
 
 function findAvWc() {
