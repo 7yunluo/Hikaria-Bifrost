@@ -298,11 +298,12 @@ input:focus {
 }
 
 .qr-box img {
-    width: 220px;
-    height: 220px;
-    border-radius: 10px;
+    width: 268px;
+    height: 268px;
+    border-radius: 12px;
     background: #fff;
-    padding: 8px;
+    padding: 14px;
+    image-rendering: pixelated;
 }
 
 .muted {

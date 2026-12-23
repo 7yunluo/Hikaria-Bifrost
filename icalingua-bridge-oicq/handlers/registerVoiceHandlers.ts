@@ -45,6 +45,12 @@ export default function registerVoiceHandlers(_io: Server, socket: Socket): void
         ack?.(res)
     })
 
+    socket.on('voice:relogin', async (payloadOrAck?: unknown, maybeAck?: AckFn) => {
+        const ack = typeof payloadOrAck === 'function' ? (payloadOrAck as AckFn) : maybeAck
+        const res = await client.relogin()
+        ack?.(res)
+    })
+
     socket.on('voice:dial', async (payload: VoiceDialRequest, ack?: AckFn) => {
         const peerUin = Number(payload?.peerUin)
         const mode = payload?.mode === 'audio' ? 'audio' : 'audio'

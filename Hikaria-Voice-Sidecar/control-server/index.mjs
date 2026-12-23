@@ -676,6 +676,36 @@ async function requestHandler(req, res) {
             return
         }
 
+        if (pathname === '/auth/relogin' && method === 'POST') {
+            if (sm.state !== 'idle') {
+                sendJson(res, 409, { ok: false, error: 'call_busy', state: sm.state })
+                return
+            }
+            const hookRes = await callHook('POST', '/hook/relogin', {}, 12_000)
+            if (!hookRes.ok || hookRes.data?.ok === false) {
+                sendJson(res, hookRes.status >= 400 ? hookRes.status : 502, {
+                    ok: false,
+                    error: hookRes.data?.error || 'relogin_failed',
+                })
+                return
+            }
+            const qrBase64 = typeof hookRes.data?.qrBase64 === 'string' ? hookRes.data.qrBase64 : undefined
+            const restarting = Boolean(hookRes.data?.restarting)
+            sm.updateAuth({
+                loggedIn: false,
+                selfUin: null,
+                selfUid: null,
+                qrBase64: qrBase64 || null,
+            })
+            sendJson(res, 200, {
+                ok: true,
+                loggedIn: false,
+                qrBase64,
+                restarting,
+            })
+            return
+        }
+
         if (pathname === '/call/dial' && method === 'POST') {
             const body = await readJsonBody(req)
             const peerUin = Number(body?.peerUin)
