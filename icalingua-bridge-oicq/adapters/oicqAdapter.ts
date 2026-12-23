@@ -108,6 +108,7 @@ import { uploadGroupFileReliable, uploadPrivateFileReliable } from '../utils/gfs
 import { NTVideoSceneUnavailableError, uploadNTVideo } from '../utils/ntVideoUpload'
 import { cleanProfileText } from '../utils/cleanProfileText'
 import { inferNotifyMode, normalizeNotifyMode, notifyModeToPriority, priorityToNotifyMode } from '../utils/notifyMode'
+import { createQQNotificationSettingsSync, type QQNotificationSyncResult } from '../utils/qqNotificationSync'
 import { encodeAudioBufferToSilk } from '../utils/silkEncode'
 import {
     OicqBotLifecycle,
@@ -275,77 +276,26 @@ const sendOnlineState = (target?: Socket) => {
 // 群成员信息缓存
 const MEMBER_CACHE_TTL = 5 * 60 * 1000 // 5分钟
 const memberInfoCache = new Map<string, { info: MemberInfo; timestamp: number }>()
-const groupMsgMaskCache = new Map<number, RoomNotifyMode>()
+const qqNotificationSync = createQQNotificationSettingsSync({
+    getBot: () => bot as any,
+    jce: jce as any,
+    pb: pb as any,
+})
 
-const fetchQQGroupMsgMasks = async (): Promise<Map<number, RoomNotifyMode>> => {
-    if (!bot || !bot.isOnline()) return new Map()
-    const masks = new Map<number, RoomNotifyMode>()
-    let cookie: Buffer | null = null
-    const maxPages = 20
-    for (let page = 0; page < maxPages; page++) {
-        const GetTroopListReqV2Simplify = jce.encodeStruct([bot.uin, 0, cookie, [], 1, 8, 0, 1, 1], undefined)
-        const extra = {
-            req_id: ((bot as any).seq_id || 0) + 1,
-            service: 'mqq.IMService.FriendListServiceServantObj',
-            method: 'GetTroopListReqV2Simplify',
-        }
-        const body = jce.encodeWrapper({ GetTroopListReqV2Simplify }, extra as any)
-        const blob = await bot.sendUni('friendlist.GetTroopListReqV2', body, 10)
-        const nested = jce.decode(blob)
-        const list = Array.isArray(nested?.[5]) ? nested[5] : []
-        for (const v of list) {
-            const groupId = Number(v?.[1])
-            const rawMask = Number(v?.[30])
-            if (!Number.isFinite(groupId) || groupId <= 0) continue
-            const mode = normalizeNotifyMode(rawMask, true)
-            if (mode !== undefined) {
-                masks.set(groupId, mode)
-                groupMsgMaskCache.set(groupId, mode)
-            }
-        }
-        const nextCookie = nested?.[6]
-        if (!Buffer.isBuffer(nextCookie) || nextCookie.length === 0) break
-        cookie = nextCookie
-    }
-    return masks
-}
+const ensureRoomExistsWithNotifyMode = async (
+    roomId: number,
+    roomName: string,
+    options?: { fallbackBlock?: boolean; template?: Room },
+): Promise<{ room: Room; created: boolean }> =>
+    qqNotificationSync.ensureRoomExists(
+        storage,
+        roomId,
+        () => (options?.template ? { ...options.template } : createRoom(roomId, roomName)),
+        { fallbackBlock: options?.fallbackBlock },
+    )
 
-const syncQQNotificationSettings = async (): Promise<{ ok: boolean; syncedGroups: number; error?: string }> => {
-    if (!bot || !bot.isOnline() || !storage) {
-        return { ok: false, syncedGroups: 0, error: '当前未登录或存储未就绪' }
-    }
-    try {
-        const masks = await fetchQQGroupMsgMasks()
-        const dist: Record<number, number> = { 1: 0, 2: 0, 3: 0, 4: 0 }
-        for (const mode of masks.values()) {
-            dist[mode] = (dist[mode] || 0) + 1
-        }
-        const rooms = await storage.getAllRooms()
-        let syncedGroups = 0
-        for (const room of rooms) {
-            if (room.roomId >= 0) continue
-            const groupId = -room.roomId
-            const mask = masks.get(groupId)
-            if (mask !== undefined && room.notifyMode !== mask) {
-                await storage.updateRoom(room.roomId, {
-                    notifyMode: mask,
-                    priority: notifyModeToPriority(mask, true),
-                })
-                syncedGroups++
-            }
-        }
-        console.log(
-            `[syncQQNotificationSettings] fetched=${masks.size} dist=${JSON.stringify(dist)} updated=${syncedGroups}`,
-        )
-        if (syncedGroups > 0) {
-            await clients.refreshRooms(storage)
-        }
-        return { ok: true, syncedGroups }
-    } catch (error) {
-        console.error('同步 QQ 通知设置失败:', error)
-        return { ok: false, syncedGroups: 0, error: error instanceof Error ? error.message : String(error) }
-    }
-}
+const syncQQNotificationSettings = async (): Promise<QQNotificationSyncResult> =>
+    qqNotificationSync.syncAllRooms(storage, () => clients.refreshRooms(storage))
 
 const toPbArray = (val: any): any[] => (Array.isArray(val) ? val : val ? [val] : [])
 
@@ -538,14 +488,11 @@ const eventHandlers = {
                 const info = await adapter.getFriendInfo(data.user_id)
                 roomName = info.remark || info.nickname
             }
-            // create room
-            room = createRoom(roomId, roomName)
-            if (groupId && config.autoSyncNotificationSettings === true) {
-                const initialMode = groupMsgMaskCache.get(groupId) ?? ((data as GroupMessageEventData).block ? 3 : 1)
-                room.notifyMode = initialMode
-                room.priority = notifyModeToPriority(initialMode, true)
-            }
-            await storage.addRoom(room)
+            // create room (即时获取 QQ 原生免打扰/消息提醒设置后再入库与发通知)
+            const ensured = await ensureRoomExistsWithNotifyMode(roomId, roomName, {
+                fallbackBlock: Boolean(groupId && (data as GroupMessageEventData).block),
+            })
+            room = ensured.room
         } else {
             if (roomName && !String(room.roomName || '').startsWith(roomName) && data.post_type === 'message') {
                 room.roomName = roomName
@@ -897,8 +844,7 @@ const eventHandlers = {
                 roomName = group.group_remark || group.group_name
             }
             // create room
-            room = createRoom(roomId, roomName)
-            await storage.addRoom(room)
+            room = (await ensureRoomExistsWithNotifyMode(roomId, roomName)).room
         }
         room.utime = data.time * 1000
         room.lastMessage = {
@@ -949,8 +895,7 @@ const eventHandlers = {
                 roomName = group.group_remark || group.group_name
             }
             // create room
-            room = createRoom(roomId, roomName)
-            await storage.addRoom(room)
+            room = (await ensureRoomExistsWithNotifyMode(roomId, roomName)).room
         }
         room.utime = data.time * 1000
         room.lastMessage = {
@@ -1002,8 +947,7 @@ const eventHandlers = {
                 roomName = group.group_remark || group.group_name
             }
             // create room
-            room = createRoom(roomId, roomName)
-            await storage.addRoom(room)
+            room = (await ensureRoomExistsWithNotifyMode(roomId, roomName)).room
         }
         room.utime = data.time * 1000
         room.lastMessage = {
@@ -1071,8 +1015,7 @@ const eventHandlers = {
                 roomName = group.group_remark || group.group_name
             }
             // create room
-            room = createRoom(roomId, roomName)
-            await storage.addRoom(room)
+            room = (await ensureRoomExistsWithNotifyMode(roomId, roomName)).room
         }
         if (data.group_name && data.group_name !== room.roomName) {
             room.roomName = (group && group.group_remark) || data.group_name
@@ -1114,8 +1057,7 @@ const eventHandlers = {
                 roomName = group.group_remark || group.group_name
             }
             // create room
-            room = createRoom(roomId, roomName)
-            await storage.addRoom(room)
+            room = (await ensureRoomExistsWithNotifyMode(roomId, roomName)).room
         }
         room.utime = data.time * 1000
         room.lastMessage = {
@@ -1156,8 +1098,7 @@ const eventHandlers = {
                 roomName = group.group_remark || group.group_name
             }
             // create room
-            room = createRoom(roomId, roomName)
-            await storage.addRoom(room)
+            room = (await ensureRoomExistsWithNotifyMode(roomId, roomName)).room
         }
         room.utime = data.time * 1000
         room.lastMessage = {
@@ -1201,8 +1142,7 @@ const eventHandlers = {
                 roomName = group.group_remark || group.group_name
             }
             // create room
-            room = createRoom(roomId, roomName)
-            await storage.addRoom(room)
+            room = (await ensureRoomExistsWithNotifyMode(roomId, roomName)).room
         }
         room.utime = data.time * 1000
         room.lastMessage = {
@@ -1264,8 +1204,7 @@ const eventHandlers = {
         let room = await storage.getRoom(roomId)
         if (!room) {
             // create room
-            room = createRoom(roomId, roomName)
-            await storage.addRoom(room)
+            room = (await ensureRoomExistsWithNotifyMode(roomId, roomName)).room
         }
         room.utime = data.time * 1000
         room.lastMessage = {
@@ -1299,8 +1238,7 @@ const eventHandlers = {
         let room = await storage.getRoom(roomId)
         if (!room) {
             // create room
-            room = createRoom(roomId, roomName)
-            await storage.addRoom(room)
+            room = (await ensureRoomExistsWithNotifyMode(roomId, roomName)).room
         }
         room.utime = data.time * 1000
         room.lastMessage = {
@@ -1325,6 +1263,7 @@ const loginHandlers = {
             initializingStorage = true
             try {
                 if (storage && storageUin !== null && storageUin !== targetUin) {
+                    qqNotificationSync.clear()
                     await storage.close().catch(console.error)
                 }
                 await initStorage()
@@ -1353,9 +1292,14 @@ const loginHandlers = {
         saveUserConfig()
         console.log('上线成功')
         void adapter.sendOnlineData().catch((error) => console.error('发送上线数据失败:', error))
-        // 默认关闭自动同步，避免每次重连覆写用户本地的群通知优先级与模式配置
+        // 默认关闭自动全量同步，避免每次重连覆写用户本地已有会话的通知配置；
+        // 但始终预热通知设置缓存，确保新群聊/私聊首次出现时能即时同步 QQ 原生免打扰设置
         if (config.autoSyncNotificationSettings === true) {
             void syncQQNotificationSettings()
+        } else {
+            void qqNotificationSync
+                .warmCaches()
+                .catch((error) => console.warn('预热 QQ 通知设置缓存失败:', error))
         }
         if (loginForm.onlineStatus) {
             void targetBot
@@ -2624,8 +2568,7 @@ const adapter = {
                     // create room
                     const fl = createdBot.fl.get(user_id)
                     const roomName = fl ? fl.remark || fl.nickname : String(user_id)
-                    custom_room = createRoom(user_id, roomName)
-                    await storage.addRoom(custom_room)
+                    custom_room = (await ensureRoomExistsWithNotifyMode(user_id, roomName)).room
                 }
                 const _message: Message = {
                     _id: data.data.message_id,
@@ -2894,8 +2837,24 @@ const adapter = {
     async sendGroupSign(gin: number) {
         await bot.sendGroupSign(gin)
     },
-    addRoom(room: Room) {
-        return storage.addRoom(room)
+    async addRoom(room: Room, resolve?: (savedRoom: Room | null) => void) {
+        if (!room || !Number.isFinite(Number(room.roomId)) || Number(room.roomId) === 0) {
+            resolve?.(null)
+            return
+        }
+        try {
+            const roomId = Number(room.roomId)
+            const fallbackName = room.roomName || resolveRoomDisplayName(roomId)
+            const { room: savedRoom } = await ensureRoomExistsWithNotifyMode(roomId, fallbackName, {
+                template: { ...room, roomId, roomName: fallbackName },
+            })
+            clients.updateRoom(savedRoom)
+            resolve?.(savedRoom)
+            return savedRoom
+        } catch (error) {
+            console.error('addRoom failed:', error)
+            resolve?.(null)
+        }
     },
     async addChatGroup(chatGroup: ChatGroup) {
         await storage.addChatGroup(chatGroup)
@@ -2988,6 +2947,7 @@ const adapter = {
         lastCheckedGroupSeq.clear()
         latestHistorySyncProgress = null
         groupMembersFetcher.clear()
+        qqNotificationSync.clear()
         if (bot) {
             const currentBot = bot
             botLifecycle.detachBot(currentBot, { terminate: false })
@@ -3014,23 +2974,19 @@ const adapter = {
     async setRoomPriority(roomId: number, priority: 1 | 2 | 3 | 4 | 5) {
         const room = await storage.getRoom(roomId)
         const notifyMode = priorityToNotifyMode(priority, room?.notifyMode)
-        if (roomId < 0) {
-            groupMsgMaskCache.set(-roomId, notifyMode)
-        }
+        qqNotificationSync.setCachedMode(roomId, notifyMode)
         await clients.updateRoomSettings(storage, roomId, { priority, notifyMode })
     },
     async setRoomNotifyMode(roomId: number, notifyMode: RoomNotifyMode) {
         const isGroup = roomId < 0
         const normalized = normalizeNotifyMode(notifyMode, isGroup)
         if (!normalized) return
-        if (isGroup) {
-            groupMsgMaskCache.set(-roomId, normalized)
-        }
+        qqNotificationSync.setCachedMode(roomId, normalized)
         const priority = notifyModeToPriority(normalized, isGroup)
         await clients.updateRoomSettings(storage, roomId, { notifyMode: normalized, priority })
     },
     supportsNotificationSync: true,
-    async syncNotificationSettings(resolve?: (result: { ok: boolean; syncedGroups: number; error?: string }) => void) {
+    async syncNotificationSettings(resolve?: (result: QQNotificationSyncResult) => void) {
         const result = await syncQQNotificationSettings()
         resolve?.(result)
     },
@@ -3377,8 +3333,7 @@ const adapter = {
                     ) {
                         room = await storage.getRoom(roomId)
                         if (!room) {
-                            room = createRoom(roomId, initialRoomName)
-                            await storage.addRoom(room)
+                            room = (await ensureRoomExistsWithNotifyMode(roomId, initialRoomName)).room
                         }
                         if (shouldUpdateRoomLastMessage(room, bestLastMessageTime, bestLastMessage.content)) {
                             room.utime = Math.max(Number(room.utime || 0), bestLastMessageTime)
