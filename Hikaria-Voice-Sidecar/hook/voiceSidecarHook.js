@@ -19,6 +19,7 @@ const BLOCK_MSG_READ_REGEX = /(?:set.*MsgRead|markMsgRead|setChannelMsgRead)/i
 
 const state = {
     electronHooked: false,
+    electronApp: null,
     hookServerStarted: false,
     loggedIn: false,
     selfUin: null,
@@ -842,8 +843,11 @@ function inspectAuthHints(channel, args) {
             serialized.includes('onQRCodeGetPicture') ||
             serialized.includes('pngBase64QrcodeData')
         ) {
-            const match = serialized.match(/data:image\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/=]+)/)
-            if (match && match[1].length >= 100) {
+            const qrFieldMatch = serialized.match(
+                /"pngBase64QrcodeData"\s*:\s*"data:image\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/=]{120,})"/,
+            )
+            const match = qrFieldMatch || serialized.match(/data:image\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/=]+)/)
+            if (match && match[1].length >= 120) {
                 state.qrBase64 = match[1]
                 pushEvent('auth:state', { loggedIn: false, qrBase64: state.qrBase64 })
             }
@@ -1782,6 +1786,7 @@ function hookElectron(electron) {
         return
     }
     state.electronHooked = true
+    state.electronApp = electron.app || null
 
     try {
         patchIpcMain(electron.ipcMain)
@@ -2051,6 +2056,168 @@ function startHookServer() {
                     loggedIn: state.loggedIn,
                     qrBase64: state.qrBase64,
                 })
+                return
+            }
+
+            if (pathname === '/hook/relogin' && method === 'POST') {
+                updateLoggedInFromUrls()
+                resetPendingCall()
+                const avWc = findAvWc()
+                if (avWc) {
+                    const avWin = findWindowByWcId(avWc.id)
+                    if (avWin && !avWin.isDestroyed()) {
+                        try {
+                            avWin.close()
+                        } catch {}
+                    }
+                }
+
+                const pollQrFromLogin = async (loginWc, previousQr) => {
+                    await triggerLoginQrRefresh(loginWc, true)
+                    for (let i = 0; i < 15 && !state.qrBase64 && !state.loggedIn; i++) {
+                        await new Promise((r) => setTimeout(r, 200))
+                        updateLoggedInFromUrls()
+                        if (state.loggedIn || state.qrBase64) {
+                            break
+                        }
+                        if (i % 2 === 1) {
+                            const domQr = await readQrFromLoginDom(loginWc)
+                            if (domQr && (domQr !== previousQr || i >= 9)) {
+                                state.qrBase64 = domQr
+                                break
+                            }
+                        }
+                    }
+                }
+
+                const previousQr = state.qrBase64
+                state.qrBase64 = null
+
+                if (!state.loggedIn) {
+                    const loginWc = findLoginWc()
+                    if (loginWc) {
+                        await pollQrFromLogin(loginWc, previousQr)
+                        sendJson(res, 200, {
+                            ok: true,
+                            loggedIn: state.loggedIn,
+                            qrBase64: state.qrBase64 || undefined,
+                            method: 'login_window_refresh',
+                        })
+                        return
+                    }
+                }
+
+                const mainWc = findMainWc()
+                let logoutMethod = null
+                if (mainWc) {
+                    const peerId = mainWc.id
+                    try {
+                        const logoutRes = await mainWc.executeJavaScript(
+                            `(async () => {
+                                ${FIND_DI_HELPER_SRC}
+                                const tried = [];
+                                const map = __findDiMap();
+                                if (map) {
+                                    for (const [, list] of map.entries()) {
+                                        for (const b of (list || [])) {
+                                            const c = b?.cache;
+                                            if (!c || typeof c !== 'object') continue;
+                                            for (const fnName of ['logout', 'logOut', 'quitAccount', 'switchAccount']) {
+                                                if (typeof c[fnName] === 'function') {
+                                                    const ctorName = String(c.constructor?.name || '');
+                                                    if (/login|account|auth|user|setting/i.test(ctorName) || typeof c.getQRCodePicture === 'function' || 'isLogin' in c) {
+                                                        try {
+                                                            await c[fnName]();
+                                                            return { ok: true, method: 'di:' + ctorName + '.' + fnName };
+                                                        } catch (e) {
+                                                            tried.push(ctorName + '.' + fnName + ':' + String(e));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                try {
+                                    if (window.ipcRenderer && typeof window.ipcRenderer.send === 'function') {
+                                        window.ipcRenderer.send('RM_IPCFROM_RENDERER${peerId}', {
+                                            type: 'request',
+                                            callbackId: 'voice-logout-' + Date.now(),
+                                            eventName: 'ntApi',
+                                            peerId: ${peerId},
+                                        }, {
+                                            cmdName: 'nodeIKernelLoginService/logout',
+                                            cmdType: 'invoke',
+                                            payload: [{ isClearLoginData: false }],
+                                        });
+                                        return { ok: true, method: 'ipc:nodeIKernelLoginService/logout', tried };
+                                    }
+                                } catch (e) {
+                                    tried.push('ipc:' + String(e));
+                                }
+                                return { ok: false, tried };
+                            })()`,
+                            true,
+                        )
+                        if (logoutRes?.ok) {
+                            logoutMethod = logoutRes.method || 'renderer_logout'
+                        }
+                    } catch (err) {
+                        console.warn('[voice-hook] graceful logout attempt failed:', err?.message || err)
+                    }
+
+                    for (let i = 0; i < 18; i++) {
+                        await new Promise((r) => setTimeout(r, 200))
+                        updateLoggedInFromUrls()
+                        if (!findMainWc() && findLoginWc()) {
+                            break
+                        }
+                    }
+                }
+
+                updateLoggedInFromUrls()
+                const loginWcAfter = findLoginWc()
+                if (!findMainWc() && loginWcAfter) {
+                    state.loggedIn = false
+                    state.selfUin = null
+                    state.selfUid = null
+                    state.qrBase64 = null
+                    state.groupCallStatuses.clear()
+                    pushEvent('auth:state', { loggedIn: false, selfUin: null, selfUid: null, qrBase64: null })
+                    pushEvent('group:callStatuses', { statuses: [] })
+                    await pollQrFromLogin(loginWcAfter, previousQr)
+                    sendJson(res, 200, {
+                        ok: true,
+                        loggedIn: state.loggedIn,
+                        qrBase64: state.qrBase64 || undefined,
+                        method: logoutMethod || 'graceful_logout',
+                    })
+                    return
+                }
+
+                // Fallback: cleanly exit NTQQ so start-qq.sh relaunches it into the login flow.
+                state.loggedIn = false
+                state.selfUin = null
+                state.selfUid = null
+                state.qrBase64 = null
+                state.groupCallStatuses.clear()
+                pushEvent('auth:state', { loggedIn: false, selfUin: null, selfUid: null, qrBase64: null })
+                pushEvent('group:callStatuses', { statuses: [] })
+                sendJson(res, 200, {
+                    ok: true,
+                    loggedIn: false,
+                    restarting: true,
+                    method: 'process_restart',
+                })
+                setTimeout(() => {
+                    try {
+                        if (state.electronApp && typeof state.electronApp.exit === 'function') {
+                            state.electronApp.exit(0)
+                            return
+                        }
+                    } catch {}
+                    process.exit(0)
+                }, 150).unref?.()
                 return
             }
 

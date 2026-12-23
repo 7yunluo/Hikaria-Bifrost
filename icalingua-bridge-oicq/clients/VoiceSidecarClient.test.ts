@@ -271,3 +271,71 @@ test('group voice ended transition emits deduplicated system message', () => {
     assert.equal((allEndedEvents[1].payload as { roomId: number }).roomId, -555666888)
     client.stop()
 })
+
+test('relogin rejects while busy and clears auth state on success', async () => {
+    const rec = makeRecorder()
+    const fakeWs = new FakeWs()
+    const fetchCalls: string[] = []
+    const client = new VoiceSidecarClient(
+        {
+            enabled: true,
+            controlUrl: 'http://sidecar:7890',
+            wsUrl: 'ws://sidecar:7890/control/ws',
+            secret: 'sec',
+        },
+        rec.emitter,
+        {
+            wsFactory: () => fakeWs as unknown as WebSocket,
+            fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+                fetchCalls.push(`${init?.method || 'GET'} ${String(url)}`)
+                return new Response(
+                    JSON.stringify({ ok: true, loggedIn: false, qrBase64: 'fresh-qr-b64', restarting: false }),
+                    {
+                        status: 200,
+                        headers: { 'Content-Type': 'application/json' },
+                    },
+                )
+            }) as typeof fetch,
+        },
+    )
+    client.start()
+
+    client.handleSidecarMessage(
+        JSON.stringify({
+            event: 'auth:state',
+            data: { loggedIn: true, uin: 10001 },
+        }),
+    )
+    assert.equal(client.getCachedStatus().ntqqLoggedIn, true)
+
+    // While in a call, relogin must fail fast with call_busy without hitting HTTP.
+    client.handleSidecarMessage(
+        JSON.stringify({
+            event: 'call:incoming',
+            data: { callId: 'c-busy', peerUin: 20002, timestamp: 1 },
+        }),
+    )
+    const busyRes = await client.relogin()
+    assert.equal(busyRes.ok, false)
+    assert.equal(busyRes.error, 'call_busy')
+    assert.equal(fetchCalls.length, 0)
+
+    // Back to idle -> relogin posts to /auth/relogin and broadcasts logged-out status.
+    client.handleSidecarMessage(
+        JSON.stringify({
+            event: 'call:state',
+            data: { callId: 'c-busy', state: 'idle', reason: 'ended' },
+        }),
+    )
+    rec.all.length = 0
+    const res = await client.relogin()
+    assert.equal(res.ok, true)
+    assert.equal(res.loggedIn, false)
+    assert.equal(res.qrBase64, 'fresh-qr-b64')
+    assert.equal(res.restarting, false)
+    assert.ok(fetchCalls.some((c) => c.startsWith('POST ') && c.endsWith('/auth/relogin')))
+    assert.equal(client.getCachedStatus().ntqqLoggedIn, false)
+    assert.equal(client.getCachedStatus().selfUin, null)
+    assert.ok(rec.all.some((e) => e.event === 'voice:status'))
+    client.stop()
+})

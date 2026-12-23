@@ -243,6 +243,36 @@ export class VoiceSidecarClient {
         }
     }
 
+    async relogin(): Promise<VoiceAckResult> {
+        if (!this.enabled) {
+            return { ok: false, error: 'voice_disabled' }
+        }
+        if (this.callState !== 'idle') {
+            return { ok: false, error: 'call_busy' }
+        }
+        const res = await this.httpRequest('POST', '/auth/relogin', {}, 14_000)
+        if (!res.ok || res.data?.ok === false) {
+            return {
+                ok: false,
+                error: String(res.data?.error || 'relogin_failed'),
+            }
+        }
+        const qrBase64 = typeof res.data?.qrBase64 === 'string' ? res.data.qrBase64 : undefined
+        const restarting = Boolean(res.data?.restarting)
+        this.ntqqLoggedIn = false
+        this.selfUin = null
+        this.qrBase64 = qrBase64 || null
+        this.groupCallStatuses.clear()
+        this.emitter.emitToAll('voice:groupStatuses', { statuses: [] })
+        this.emitter.emitToAll('voice:status', this.getCachedStatus())
+        return {
+            ok: true,
+            loggedIn: false,
+            qrBase64,
+            restarting,
+        }
+    }
+
     async dial(socketId: string, peerUin: number, mode: 'audio' = 'audio'): Promise<VoiceAckResult> {
         if (!this.enabled) {
             return { ok: false, error: 'voice_disabled' }

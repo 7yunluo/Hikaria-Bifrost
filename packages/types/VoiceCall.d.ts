@@ -127,6 +127,7 @@ export interface VoiceAckResult<T = Record<string, unknown>> {
     muted?: boolean
     loggedIn?: boolean
     qrBase64?: string
+    restarting?: boolean
     iceServers?: VoiceIceServerConfig[]
     data?: T
 }
