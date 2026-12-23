@@ -160,7 +160,15 @@ export default interface Adapter {
 
     setRoomNotifyMode?(roomId: number, notifyMode: RoomNotifyMode): any
 
-    syncNotificationSettings?(resolve?: (result: { ok: boolean; syncedGroups: number; error?: string }) => void): any
+    syncNotificationSettings?(
+        resolve?: (result: {
+            ok: boolean
+            syncedGroups: number
+            syncedFriends?: number
+            syncedTotal?: number
+            error?: string
+        }) => void,
+    ): any
 
     supportsNotificationSync?: boolean
 

@@ -1,4 +1,4 @@
-import { RoomNotifyMode } from '@icalingua/types/Room'
+import type { RoomNotifyMode } from '@icalingua/types/Room'
 
 export const NOTIFY_MODE_NOTIFY: RoomNotifyMode = 1
 export const NOTIFY_MODE_GROUP_ASSISTANT: RoomNotifyMode = 2

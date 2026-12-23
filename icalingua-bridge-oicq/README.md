@@ -122,7 +122,7 @@
 | `uploadCacheTtlMs` | `number?` | 可选；秒传缓存过期时间（默认 `86400000` ms，即 24 小时） |
 | `stickerSyncDir` | `string?` | 可选；跨设备表情包同步目录（默认 `data/stickers`） |
 | `draftSyncFile` | `string?` | 可选；跨设备草稿同步文件路径（默认 `data/drafts.json`） |
-| `autoSyncNotificationSettings` | `boolean?` | `false`（是否在上线时自动从 QQ 同步群通知模式，避免覆盖本地优先级设置） |
+| `autoSyncNotificationSettings` | `boolean?` | `false`（是否在上线时自动全量同步已有会话的 QQ 通知设置，避免覆盖本地自定义配置；新群聊/私聊首次出现时始终会即时获取 QQ 免打扰设置） |
 | `voiceSidecar` | `object?` | 可选；**Hikaria-Voice** Sidecar 接入配置（详见下方章节） |
 
 `voiceSidecar` 子字段（对应 [`packages/types/VoiceCall.d.ts`](../packages/types/VoiceCall.d.ts)）：

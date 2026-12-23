@@ -2151,8 +2151,22 @@ const adapter: typeof oicqAdapter = {
         const priority = notifyModeToPriority(normalized, isGroup)
         await clients.updateRoomSettings(storage, roomId, { notifyMode: normalized, priority })
     },
-    async syncNotificationSettings(resolve?: (result: { ok: boolean; syncedGroups: number; error?: string }) => void) {
-        resolve?.({ ok: false, syncedGroups: 0, error: '当前协议适配器暂不支持同步 QQ 通知设置' })
+    async syncNotificationSettings(
+        resolve?: (result: {
+            ok: boolean
+            syncedGroups: number
+            syncedFriends?: number
+            syncedTotal?: number
+            error?: string
+        }) => void,
+    ) {
+        resolve?.({
+            ok: false,
+            syncedGroups: 0,
+            syncedFriends: 0,
+            syncedTotal: 0,
+            error: '当前协议适配器暂不支持同步 QQ 通知设置',
+        })
     },
     async setRoomAutoDownload(roomId: number, autoDownload: boolean) {
         await storage.updateRoom(roomId, { autoDownload })
