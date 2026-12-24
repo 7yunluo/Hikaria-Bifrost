@@ -950,3 +950,69 @@ test('SQLStorageProvider.fetchMessageCalendar aggregates active days and photo p
         fs.rmSync(directory, { recursive: true, force: true })
     }
 })
+
+test('getMessage resolves equivalent group reply IDs even when time/random/senderId are zero', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'icalingua-sql-reply-equiv-'))
+    const provider = new SQLStorageProvider(
+        'reply-equiv-test',
+        'sqlite3',
+        { dataPath: directory },
+        (error) => {
+            throw error
+        },
+        () =>
+            ({
+                open: async () => {},
+                close: async () => {},
+                requestRebuild: async () => {},
+            }) as ReturnType<MessageSearchIndexFactory>,
+    )
+
+    const encodeGroupId = (groupId: number, senderId: number, seq: number, random: number, time: number) => {
+        const buf = Buffer.alloc(21)
+        buf.writeUInt32BE(groupId >>> 0, 0)
+        buf.writeUInt32BE(senderId >>> 0, 4)
+        buf.writeUInt32BE(seq >>> 0, 8)
+        buf.writeUInt32BE(random >>> 0, 12)
+        buf.writeUInt32BE(time >>> 0, 16)
+        buf.writeUInt8(1, 20)
+        return buf.toString('base64')
+    }
+
+    try {
+        await provider.connect()
+        const groupId = 123456
+        const roomId = -groupId
+        const senderId = 987654
+        const seq = 555
+        const storedTimeSec = 1766614320
+        const storedId = encodeGroupId(groupId, senderId, seq, 424242, storedTimeSec)
+
+        await provider.addMessage(roomId, {
+            _id: storedId,
+            senderId,
+            username: 'Sender',
+            content: 'original self message',
+            timestamp: '14:12:00',
+            date: '2026/12/25',
+            time: storedTimeSec * 1000,
+        })
+
+        // Fallback reply ID with zero senderId, random, and time (Milky / recovered OICQ)
+        const zeroedReplyId = encodeGroupId(groupId, 0, seq, 0, 0)
+        const foundZeroed = await provider.getMessage(roomId, zeroedReplyId)
+        assert.ok(foundZeroed)
+        assert.equal(foundZeroed._id, storedId)
+        assert.equal(foundZeroed.senderId, senderId)
+        assert.equal(foundZeroed.content, 'original self message')
+
+        // Fallback reply ID with >2s drifted timestamp
+        const driftedReplyId = encodeGroupId(groupId, senderId, seq, 0, storedTimeSec + 10)
+        const foundDrifted = await provider.getMessage(roomId, driftedReplyId)
+        assert.ok(foundDrifted)
+        assert.equal(foundDrifted._id, storedId)
+    } finally {
+        await provider.close()
+        fs.rmSync(directory, { recursive: true, force: true })
+    }
+})

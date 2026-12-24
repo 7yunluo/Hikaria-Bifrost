@@ -29,6 +29,7 @@ import {
     tryMigrateLegacyAtMessage,
 } from './LegacyAtMigration'
 import {
+    decodeMessageId,
     getPrivateMessageDedupInfo,
     messageIdTime,
     messageIdsEquivalent,
@@ -1719,14 +1720,25 @@ export default class SQLStorageProvider implements StorageProvider {
             .first()
         if (exactMessage) return exactMessage
 
+        if (!decodeMessageId(messageId)) return null
+
         const time = messageIdTime(messageId)
-        if (time === null) return null
-        const targetTime = time * 1000
-        const candidates = await this.db<MessageInSQLDB>('messages')
+        if (time !== null) {
+            const targetTime = time * 1000
+            const candidates = await this.db<MessageInSQLDB>('messages')
+                .where('roomId', roomId)
+                .whereBetween('time', [targetTime - 5000, targetTime + 5000])
+                .select('*')
+            const matched = candidates.find((candidate) => messageIdsEquivalent(candidate._id, messageId))
+            if (matched) return matched
+        }
+
+        const recentCandidates = await this.db<MessageInSQLDB>('messages')
             .where('roomId', roomId)
-            .whereBetween('time', [targetTime - 2000, targetTime + 2000])
+            .orderBy('time', 'desc')
+            .limit(500)
             .select('*')
-        return candidates.find((candidate) => messageIdsEquivalent(candidate._id, messageId)) || null
+        return recentCandidates.find((candidate) => messageIdsEquivalent(candidate._id, messageId)) || null
     }
 
     async getMessage(roomId: number, messageId: string): Promise<Message> {
@@ -1775,9 +1787,7 @@ export default class SQLStorageProvider implements StorageProvider {
                     .where('time', '>', 0)
                     .where((builder) => builder.whereNull('deleted').orWhere('deleted', false))
                     .where((builder) =>
-                        builder
-                            .where('files', 'like', '%"type":"image/%')
-                            .orWhere('file', 'like', '%"type":"image/%'),
+                        builder.where('files', 'like', '%"type":"image/%').orWhere('file', 'like', '%"type":"image/%'),
                     )
                     .orderBy('time', 'desc')
                     .orderBy('_id', 'desc')

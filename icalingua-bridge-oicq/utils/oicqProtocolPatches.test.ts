@@ -9,6 +9,7 @@ import {
     enrichParsedImageMessage,
     formatFileReceiptNotice,
     normalizeImageSummary,
+    recoverParsedReplyMessage,
     resolveQrTransEmpSubid,
 } from './oicqProtocolPatches'
 
@@ -451,7 +452,12 @@ test('patched _buildTransEmpPacket writes compat subid in SSO header without mut
         },
     }
     const wt = new WtLogin(fakeClient)
-    const pkt: Buffer = await wt._buildTransEmpPacket(0x31, Buffer.from('0001110000001000000072000000', 'hex'), BUF0, 42)
+    const pkt: Buffer = await wt._buildTransEmpPacket(
+        0x31,
+        Buffer.from('0001110000001000000072000000', 'hex'),
+        BUF0,
+        42,
+    )
     assert.equal(seenClientSubidInReserve, 537384534)
     assert.equal(fakeClient.apk.subid, 537384534)
     assert.equal(wt.apk.subid, 537384534)
@@ -477,4 +483,164 @@ test('patched _buildTransEmpPacket writes compat subid in SSO header without mut
     assert.equal(fakeClient.apk.subid, 537384534)
     assert.equal(wt.apk.subid, 537384534)
     assert.equal(Object.prototype.hasOwnProperty.call(wt, 'apk'), false)
+})
+
+test('recoverParsedReplyMessage restores group self-reply when elem[8] omits msg_uid', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const {
+        genGroupMessageId,
+        genC2CMessageId,
+        genRandom,
+        parseGroupMessageId,
+    } = require('oicq-icalingua-plus-plus/lib/common')
+
+    const groupId = 123456789
+    const selfSenderUin = 987654321
+    const origSeq = 4201
+    const origTime = 1766614320
+    const canonicalOrigId = genGroupMessageId(groupId, selfSenderUin, origSeq, 112233, origTime)
+
+    // Case 1: elem[8] has senderUid (Proto) but NO elem[8][3] (msg_uid), and getGroupMsgs fails
+    const rawElemsMissingMsgUid = [
+        pb.decode(
+            pb.encode({
+                45: {
+                    1: [origSeq],
+                    2: selfSenderUin,
+                    3: origTime,
+                    4: 1,
+                    5: [{ 1: { 1: '我想招募一个 win11 24h2 玩家' } }],
+                    8: { 6: 'u_self_sender_uid' },
+                },
+            }),
+        ),
+    ]
+    const parsed: any = {
+        message: [
+            { type: 'at', data: { qq: selfSenderUin, text: '@广告位: 请看群公告加通知群' } },
+            { type: 'text', data: { text: ' maimai' } },
+        ],
+        raw_message: '@广告位: 请看群公告加通知群 maimai',
+    }
+    const recovered = await recoverParsedReplyMessage(
+        { uin: 100001, config: { brief: true }, uid2uin_map: new Map() },
+        rawElemsMissingMsgUid,
+        parsed,
+        { gid: groupId, peerUid: selfSenderUin },
+        {
+            genGroupMessageId,
+            genC2CMessageId,
+            genRandom,
+            getGroupMsgs: async () => {
+                throw new Error('msg not exists')
+            },
+        },
+    )
+    assert.equal(recovered, true)
+    assert.equal(parsed.message[0].type, 'reply')
+    assert.equal(parsed.message[0].data.text, '我想招募一个 win11 24h2 玩家')
+    assert.ok(parsed.raw_message.startsWith('[回复]'))
+    const decodedReplyId = parseGroupMessageId(parsed.message[0].data.id)
+    assert.equal(decodedReplyId.group_id, groupId)
+    assert.equal(decodedReplyId.user_id, selfSenderUin)
+    assert.equal(decodedReplyId.seq, origSeq)
+    assert.equal(decodedReplyId.time, origTime)
+
+    // End-to-end with processMessage: attaches canonical replyMessage and strips redundant self @mention
+    const processMessage = createProcessMessage({
+        getUin: () => 100001,
+        getMessageFromStorage: async (_roomId: number, _msgId: string) => ({
+            _id: canonicalOrigId,
+            senderId: selfSenderUin,
+            username: '广告位: 请看群公告加通知群',
+            content: '我想招募一个 win11 24h2 玩家',
+            files: [],
+        }),
+        getMsg: async () => ({ data: null }),
+    } as any)
+    const msg: any = { senderId: selfSenderUin, content: '', files: [] }
+    const lastMessage: any = { content: '' }
+    await processMessage(parsed.message, msg, lastMessage, -groupId)
+    assert.equal(msg.replyMessage?._id, canonicalOrigId)
+    assert.equal(msg.replyMessage?.senderId, selfSenderUin)
+    assert.equal(msg.replyMessage?.content, '我想招募一个 win11 24h2 玩家')
+    assert.equal(msg.content, 'maimai')
+    assert.equal(lastMessage.content, 'maimai')
+
+    // Case 2: elem[2] omitted, elem[8][6] is Proto object -> resolves from uid2uin_map string cache
+    let rpcCalled = false
+    const rawElemsUidOnly = [
+        pb.decode(
+            pb.encode({
+                45: {
+                    1: [origSeq],
+                    3: origTime,
+                    8: { 6: 'u_cached_member' },
+                },
+            }),
+        ),
+    ]
+    const parsedUidOnly: any = { message: [{ type: 'text', data: { text: 'hello' } }], raw_message: 'hello' }
+    const recoveredUidOnly = await recoverParsedReplyMessage(
+        {
+            uin: 100001,
+            config: { brief: true },
+            uid2uin_map: new Map([['u_cached_member', selfSenderUin]]),
+        },
+        rawElemsUidOnly,
+        parsedUidOnly,
+        { gid: groupId, peerUid: selfSenderUin },
+        {
+            genGroupMessageId,
+            genC2CMessageId,
+            genRandom,
+            uid2uin: async () => {
+                rpcCalled = true
+                return 0
+            },
+            getGroupMsgs: async () => {
+                throw new Error('unavailable')
+            },
+        },
+    )
+    assert.equal(recoveredUidOnly, true)
+    assert.equal(rpcCalled, false)
+    assert.equal(parseGroupMessageId(parsedUidOnly.message[0].data.id).user_id, selfSenderUin)
+
+    // Case 3: No-op when reply segment already exists
+    const alreadyHasReply = await recoverParsedReplyMessage(
+        { uin: 100001, config: { brief: true } },
+        rawElemsMissingMsgUid,
+        parsed,
+        { gid: groupId, peerUid: selfSenderUin },
+        { genGroupMessageId, genC2CMessageId, genRandom },
+    )
+    assert.equal(alreadyHasReply, false)
+    assert.equal(parsed.message.filter((s: any) => s.type === 'reply').length, 1)
+
+    // Case 4: C2C reply without elem[8][3] uses elem[8][8] friendSequence fallback
+    const rawC2CElems = [
+        pb.decode(
+            pb.encode({
+                45: {
+                    2: selfSenderUin,
+                    3: origTime,
+                    5: [{ 1: { 1: '私聊原消息' } }],
+                    8: { 8: 7788 },
+                },
+            }),
+        ),
+    ]
+    const parsedC2C: any = { message: [{ type: 'text', data: { text: 'ok' } }], raw_message: 'ok' }
+    const recoveredC2C = await recoverParsedReplyMessage(
+        { uin: 100001, config: { brief: true } },
+        rawC2CElems,
+        parsedC2C,
+        { gid: 0, peerUid: selfSenderUin },
+        { genGroupMessageId, genC2CMessageId, genRandom },
+    )
+    assert.equal(recoveredC2C, true)
+    assert.equal(parsedC2C.message[0].type, 'reply')
+    assert.equal(parsedC2C.message[0].data.text, '私聊原消息')
+    assert.equal(Buffer.from(parsedC2C.message[0].data.id, 'base64').length, 17)
 })

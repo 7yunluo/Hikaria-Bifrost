@@ -175,7 +175,12 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                         if (!isNaN(m.data.qq as number)) {
                             m.data.qq = Number(m.data.qq) >>> 0
                         }
-                        if (lastType === 'reply' && !replyAnonymous && message.replyMessage?.senderId === m.data.qq) {
+                        if (
+                            lastType === 'reply' &&
+                            !replyAnonymous &&
+                            message.replyMessage?.senderId != null &&
+                            Number(message.replyMessage.senderId) === m.data.qq
+                        ) {
                             lastReply = true
                             break
                         }
@@ -357,7 +362,7 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
 
                             message.replyMessage = {
                                 ...replyMsg,
-                                _id: m.data.id,
+                                _id: replyMsg._id || m.data.id,
                             }
                             if (replyMsg.file) {
                                 message.replyMessage.file = replyMsg.file
@@ -398,9 +403,13 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                                     },
                                 }
                             } else {
-                                getRet = await adapter.getMsg(m.data.id)
+                                try {
+                                    getRet = await adapter.getMsg(m.data.id)
+                                } catch {
+                                    getRet = null
+                                }
                             }
-                            if (getRet.data) {
+                            if (getRet?.data) {
                                 //获取到库里面还没有的历史消息
                                 //暂时先不加回库里了
                                 const data = getRet.data
@@ -427,7 +436,7 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                         if (replyMessage) {
                             message.replyMessage = {
                                 ...replyMessage,
-                                _id: m.data.id,
+                                _id: replyMessage._id || m.data.id,
                             }
                             if (replyMessage.file) {
                                 //兼容旧版本
