@@ -571,6 +571,9 @@ const attachEventHandler = () => {
 
     bot.on('friendNudge', async (data) => {
         debug('friendNudge', data)
+        const action = typeof data?.display_action === 'string' ? data.display_action.trim() : ''
+        if (!action) return
+        const suffix = typeof data?.display_suffix === 'string' ? data.display_suffix : ''
         const roomId = data.user_id
         if (await storage.isChatIgnored(roomId)) return
         const room = await storage.getRoom(roomId)
@@ -579,11 +582,11 @@ const attachEventHandler = () => {
             let msg = ''
             if (data.is_self_send) msg += '你'
             else msg += room.roomName
-            msg += data.display_action
+            msg += action
             if (data.is_self_receive === data.is_self_send) msg += '自己'
             else if (data.is_self_receive) msg += '你'
             else if (data.is_self_send) msg += room.roomName
-            msg += data.display_suffix
+            msg += suffix
             room.lastMessage = {
                 content: msg,
                 username: null,
@@ -609,6 +612,9 @@ const attachEventHandler = () => {
     })
 
     bot.on('groupNudge', async (data) => {
+        const action = typeof data?.display_action === 'string' ? data.display_action.trim() : ''
+        if (!action) return
+        const suffix = typeof data?.display_suffix === 'string' ? data.display_suffix : ''
         const roomId = -Number(data.group_id)
         if (await storage.isChatIgnored(roomId)) return
         const room = await storage.getRoom(roomId)
@@ -630,11 +636,11 @@ const attachEventHandler = () => {
             let msg = ''
             if (senderId === uin) msg += '你'
             else msg += senderName
-            msg += data.display_action
+            msg += action
             if (receiverId === senderId) msg += '自己'
             else if (receiverId === uin) msg += '你'
             else msg += receiverName
-            msg += data.display_suffix
+            msg += suffix
 
             room.lastMessage = {
                 content: msg,

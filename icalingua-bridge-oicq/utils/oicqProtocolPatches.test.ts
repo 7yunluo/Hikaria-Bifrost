@@ -644,3 +644,130 @@ test('recoverParsedReplyMessage restores group self-reply when elem[8] omits msg
     assert.equal(parsedC2C.message[0].data.text, '私聊原消息')
     assert.equal(Buffer.from(parsedC2C.message[0].data.id, 'base64').length, 17)
 })
+
+test('patched Client.prototype.em drops actionless 0x122 poke and internal.sso emits notice.friend.gray_tip', async () => {
+    const { EventEmitter } = require('node:events')
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { Client } = require('oicq-icalingua-plus-plus/lib/client')
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { NTMsgListener } = require('oicq-icalingua-plus-plus/lib/onlinepush')
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { attachOicqGrayTipListener } = require('./oicqGrayTip')
+
+    const fakeClient: any = Object.assign(new EventEmitter(), {
+        uin: 100001,
+        uid: 'u_self_uid_001',
+        sync_finished: true,
+        config: { useNT: true },
+        fl: new Map([[731766106, { user_id: 731766106, nickname: '金蛋', remark: '金蛋', uid: 'u_peer_uid_731' }]]),
+        sl: new Map(),
+        uid2uin_map: new Map(),
+        logger: { debug: () => {}, info: () => {}, warn: () => {} },
+        writeUni: () => {},
+        parseEventType: Client.prototype.parseEventType,
+        em: Client.prototype.em,
+    })
+    attachOicqGrayTipListener(fakeClient)
+
+    const pokes: any[] = []
+    const grayTips: any[] = []
+    fakeClient.on('notice.friend.poke', (ev: any) => pokes.push(ev))
+    fakeClient.on('notice.friend.gray_tip', (ev: any) => grayTips.push(ev))
+
+    // 1. Non-poke first-chat 0x122 gray tip with 2+ template params (previously produced "你undefined自己")
+    const grayTipInner = pb.encode({
+        1: 1,
+        2: 1014,
+        6: 2001,
+        7: [
+            { 1: 'type', 2: 'first_chat' },
+            { 1: 'uin', 2: '731766106' },
+        ],
+        8: '<gtip align="center"><nor txt="你们已经是好友了，现在可以开始聊天了。"/></gtip>',
+        10: 778899,
+    })
+    const ntGrayTipPayload = Buffer.from(
+        pb.encode({
+            1: {
+                1: { 1: 731766106, 2: 'u_peer_uid_731', 5: 100001, 6: 'u_self_uid_001' },
+                2: { 1: 528, 3: 0x122, 6: 1766701000 },
+                3: { 2: grayTipInner },
+            },
+        }),
+    )
+    const ssoGrayTip = { cmd: 'trpc.msg.olpush.OlPushService.MsgPush', payload: ntGrayTipPayload, seq: 1 }
+    await NTMsgListener.call(fakeClient, ssoGrayTip.payload, ssoGrayTip.seq, ssoGrayTip)
+    fakeClient.emit('internal.sso', ssoGrayTip)
+    await new Promise((resolve) => setImmediate(resolve))
+
+    assert.equal(pokes.length, 0)
+    assert.equal(grayTips.length, 1)
+    assert.equal(grayTips[0].user_id, 731766106)
+    assert.equal(grayTips[0].content, '你们已经是好友了，现在可以开始聊天了。')
+    assert.equal(grayTips[0].tips_seq_id, '778899')
+
+    // 2. Real friend poke 0x122 continues to emit notice.friend.poke once and never duplicates as gray_tip
+    const pokeInner = pb.encode({
+        1: 12,
+        2: 1061,
+        7: [
+            { 1: 'uin_str1', 2: '731766106' },
+            { 1: 'uin_str2', 2: '100001' },
+            { 1: 'action_str', 2: '拍了拍' },
+            { 1: 'suffix_str', 2: '的肩膀' },
+        ],
+    })
+    const ntPokePayload = Buffer.from(
+        pb.encode({
+            1: {
+                1: { 1: 731766106, 2: 'u_peer_uid_731', 5: 100001, 6: 'u_self_uid_001' },
+                2: { 1: 528, 3: 0x122, 6: 1766701005 },
+                3: { 2: pokeInner },
+            },
+        }),
+    )
+    const ssoPoke = { cmd: 'trpc.msg.olpush.OlPushService.MsgPush', payload: ntPokePayload, seq: 2 }
+    await NTMsgListener.call(fakeClient, ssoPoke.payload, ssoPoke.seq, ssoPoke)
+    fakeClient.emit('internal.sso', ssoPoke)
+    await new Promise((resolve) => setImmediate(resolve))
+
+    assert.equal(pokes.length, 1)
+    assert.equal(pokes[0].action, '拍了拍')
+    assert.equal(pokes[0].suffix, '的肩膀')
+    assert.equal(grayTips.length, 1)
+
+    // 3. Legacy JCE OnlinePush.ReqPush 528/0x122 path (useNT === false)
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { jce } = require('oicq-icalingua-plus-plus')
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { onlinePushListener } = require('oicq-icalingua-plus-plus/lib/onlinepush')
+    fakeClient.config.useNT = false
+    const sub528Jce = jce.encode([
+        0x122,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        Buffer.from(grayTipInner),
+    ])
+    const reqPushPayload = jce.encodeWrapper(
+        {
+            req: jce.encodeStruct([100001, 0, [[731766106, 0, 528, 0, 0, 1766701010, sub528Jce, 0, 0]], 12345]),
+        },
+        { req_id: 3, service: 'OnlinePush', method: 'SvcReqPushMsg' },
+    )
+    const ssoLegacy = { cmd: 'OnlinePush.ReqPush', payload: reqPushPayload, seq: 3 }
+    onlinePushListener.call(fakeClient, ssoLegacy.payload, ssoLegacy.seq)
+    fakeClient.emit('internal.sso', ssoLegacy)
+    await new Promise((resolve) => setImmediate(resolve))
+
+    assert.equal(pokes.length, 1)
+    assert.equal(grayTips.length, 2)
+    assert.equal(grayTips[1].user_id, 731766106)
+    assert.equal(grayTips[1].content, '你们已经是好友了，现在可以开始聊天了。')
+})

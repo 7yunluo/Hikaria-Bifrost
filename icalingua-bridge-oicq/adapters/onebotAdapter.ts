@@ -353,10 +353,11 @@ const attachEventHandler = () => {
                         msg += '<ica:img>'
                         break
                     case 'nor':
-                        msg += nor.txt
+                        if (typeof nor.txt === 'string') msg += nor.txt
                         break
                 }
             }
+            if (!msg.trim()) return
             room.lastMessage = {
                 content: msg.replace(/<ica:img>/g, ''),
                 username: null,
