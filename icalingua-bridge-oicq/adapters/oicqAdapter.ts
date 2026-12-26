@@ -1,5 +1,10 @@
 import '../utils/oicqProtocolPatches'
-import { normalizeImageSummary } from '../utils/oicqProtocolPatches'
+import {
+    type FriendGrayTipEventData,
+    normalizeImageSummary,
+    renderFriendGrayTipForRoom,
+    resolveFriendPokeRoomId,
+} from '../utils/oicqProtocolPatches'
 import type {
     FlashTransferProtocolClient,
     FlashTransferRequest,
@@ -677,15 +682,19 @@ const eventHandlers = {
         startOfflineRecoveryWatcher(4000)
     },
     async friendPoke(data: FriendPokeEventData) {
-        const roomId = data.operator_id == bot.uin ? data.user_id : data.operator_id
-        if (await storage.isChatIgnored(roomId)) return
+        const action = typeof data?.action === 'string' ? data.action.trim() : ''
+        if (!action) return
+        const roomId = resolveFriendPokeRoomId(data, bot.uin)
+        if (!roomId || (await storage.isChatIgnored(roomId))) return
         const room = await storage.getRoom(roomId)
         if (room) {
-            room.utime = data.time * 1000
+            const eventTimeMs = Number(data.time) > 0 ? Number(data.time) * 1000 : Date.now()
+            const eventDate = new Date(eventTimeMs)
+            room.utime = Math.max(Number(room.utime || 0), eventTimeMs)
             let msg = ''
             if (data.operator_id != bot.uin) msg += room.roomName
             else msg += '你'
-            msg += data.action
+            msg += action
             if (data.operator_id == data.target_id) msg += '自己'
             else if (data.target_id != bot.uin) msg += room.roomName
             else msg += '你'
@@ -693,18 +702,18 @@ const eventHandlers = {
             room.lastMessage = {
                 content: msg,
                 username: null,
-                timestamp: formatDate('hh:mm'),
+                timestamp: formatDate('hh:mm', eventDate),
                 userId: data.operator_id,
             }
             const message: Message = {
                 username: '',
                 content: msg,
                 senderId: data.operator_id,
-                timestamp: formatDate('hh:mm:ss'),
-                date: formatDate('yyyy/MM/dd'),
-                _id: data.time,
+                timestamp: formatDate('hh:mm:ss', eventDate),
+                date: formatDate('yyyy/MM/dd', eventDate),
+                _id: `poke-${eventTimeMs}-${roomId}-${data.operator_id}-${data.target_id}`,
                 system: true,
-                time: data.time * 1000,
+                time: eventTimeMs,
                 files: [],
             }
             clients.addMessage(roomId, message)
@@ -713,7 +722,70 @@ const eventHandlers = {
             storage.addMessage(roomId, message)
         }
     },
+    async friendGrayTip(data: FriendGrayTipEventData) {
+        if (!bot) return
+        const roomId = Number(data?.user_id || 0)
+        if (!roomId || (await storage.isChatIgnored(roomId))) return
+        const room = await storage.getRoom(roomId)
+        if (!room) return
+        const content = renderFriendGrayTipForRoom(data, {
+            selfUin: bot.uin,
+            selfUid: (bot as any).uid,
+            peerUin: roomId,
+            peerName: room.roomName,
+            resolveUinName: (uin, fallbackName) => {
+                if (uin === roomId && room.roomName) return room.roomName
+                const friend = bot.fl?.get?.(uin)
+                if (friend) return friend.remark || friend.nickname || fallbackName || String(uin)
+                const stranger = bot.sl?.get?.(uin)
+                if (stranger) return stranger.nickname || fallbackName || String(uin)
+                return fallbackName || String(uin)
+            },
+            resolveUidToUin: (uid) => (bot as any).uid2uin_map?.get?.(uid),
+        })
+        if (!content) return
+        const eventTimeMs = Number(data.time) > 0 ? Number(data.time) * 1000 : Date.now()
+        const eventDate = new Date(eventTimeMs)
+        const messageId = data.tips_seq_id
+            ? `notice-graytip-${roomId}-${data.tips_seq_id}`
+            : `notice-graytip-${eventTimeMs}-${roomId}-${data.busi_type || 0}-${data.busi_id || 0}-${data.templ_id || 0}-${data.random || 0}`
+        if (data.tips_seq_id) {
+            try {
+                const existing = await storage.getMessage(roomId, messageId)
+                if (existing) return
+            } catch {
+                // ignore storage dedup lookup failure
+            }
+        }
+        const prevUtime = Number(room.utime || 0)
+        if (eventTimeMs >= prevUtime) {
+            room.utime = eventTimeMs
+            room.lastMessage = {
+                content,
+                username: null,
+                timestamp: formatDate('hh:mm', eventDate),
+                userId: roomId,
+            }
+        }
+        const message: Message = {
+            username: '',
+            content,
+            senderId: 10000,
+            timestamp: formatDate('hh:mm:ss', eventDate),
+            date: formatDate('yyyy/MM/dd', eventDate),
+            _id: messageId,
+            system: true,
+            time: eventTimeMs,
+            files: [],
+        }
+        clients.addMessage(roomId, message)
+        clients.updateRoom(room)
+        storage.updateRoom(room.roomId, room)
+        storage.addMessage(roomId, message)
+    },
     async groupPoke(data: GroupPokeEventData) {
+        const action = typeof data?.action === 'string' ? data.action.trim() : ''
+        if (!action) return
         if (await storage.isChatIgnored(-data.group_id)) return
         const room = await storage.getRoom(-data.group_id)
         if (room) {
@@ -729,7 +801,7 @@ const eventHandlers = {
             let msg = ''
             if (data.operator_id !== bot.uin) msg += operator
             else msg += '你'
-            msg += data.action
+            msg += action
             if (data.user_id !== bot.uin) msg += user
             else if (data.operator_id === bot.uin) msg += '自己'
             else msg += '你'
@@ -1297,9 +1369,7 @@ const loginHandlers = {
         if (config.autoSyncNotificationSettings === true) {
             void syncQQNotificationSettings()
         } else {
-            void qqNotificationSync
-                .warmCaches()
-                .catch((error) => console.warn('预热 QQ 通知设置缓存失败:', error))
+            void qqNotificationSync.warmCaches().catch((error) => console.warn('预热 QQ 通知设置缓存失败:', error))
         }
         if (loginForm.onlineStatus) {
             void targetBot
@@ -1337,11 +1407,7 @@ const loginHandlers = {
     },
     qrcode(data: QrcodeEventData) {
         const rawImage: unknown = data?.image
-        const buf = Buffer.isBuffer(rawImage)
-            ? rawImage
-            : rawImage instanceof Uint8Array
-              ? Buffer.from(rawImage)
-              : null
+        const buf = Buffer.isBuffer(rawImage) ? rawImage : rawImage instanceof Uint8Array ? Buffer.from(rawImage) : null
         if (!buf || buf.length === 0) {
             console.error('qrcode event received empty or invalid image:', rawImage)
             loginError = true
@@ -1450,6 +1516,7 @@ const getEventHandlerEntries = (): OicqEventEntry[] => [
     ['system.offline', eventHandlers.onOffline],
     ['internal.offline', eventHandlers.onInternalOffline],
     ['notice.friend.poke', eventHandlers.friendPoke],
+    ['notice.friend.gray_tip', eventHandlers.friendGrayTip],
     ['notice.group.poke', eventHandlers.groupPoke],
     ['notice.group.sign', eventHandlers.groupSign],
     ['notice.group.essence', eventHandlers.groupEssence],
