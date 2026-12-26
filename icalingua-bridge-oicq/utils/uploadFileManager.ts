@@ -533,6 +533,63 @@ export const getUploadedFileName = (hash: string): string | undefined => {
 }
 
 /**
+ * 将已持久化在磁盘上的文件导入上传缓存（供定时发送等跨重启任务复用 adapter.sendMessage）
+ */
+export const importCompletedUploadFile = (fileName: string, hash: string, sourceFilePath: string): boolean => {
+    if (!isValidUploadHash(hash)) return false
+    let stat: fs.Stats
+    try {
+        stat = fs.statSync(sourceFilePath)
+        if (!stat.isFile()) return false
+    } catch {
+        return false
+    }
+    ensureTempDir()
+    const now = Date.now()
+    const existing = fileMap.get(hash)
+    if (existing && existing.size === stat.size && isDiskFileValid(existing)) {
+        existing.fileName = fileName || existing.fileName
+        existing.completed = true
+        existing.verified = true
+        existing.completedAt = now
+        existing.deleteOnRelease = false
+        touchEntry(hash, existing, now)
+        return true
+    }
+    if (existing && existing.activeRefs === 0) {
+        removeEntryAndFile(hash, existing)
+    }
+    const targetPath = path.join(tempDir, `upload-${hash}`)
+    try {
+        fs.copyFileSync(sourceFilePath, targetPath)
+        const totalChunks = getTotalChunks(stat.size)
+        const offsets = new Set<number>()
+        for (let i = 0; i < totalChunks; i++) {
+            offsets.add(i * CHUNK_SIZE)
+        }
+        const entry: UploadingFile = {
+            fileName: fileName || path.basename(sourceFilePath),
+            filePath: targetPath,
+            size: stat.size,
+            uploadedOffsets: offsets,
+            fd: null,
+            lastActivity: now,
+            completed: true,
+            verified: true,
+            completedAt: now,
+            activeRefs: 0,
+            deleteOnRelease: false,
+        }
+        fileMap.set(hash, entry)
+        return true
+    } catch (e) {
+        unlinkQuietly(targetPath)
+        console.error('Failed to import persisted upload file:', e)
+        return false
+    }
+}
+
+/**
  * 显式删除已上传的文件（若正在使用则延迟到最后一个引用释放时删除）
  */
 export const deleteUploadedFile = (hash: string) => {

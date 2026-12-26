@@ -1,6 +1,7 @@
 import express from 'express'
 import sendImgTokenManager from '../utils/sendImgTokenManager'
 import { getStickerSyncManager } from '../utils/stickerSyncManager'
+import { getScheduledMessageManager } from '../utils/scheduledMessageManager'
 import { config } from './configManager'
 import type oicqAdapter from '../adapters/oicqAdapter'
 import { json } from 'body-parser'
@@ -35,10 +36,29 @@ const requireStickerSyncToken = (req, res, next) => {
 
 export const initExpress = (adapter: typeof oicqAdapter) => {
     const stickerSync = getStickerSyncManager(config.stickerSyncDir)
+    const scheduledMessages = getScheduledMessageManager(
+        config.scheduledMessagesFile,
+        config.scheduledMediaDir,
+    )
 
     app.post('/api/:token/sendMessage', requireSendToken, parser, (req, res) => {
         adapter.sendMessage(req.body)
         res.sendStatus(202).end()
+    })
+
+    app.post('/api/:token/scheduledMessages', requireSendToken, parser, async (req, res) => {
+        try {
+            if (!req.body || typeof req.body !== 'object') {
+                return res.status(400).json({ ok: false, error: '定时消息参数无效' })
+            }
+            const result = await scheduledMessages.create(req.body)
+            res.status(200).json({ ok: true, ...result })
+        } catch (error) {
+            res.status(400).json({
+                ok: false,
+                error: error instanceof Error ? error.message : String(error),
+            })
+        }
     })
 
     app.get('/api/sticker-sync/file', requireStickerSyncToken, async (req, res) => {

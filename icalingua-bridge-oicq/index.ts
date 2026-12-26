@@ -5,6 +5,7 @@ import { init as initSocketIo } from './providers/socketIoProvider'
 import onebotAdapter from './adapters/onebotAdapter'
 import milkyAdapter from './adapters/milkyAdapter'
 import { cleanupOnStartup, configureUploadCache, setTempDir } from './utils/uploadFileManager'
+import { getScheduledMessageManager } from './utils/scheduledMessageManager'
 
 process.on('unhandledRejection', (error) => {
     console.error('UnhandledException: ', error)
@@ -42,6 +43,7 @@ const gracefulShutdown = async () => {
     if (shuttingDown) return
     shuttingDown = true
     console.log('Closing database connection...')
+    getScheduledMessageManager().stop()
     try {
         await adapter.logOut()
     } catch (e) {

@@ -11,6 +11,7 @@ import registerFileMgrHandler from '../handlers/registerFileMgrHandler'
 import gfsTokenManager from '../utils/gfsTokenManager'
 import { getStickerSyncManager } from '../utils/stickerSyncManager'
 import { getDraftSyncManager } from '../utils/draftSyncManager'
+import { getScheduledMessageManager } from '../utils/scheduledMessageManager'
 import { initVoiceSidecarClient } from '../clients/VoiceSidecarClient'
 import fs from 'fs'
 import type oicqAdapter from '../adapters/oicqAdapter'
@@ -49,6 +50,22 @@ export const init = (adapter: typeof oicqAdapter) => {
     getDraftSyncManager(config.draftSyncFile).setBroadcastHandler((event, sourceSocketId) => {
         const target = sourceSocketId ? io.to('authed').except(sourceSocketId) : io.to('authed')
         target.emit('draftSyncUpdated', event)
+    })
+    const scheduledMessages = getScheduledMessageManager(
+        config.scheduledMessagesFile,
+        config.scheduledMediaDir,
+    )
+    scheduledMessages.setHandlers({
+        dispatch: async (params) => {
+            await adapter.sendMessage(params)
+        },
+        isReady: () => adapter.loggedIn === true,
+        broadcast: (event) => {
+            io.to('authed').emit('scheduledMessagesUpdated', event)
+        },
+    })
+    void scheduledMessages.start().catch((err) => {
+        console.error('ScheduledMessageManager start failed:', err)
     })
     initVoiceSidecarClient(config.voiceSidecar, {
         emitToAll: (event, payload) => {
@@ -105,6 +122,7 @@ export const init = (adapter: typeof oicqAdapter) => {
                                 historyCursor: true,
                                 stickerSync: true,
                                 draftSync: true,
+                                scheduledMessages: true,
                                 notifyMode: true,
                                 historySyncProgress: true,
                                 syncNotificationSettings: adapter.supportsNotificationSync === true,
@@ -171,7 +189,12 @@ export const init = (adapter: typeof oicqAdapter) => {
     }
 }
 
-export const broadcast = (channel: string, ...args: unknown[]) => io.to('authed').emit(channel, ...args)
+export const broadcast = (channel: string, ...args: unknown[]) => {
+    io.to('authed').emit(channel, ...args)
+    if (channel === 'setOnline') {
+        getScheduledMessageManager().triggerCheck()
+    }
+}
 export const broadcastRoomSettings = (room: Room) => io.to(roomSettingsClients).emit('updateRoom', room, false)
 export const getLegacyRoomSettingsTarget = () => {
     const rooms = io.sockets.adapter.rooms
