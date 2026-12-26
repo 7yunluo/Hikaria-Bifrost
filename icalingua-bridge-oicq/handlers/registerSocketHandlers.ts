@@ -19,6 +19,11 @@ import gfsTokenManager from '../utils/gfsTokenManager'
 import sendImgTokenManager from '../utils/sendImgTokenManager'
 import { getStickerSyncManager } from '../utils/stickerSyncManager'
 import { getDraftSyncManager, type DraftSyncSetInput } from '../utils/draftSyncManager'
+import {
+    getScheduledMessageManager,
+    type ScheduledMessageCreateInput,
+    type ScheduledMessageUpdateInput,
+} from '../utils/scheduledMessageManager'
 import { config, userConfig } from '../providers/configManager'
 import {
     acquireUploadedFile,
@@ -570,6 +575,10 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
     }
     const stickerSync = getStickerSyncManager(config.stickerSyncDir)
     const draftSync = getDraftSyncManager(config.draftSyncFile)
+    const scheduledMessages = getScheduledMessageManager(
+        config.scheduledMessagesFile,
+        config.scheduledMediaDir,
+    )
     socket.on('disconnect', () => {
         flashUploadsClosed = true
         flashUploadTasks.clear()
@@ -668,6 +677,77 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
             }
         }
     })
+    socket.on(
+        'scheduledMessages:list',
+        async (
+            roomIdOrResolve?: number | null | ((res: any) => void),
+            maybeResolve?: (res: any) => void,
+        ) => {
+            const resolve = typeof roomIdOrResolve === 'function' ? roomIdOrResolve : maybeResolve
+            if (typeof resolve !== 'function') return
+            const roomId = typeof roomIdOrResolve === 'number' ? roomIdOrResolve : null
+            try {
+                const snapshot = await scheduledMessages.list(roomId)
+                resolve({ ok: true, ...snapshot })
+            } catch (error) {
+                resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'scheduledMessages:create',
+        async (payload: ScheduledMessageCreateInput | undefined, resolve?: (res: any) => void) => {
+            try {
+                if (!payload || typeof payload !== 'object') {
+                    throw new Error('定时消息参数无效')
+                }
+                const result = await scheduledMessages.create(payload)
+                resolve?.({ ok: true, ...result })
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'scheduledMessages:update',
+        async (payload: ScheduledMessageUpdateInput | undefined, resolve?: (res: any) => void) => {
+            try {
+                if (!payload || typeof payload !== 'object') {
+                    throw new Error('修改定时消息参数无效')
+                }
+                const result = await scheduledMessages.update(payload)
+                resolve?.({ ok: true, ...result })
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'scheduledMessages:cancel',
+        async (payload: { id?: string } | string | undefined, resolve?: (res: any) => void) => {
+            try {
+                const id = typeof payload === 'string' ? payload : payload?.id
+                if (!id) throw new Error('缺少定时消息 ID')
+                const result = await scheduledMessages.cancel(id)
+                resolve?.({ ok: true, ...result })
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'scheduledMessages:sendNow',
+        async (payload: { id?: string } | string | undefined, resolve?: (res: any) => void) => {
+            try {
+                const id = typeof payload === 'string' ? payload : payload?.id
+                if (!id) throw new Error('缺少定时消息 ID')
+                const result = await scheduledMessages.sendNow(id)
+                resolve?.({ ok: true, ...result })
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
     socket.on(
         'flashTransferRequest',
         async (request: FlashTransferRequest, resolve?: (value: FlashTransferResponse) => void) => {

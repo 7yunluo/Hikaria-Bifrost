@@ -21,6 +21,10 @@ type Config = {
     stickerSyncDir?: string
     /** 自定义跨设备草稿同步文件路径（默认 data/drafts.json） */
     draftSyncFile?: string
+    /** 自定义定时消息持久化文件路径（默认 data/scheduled_messages.json） */
+    scheduledMessagesFile?: string
+    /** 自定义定时消息附件持久化目录（默认 data/scheduled_media） */
+    scheduledMediaDir?: string
     /** 是否在登录上线时自动全量覆盖同步已有会话的 QQ 通知设置（默认关闭；新会话出现时始终会自动获取初始 QQ 免打扰设置） */
     autoSyncNotificationSettings?: boolean
     /** 可选的语音通话 Sidecar 配置（默认关闭） */
