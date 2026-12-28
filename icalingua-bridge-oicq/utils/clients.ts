@@ -83,8 +83,15 @@ const clients = {
     deleteMessage(messageId: string) {
         broadcast('deleteMessage', messageId)
     },
-    removeMessages(roomId: number, messageIds: string[]) {
-        broadcast('removeMessages', { roomId, messageIds })
+    removeMessages(roomId: number, messageIds: string[], replacementMessage?: Message) {
+        const payload: { roomId: number; messageIds: string[]; replacementMessage?: Message } = {
+            roomId,
+            messageIds,
+        }
+        if (replacementMessage) {
+            payload.replacementMessage = replacementMessage
+        }
+        broadcast('removeMessages', payload)
     },
     setOnline() {
         broadcast('setOnline')

@@ -17,6 +17,7 @@ import { FavoriteRequest, FavoriteResponse } from '@icalingua/types/Favorites'
 import { SelfProfileActionResult, SelfProfileResponse } from '@icalingua/types/SelfProfile'
 import clients from '../utils/clients'
 import { removeMessagesFromStorage } from '../utils/removeMessagesHelper'
+import { createSelfRecallTracker, handleSelfRecalledMessage, isRecalledBySelf } from '../utils/selfRecallHelper'
 import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
 import getSysInfo from '../utils/getSysInfo'
 import {
@@ -69,6 +70,7 @@ let storage: StorageProvider
 let sendOnlineDataInterval: ReturnType<typeof setInterval> | null = null
 let rkeyInterval: ReturnType<typeof setInterval> | null = null
 const activeOnebotRoomFetches = new Map<number, { promise: Promise<FetchRoomHistoryResult>; stopRequested: boolean }>()
+const selfRecallTracker = createSelfRecallTracker()
 let uin: number
 let bkn: number = 0
 let nickname: string
@@ -316,12 +318,28 @@ const attachEventHandler = () => {
         }
     })
     bot.on('friendRecall', async (data) => {
+        const existing = await storage.getMessage(data.user_id, data.message_id)
+        if (existing && Number(existing.senderId) === Number(uin)) {
+            await handleSelfRecalledMessage(storage, data.user_id, String(data.message_id), selfRecallTracker, {
+                selfUin: uin,
+                fallbackSenderId: uin,
+            })
+            return
+        }
         clients.deleteMessage(data.message_id.toString())
         storage.updateMessage(data.user_id, data.message_id, { deleted: true, reveal: false })
     })
     bot.on('groupRecall', async (data) => {
+        const roomId = -data.group_id
+        if (isRecalledBySelf({ selfUin: uin, operatorId: data.operator_id })) {
+            await handleSelfRecalledMessage(storage, roomId, String(data.message_id), selfRecallTracker, {
+                selfUin: uin,
+                fallbackSenderId: data.user_id,
+            })
+            return
+        }
         clients.deleteMessage(data.message_id.toString())
-        storage.updateMessage(-data.group_id, data.message_id, { deleted: true, reveal: false })
+        storage.updateMessage(roomId, data.message_id, { deleted: true, reveal: false })
     })
     bot.on('friendPoke', async (data) => {
         const roomId = data.user_id == uin ? data.target_id : data.user_id
@@ -1344,9 +1362,8 @@ const adapter: typeof oicqAdapter = {
         }
     },
     async deleteMessage(roomId: number, messageId: string) {
-        const res = await bot.deleteMessage(Number(messageId))
-        clients.deleteMessage(messageId)
-        await storage.updateMessage(roomId, messageId, { deleted: true, reveal: false })
+        await bot.deleteMessage(Number(messageId))
+        await handleSelfRecalledMessage(storage, roomId, messageId, selfRecallTracker, { selfUin: uin })
     },
     async getFriendInfo(user_id: number): Promise<FriendInfo> {
         const data = await bot.getStrangerInfo(user_id)

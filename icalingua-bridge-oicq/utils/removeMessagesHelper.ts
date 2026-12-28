@@ -12,6 +12,10 @@ export interface RemoveMessagesResult {
     error?: string
 }
 
+export interface RemoveMessagesOptions {
+    replacementMessage?: Message
+}
+
 const formatLastMessageSummary = (message: Message | undefined): LastMessage => {
     if (!message) {
         return {
@@ -24,7 +28,7 @@ const formatLastMessageSummary = (message: Message | undefined): LastMessage => 
         return {
             content: '[已撤回的消息]',
             timestamp: message.timestamp || (message.time ? formatDate('hh:mm', new Date(message.time)) : ''),
-            username: message.username || '',
+            username: message.system ? '' : message.username || '',
             userId: Number(message.senderId) || 0,
         }
     }
@@ -42,7 +46,7 @@ const formatLastMessageSummary = (message: Message | undefined): LastMessage => 
     return {
         content,
         timestamp: message.timestamp || (message.time ? formatDate('hh:mm', new Date(message.time)) : ''),
-        username: message.username || '',
+        username: message.system ? '' : message.username || '',
         userId: Number(message.senderId) || 0,
     }
 }
@@ -56,6 +60,7 @@ export const removeMessagesFromStorage = async (
     storage: StorageProvider,
     roomId: number,
     messageIds: (string | number)[],
+    options?: RemoveMessagesOptions,
 ): Promise<RemoveMessagesResult> => {
     const normalizedIds = Array.from(
         new Set(
@@ -73,8 +78,12 @@ export const removeMessagesFromStorage = async (
 
     const [prevLatest] = await storage.fetchMessages(roomId, {}, 1)
     const removedIds = await storage.removeMessages(roomId, normalizedIds)
+    const replacementMessage = options?.replacementMessage
+    if (replacementMessage) {
+        await storage.addMessage(roomId, replacementMessage)
+    }
     const broadcastIds = Array.from(new Set([...normalizedIds, ...removedIds]))
-    clients.removeMessages(roomId, broadcastIds)
+    clients.removeMessages(roomId, broadcastIds, replacementMessage)
 
     const room = await storage.getRoom(roomId)
     if (room) {

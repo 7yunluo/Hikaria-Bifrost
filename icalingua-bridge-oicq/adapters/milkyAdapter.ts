@@ -16,6 +16,7 @@ import axios from 'axios'
 import ChatGroup from '@icalingua/types/ChatGroup'
 import clients from '../utils/clients'
 import { removeMessagesFromStorage } from '../utils/removeMessagesHelper'
+import { createSelfRecallTracker, handleSelfRecalledMessage, isRecalledBySelf } from '../utils/selfRecallHelper'
 import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
 import getSysInfo from '../utils/getSysInfo'
 import {
@@ -67,6 +68,7 @@ import crypto from 'crypto'
 let bot: MilkyClient
 let loginForm: LoginForm
 const activeMilkyRoomFetches = new Map<number, { promise: Promise<FetchRoomHistoryResult>; stopRequested: boolean }>()
+const selfRecallTracker = createSelfRecallTracker()
 let storage: StorageProvider
 let sendOnlineDataInterval: ReturnType<typeof setInterval> | null = null
 let rkeyInterval: ReturnType<typeof setInterval> | null = null
@@ -565,6 +567,13 @@ const attachEventHandler = () => {
         const messageId = isGroup
             ? encodeGroupMessageId(Number(data.peer_id), Number(data.sender_id), Number(data.message_seq), 0)
             : encodePrivateMessageId(Number(data.peer_id), Number(data.message_seq), 0, isSelf)
+        if (isRecalledBySelf({ selfUin: uin, operatorId: data.operator_id })) {
+            await handleSelfRecalledMessage(storage, roomId, messageId, selfRecallTracker, {
+                selfUin: uin,
+                fallbackSenderId: data.sender_id,
+            })
+            return
+        }
         clients.deleteMessage(messageId)
         storage.updateMessage(roomId, messageId, { deleted: true, reveal: false })
     })
@@ -1521,8 +1530,7 @@ const adapter: typeof oicqAdapter = {
             } else {
                 await bot.recallPrivateMessage(decoded.peerId, decoded.messageSeq)
             }
-            clients.deleteMessage(messageId)
-            await storage.updateMessage(roomId, messageId, { deleted: true, reveal: false })
+            await handleSelfRecalledMessage(storage, roomId, messageId, selfRecallTracker, { selfUin: uin })
         } catch (e) {
             clients.messageError('撤回失败: ' + e.message)
         }

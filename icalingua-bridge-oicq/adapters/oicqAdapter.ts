@@ -22,6 +22,7 @@ import {
 } from '@icalingua/storage-providers/MessageReactions'
 import { createRecentPrivateMessageDeduplicator } from '@icalingua/storage-providers/MessageId'
 import { removeMessagesFromStorage } from '../utils/removeMessagesHelper'
+import { createSelfRecallTracker, handleSelfRecalledMessage, isRecalledBySelf } from '../utils/selfRecallHelper'
 import BilibiliMiniApp from '@icalingua/types/BilibiliMiniApp'
 import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
 import LoginForm from '@icalingua/types/LoginForm'
@@ -214,6 +215,7 @@ const activeRoomFetches = new Map<number, { promise: Promise<FetchRoomHistoryRes
 const lastCheckedGroupSeq = new Map<number, number>()
 const inFlightHistoryMessages = new Map<string, Message>()
 const recentPrivateMessageDeduplicator = createRecentPrivateMessageDeduplicator()
+const selfRecallTracker = createSelfRecallTracker()
 
 const mapOicqMemberInfo = (raw: MemberInfo): MemberInfo => ({
     ...raw,
@@ -617,24 +619,42 @@ const eventHandlers = {
             console.error(error)
         }
     },
-    friendRecall(data: FriendRecallEventData) {
+    async friendRecall(data: FriendRecallEventData) {
+        const roomId = data.user_id
+        if (isRecalledBySelf({ selfUin: bot.uin, operatorId: data.operator_id })) {
+            await handleSelfRecalledMessage(storage, roomId, data.message_id, selfRecallTracker, {
+                selfUin: bot.uin,
+            })
+            return
+        }
         const recallInfo = {
             time: Date.now(),
             operator_id: String(data.operator_id),
         }
         //clients.deleteMessage(data.message_id)
-        clients.renewMessage(data.user_id, data.message_id, {
+        clients.renewMessage(roomId, data.message_id, {
             deleted: true,
             reveal: false,
             recallInfo: JSON.stringify(recallInfo),
         })
-        storage.updateMessage(data.user_id, data.message_id, {
+        storage.updateMessage(roomId, data.message_id, {
             deleted: true,
             reveal: false,
             recallInfo: JSON.stringify(recallInfo),
         })
     },
     async groupRecall(data: GroupRecallEventData) {
+        const roomId = -data.group_id
+        if (isRecalledBySelf({ selfUin: bot.uin, operatorId: data.operator_id })) {
+            const member = bot.gml instanceof Map ? bot.gml.get(data.group_id)?.get(data.user_id) : null
+            const fallbackUsername = member ? member.card || member.nickname || '' : ''
+            await handleSelfRecalledMessage(storage, roomId, data.message_id, selfRecallTracker, {
+                selfUin: bot.uin,
+                fallbackSenderId: data.user_id,
+                fallbackUsername,
+            })
+            return
+        }
         const operator = (await bot.getGroupMemberInfo(data.group_id, data.operator_id)).data
         const recallInfo = {
             time: Date.now(),
@@ -644,12 +664,12 @@ const eventHandlers = {
             recallInfo.operator_id = `${operator.card || operator.nickname}(${data.operator_id})`
         }
         //clients.deleteMessage(data.message_id)
-        clients.renewMessage(-data.group_id, data.message_id, {
+        clients.renewMessage(roomId, data.message_id, {
             deleted: true,
             reveal: false,
             recallInfo: JSON.stringify(recallInfo),
         })
-        storage.updateMessage(-data.group_id, data.message_id, {
+        storage.updateMessage(roomId, data.message_id, {
             deleted: true,
             reveal: false,
             recallInfo: JSON.stringify(recallInfo),
@@ -3081,8 +3101,7 @@ const adapter = {
     async deleteMessage(roomId: number, messageId: string) {
         const res = await bot.deleteMsg(messageId)
         if (!res.error) {
-            clients.deleteMessage(messageId)
-            await storage.updateMessage(roomId, messageId, { deleted: true, reveal: false })
+            await handleSelfRecalledMessage(storage, roomId, messageId, selfRecallTracker, { selfUin: bot.uin })
         } else {
             clients.notifyError({
                 title: 'Failed to delete message',
