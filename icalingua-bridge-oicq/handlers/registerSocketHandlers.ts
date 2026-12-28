@@ -13,7 +13,11 @@ import type { StickerSearchPage } from '@icalingua/types/StickerSearch'
 import { FavoriteRequest, FavoriteResponse } from '@icalingua/types/Favorites'
 import type { SelfProfileActionResult, SelfProfileResponse } from '@icalingua/types/SelfProfile'
 import { Server, Socket } from 'socket.io'
-import type { MessageReactionRequest } from '@icalingua/types/Message'
+import type {
+    MessageReactionRequest,
+    MessageReactionUsersRequest,
+    MessageReactionUsersResponse,
+} from '@icalingua/types/Message'
 import type oicqAdapter from '../adapters/oicqAdapter'
 import gfsTokenManager from '../utils/gfsTokenManager'
 import sendImgTokenManager from '../utils/sendImgTokenManager'
@@ -237,6 +241,33 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
             reply(error instanceof Error ? error.message : String(error))
         }
     })
+    socket.on(
+        'getMessageReactionUsers',
+        async (request: MessageReactionUsersRequest, reply: (value: MessageReactionUsersResponse) => void) => {
+            if (typeof reply !== 'function') return
+            try {
+                if (!adapter.getMessageReactionUsers) {
+                    reply({
+                        users: [],
+                        totalCount: 0,
+                        isComplete: false,
+                        source: 'partial',
+                        error: '当前 Bridge 适配器不支持查看表情回应成员',
+                    })
+                    return
+                }
+                reply(await adapter.getMessageReactionUsers(request))
+            } catch (error) {
+                reply({
+                    users: [],
+                    totalCount: 0,
+                    isComplete: false,
+                    source: 'partial',
+                    error: error instanceof Error ? error.message : String(error),
+                })
+            }
+        },
+    )
     socket.on('sendGroupPoke', adapter.sendGroupPoke)
     socket.on('sendGroupSign', adapter.sendGroupSign)
     socket.on('reportRead', (messageId: string) => {

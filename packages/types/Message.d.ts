@@ -31,6 +31,7 @@ export interface MessageReaction {
     type: number
     count: number
     is_clicked: boolean
+    user_ids?: number[]
 }
 
 export interface MessageReactionRequest {
@@ -39,6 +40,30 @@ export interface MessageReactionRequest {
     id: string
     type: number
     set: boolean
+}
+
+export interface MessageReactionUsersRequest {
+    roomId: number
+    messageId: string
+    id: string
+    type: number
+}
+
+export interface MessageReactionUser {
+    userId: number
+    nickname: string
+    card?: string
+    role?: string
+    title?: string
+    isSelf?: boolean
+}
+
+export interface MessageReactionUsersResponse {
+    users: MessageReactionUser[]
+    totalCount: number
+    isComplete: boolean
+    source: 'server' | 'cache' | 'partial'
+    error?: string
 }
 
 export default interface Message {

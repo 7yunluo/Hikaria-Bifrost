@@ -130,6 +130,7 @@ export const init = (adapter: typeof oicqAdapter) => {
                                 uploadCache: true,
                                 accountConfig: true,
                                 messageCalendar: true,
+                                messageReactionUsers: typeof adapter.getMessageReactionUsers === 'function',
                                 qrRefresh: true,
                                 voiceCall: config.voiceSidecar?.enabled === true,
                                 disabledFeatures: Array.isArray(adapter.disabledFeatures)

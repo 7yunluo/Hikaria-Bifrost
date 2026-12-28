@@ -16,6 +16,7 @@ import RedisStorageProvider from '@icalingua/storage-providers/RedisStorageProvi
 import SQLStorageProvider from '@icalingua/storage-providers/SQLStorageProvider'
 import {
     applyGroupReaction,
+    fetchGroupReactionUsers,
     notifyGroupMessageSave,
     readGroupReactions,
     sendGroupReaction,
@@ -27,7 +28,11 @@ import BilibiliMiniApp from '@icalingua/types/BilibiliMiniApp'
 import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
 import LoginForm from '@icalingua/types/LoginForm'
 import type Adapter from '@icalingua/types/Adapter'
-import Message, { MessageReactionRequest } from '@icalingua/types/Message'
+import Message, {
+    MessageReactionRequest,
+    MessageReactionUsersRequest,
+    MessageReactionUsersResponse,
+} from '@icalingua/types/Message'
 import MessagePageOptions, { MessagePagination, MessageSearchPagination } from '@icalingua/types/MessagePage'
 import { MessageCalendarResponse } from '@icalingua/types/MessageCalendar'
 import { normalizeCalendarTzOffsetMinutes } from '@icalingua/storage-providers/MessageCalendar'
@@ -2917,6 +2922,55 @@ const adapter = {
     setMessageReaction(request: MessageReactionRequest) {
         return sendGroupReaction(bot, request)
     },
+    getMessageReactionUsers(request: MessageReactionUsersRequest): Promise<MessageReactionUsersResponse> {
+        const oidbSender =
+            typeof (bot as any)?.sendOidbSvcTrpcTcp === 'function'
+                ? (cmd: string, body: Uint8Array) => (bot as any).sendOidbSvcTrpcTcp(cmd, body)
+                : undefined
+        return fetchGroupReactionUsers(
+            {
+                storage,
+                selfId: bot?.uin || 0,
+                selfNick: bot?.nickname || '',
+                pb: pb as any,
+                sendOidbSvcTrpcTcp: oidbSender,
+                publish: clients.renewMessage,
+                resolveMemberInfo: (groupId, userId) => {
+                    const liveMember = bot?.gml?.get(groupId)?.get(userId)
+                    if (liveMember) {
+                        return {
+                            nickname: liveMember.nickname,
+                            card: liveMember.card,
+                            role: liveMember.role,
+                            title: liveMember.title,
+                        }
+                    }
+                    const cached = memberInfoCache.get(`${groupId}:${userId}`)?.info
+                    if (cached) {
+                        return {
+                            nickname: cached.nickname,
+                            card: cached.card,
+                            role: cached.role,
+                            title: cached.title,
+                        }
+                    }
+                    const friend = bot?.fl?.get(userId)
+                    if (friend) {
+                        return {
+                            nickname: friend.remark || friend.nickname,
+                        }
+                    }
+                    if (bot?.uin && userId === bot.uin) {
+                        return {
+                            nickname: bot.nickname,
+                        }
+                    }
+                    return null
+                },
+            },
+            request,
+        )
+    },
     async sendGroupPoke(gin: number, uin: number) {
         const res = await bot.sendGroupPoke(gin, uin)
         if (res.error?.code === 1002) clients.messageError('对方已关闭头像双击功能')
@@ -3139,7 +3193,7 @@ const adapter = {
                 timestamp: message.timestamp,
                 date: message.date,
                 _id: messageId,
-                ...readGroupReactions(data),
+                ...readGroupReactions(data, message.emoji_reactions),
                 time: message.time,
                 role: message.role,
                 title: message.title,
@@ -3344,7 +3398,7 @@ const adapter = {
                             timestamp: formatDate('hh:mm:ss', new Date(data.time * 1000)),
                             date: formatDate('yyyy/MM/dd', new Date(data.time * 1000)),
                             _id: data.message_id,
-                            ...readGroupReactions(data),
+                            ...readGroupReactions(data, action?.existing?.emoji_reactions),
                             time: data.time * 1000,
                             role: (data.sender as MemberBaseInfo).role,
                             title:
@@ -4315,7 +4369,10 @@ const adapter = {
 
 const processMessage = createProcessMessage(adapter)
 
-export default adapter as Omit<typeof adapter, 'setMessageReaction' | 'replayPendingLoginState'> &
-    Pick<Adapter, 'setMessageReaction'> & {
+export default adapter as Omit<
+    typeof adapter,
+    'setMessageReaction' | 'getMessageReactionUsers' | 'replayPendingLoginState'
+> &
+    Pick<Adapter, 'setMessageReaction' | 'getMessageReactionUsers'> & {
         replayPendingLoginState?: (target: Socket) => void
     }
