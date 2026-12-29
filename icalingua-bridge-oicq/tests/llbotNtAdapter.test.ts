@@ -217,6 +217,7 @@ test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, delete
     const listeners = new Map<string, Set<(...args: any[]) => any>>()
     const calls: string[] = []
     let groupMsgMask = 1
+    let lastFlashDownloadReq: any = null
 
     const ctx: LlbotNtContext = {
         qqProtocol: {
@@ -411,14 +412,18 @@ test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, delete
                             cliFileId: 'cli-1',
                             name: 'demo.bin',
                             fileSize: '2048',
-                            sha1Hex: 'abc',
+                            sha1Hex: '0123456789abcdef0123456789abcdef01234567',
+                            md5Hex: '0123456789abcdef0123456789abcdef',
                             fileId: 'tok-1',
                         },
                     ],
                     isEnd: true,
                 },
             ],
-            getFlashFileDownloadUrl: async () => ({ fullUrl: 'https://flash.example.com/dl/demo.bin' }),
+            getFlashFileDownloadUrl: async (opts: any) => {
+                lastFlashDownloadReq = opts
+                return { fullUrl: 'https://flash.example.com/dl/demo.bin' }
+            },
             uploadFlashFile: async (title: string) => ({
                 createFlashTransferResult: {
                     fileSetId: 'fs-new',
@@ -612,6 +617,10 @@ test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, delete
             files: ftList.data,
         })
         assert.equal(ftUrls.data[0].url, 'https://flash.example.com/dl/demo.bin')
+        assert.equal(lastFlashDownloadReq.fileSha1Hex, undefined)
+        assert.equal(lastFlashDownloadReq.fileMd5Hex, undefined)
+        assert.equal(lastFlashDownloadReq.fileSize, 2048)
+        assert.equal(ftUrls.data[0].sha1, '0123456789abcdef0123456789abcdef01234567')
         const ftUpload = await (adapter as any).flashTransferRequest({
             action: 'upload',
             name: 'testpack',

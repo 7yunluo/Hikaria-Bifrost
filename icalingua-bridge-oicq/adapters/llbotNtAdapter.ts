@@ -3497,19 +3497,23 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         for (const file of reqFiles) {
                             if (file?.is_dir) continue
                             const relPath = request.prefix ? `${request.prefix}/${file.name}` : String(file.name || '')
+                            const rawFileSize = Number(file.file_size || 0)
                             const dl = await fileApi.getFlashFileDownloadUrl({
                                 fileSetId: id,
                                 fileUuid: file.cli_fileid || file.physical?.id || '',
                                 fileName: file.name || '',
-                                fileSize: Number(file.file_size || 0) || undefined,
-                                fileSha1Hex: file.sha1 || undefined,
-                                fileMd5Hex: file.md5 || undefined,
+                                // LLBot 的 FlashFileDownloadPreReq.fileSize 是 uint32，超过 4 GiB 会溢出；服务端允许传 0
+                                fileSize:
+                                    Number.isSafeInteger(rawFileSize) && rawFileSize > 0 && rawFileSize <= 0xffffffff
+                                        ? rawFileSize
+                                        : undefined,
+                                // 不传 fileSha1Hex/fileMd5Hex：LLBot 会转成原始 bytes 塞进 0x12a9_200，服务端按 UTF-8 string 解码会报 155 invalid UTF-8
                                 fileId: file.srv_fileid || undefined,
                             })
                             downloads.push({
                                 path: relPath,
                                 url: dl.fullUrl || dl.url || '',
-                                size: Number(file.file_size || 0),
+                                size: rawFileSize,
                                 sha1: file.sha1 || undefined,
                             })
                         }
