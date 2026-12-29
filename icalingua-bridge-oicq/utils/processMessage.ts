@@ -219,7 +219,7 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                             lastMessage.content += '[Image]'
                         }
                         url = m.data.url || ''
-                        if (typeof m.data.file !== 'string' && !url) {
+                        if (m.data.file && typeof m.data.file !== 'string' && !url) {
                             const md5 = require('crypto').createHash('md5').update(m.data.file).digest('hex')
                             url = getImageUrlByMd5(md5)
                         }
@@ -354,7 +354,9 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                                     content: '',
                                     files: [],
                                 }
-                                if (milkyReply.segments && milkyReply.segments.length > 0) {
+                                if (Array.isArray(milkyReply.oicqSegments) && milkyReply.oicqSegments.length > 0) {
+                                    await processMessage(milkyReply.oicqSegments, replyMsg, {}, roomId)
+                                } else if (milkyReply.segments && milkyReply.segments.length > 0) {
                                     const { milkySegmentsToOicq } = require('./milkySegmentConverter')
                                     await processMessage(milkySegmentsToOicq(milkyReply.segments), replyMsg, {}, roomId)
                                 }

@@ -997,3 +997,240 @@ test('llbotNtAdapter renders gray tips for private self-initiated pokes, qq/raw 
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
+
+test('llbotNtAdapter handles object getCookies with p_skey, { friends, categories } getFriendsFallback, group sc, and reply to image/stored messages', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-nt-friends-reply-test-'))
+    const listeners = new Map<string, Set<(...args: any[]) => any>>()
+    const emit = async (event: string, payload: any) => {
+        for (const fn of listeners.get(event) || []) {
+            await fn(payload)
+        }
+    }
+
+    const remoteImageMsg: any = {
+        msgId: 'src-pic',
+        msgTime: 1700000005,
+        msgSeq: 50,
+        msgRandom: 0,
+        senderUid: 'u_12345',
+        senderUin: 12345,
+        peerUid: '20001',
+        peerUin: 20001,
+        sendNickName: 'Alice',
+        chatType: NT_CHAT_TYPE.Group,
+        elements: [
+            {
+                elementType: NT_ELEMENT_TYPE.Pic,
+                picElement: {
+                    fileUuid: 'EhQ_reply_pic',
+                    originImageUrl: '/download?appid=1407&fileid=EhQ_reply_pic&spec=0&rkey=TEST',
+                    md5HexStr: '',
+                    picWidth: 120,
+                    picHeight: 80,
+                    picSubType: 0,
+                },
+            },
+        ],
+    }
+
+    const ctx: LlbotNtContext = {
+        qqProtocol: {
+            selfInfo: { uin: 10000, uid: 'u_self', nick: 'SelfBot' },
+        },
+        app: {
+            async sendMessage() {
+                throw new Error('not used')
+            },
+        },
+        store: {
+            getMsgBySeq: () => undefined,
+        },
+        ntUserApi: {
+            getUidByUin: async (uin: number) => `u_${uin}`,
+            getUserByUin: async (uin: number) => ({ uin, nick: `User${uin}` }),
+            getPSkey: async (domains: string[]) => new Map(domains.map((d) => [d, `pskey_${d}`])),
+        },
+        ntFriendApi: {
+            getFriends: async () => ({
+                friends: [
+                    { uin: 30001, nick: 'Friend1', remark: 'F1', gender: 1, age: 20, categoryId: 2 },
+                    { uin: 30002, nick: 'Friend2', remark: '', gender: 2, age: 18, categoryId: 0 },
+                ],
+                categories: new Map([[0, { categoryId: 0, categoryName: '我的好友' }]]),
+            }),
+            getFriendByUin: async (uin: number) => ({ uin, nick: `Friend${uin}`, remark: '' }),
+            isFriend: async () => true,
+        },
+        ntGroupApi: {
+            getGroups: async () => [
+                {
+                    groupCode: 20001,
+                    groupName: 'TestGroup',
+                    remark: 'MyGrp',
+                    memberCount: 2,
+                    maxMemberCount: 100,
+                    msgMask: 1,
+                },
+            ],
+            getGroup: async () => ({
+                groupCode: 20001,
+                groupName: 'TestGroup',
+                remark: 'MyGrp',
+                memberCount: 2,
+                maxMemberCount: 100,
+                msgMask: 1,
+            }),
+            getGroupMembers: async () => [],
+        },
+        ntMsgApi: {
+            getSingleMsg: async (_peer: any, seq: number) => ({
+                msgList: seq === 50 ? [remoteImageMsg] : [],
+            }),
+            getMsgsBySeqAndCount: async () => ({ msgList: [] }),
+            getLatestMsgSeq: async () => 0,
+            setMsgRead: async () => {},
+        },
+        ntFileApi: {
+            getImageUrl: async (originImageUrl: string) => `https://multimedia.nt.qq.com.cn${originImageUrl}`,
+            getPttUrl: async () => '',
+            getVideoUrl: async () => '',
+        },
+        ntWebApi: {
+            getCookies: async () => ({ uin: 'o10000', skey: '@TEST' }),
+        },
+        on(event, listener) {
+            let set = listeners.get(event)
+            if (!set) {
+                set = new Set()
+                listeners.set(event, set)
+            }
+            set.add(listener)
+            return () => set!.delete(listener)
+        },
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+        dataDir: tmpDir,
+    })
+
+    try {
+        process.env.ICALINGUA_SQLITE_DRIVER = 'node:sqlite'
+        await adapter.start()
+
+        // 1. getCookies 对象转字符串并补齐 p_skey
+        const cookieStr: string = await new Promise((r) => (adapter as any).getCookies('qzone.qq.com', r))
+        const cookieMap = Object.fromEntries(cookieStr.split('; ').map((pair) => pair.split('=')))
+        assert.equal(cookieMap.uin, 'o10000')
+        assert.equal(cookieMap.skey, '@TEST')
+        assert.equal(cookieMap.p_skey, 'pskey_qzone.qq.com')
+
+        // 2. getFriendsFallback 解包 { friends, categories } 并返回 SearchableFriend 完整字段
+        const friends: any[] = await new Promise((r) => (adapter as any).getFriendsFallback(r))
+        assert.equal(friends.length, 2)
+        assert.deepEqual(friends[0], {
+            user_id: 30001,
+            uin: 30001,
+            nick: 'Friend1',
+            nickname: 'Friend1',
+            remark: 'F1',
+            age: 20,
+            sex: 'male',
+            class_id: 2,
+            sc: 'FRIEND1F130001',
+        })
+        assert.equal(friends[1].sex, 'female')
+
+        // 3. getGroups 携带 sc 搜索字段
+        const groups: any[] = await new Promise((r) => (adapter as any).getGroups(r))
+        assert.equal(groups.length, 1)
+        assert.equal(groups[0].sc, 'TESTGROUPMYGRP20001')
+
+        // 4. 回复图片消息（原消息不在本地存储）不再报解析失败，且保留图片 URL 与 Milky ID
+        await emit('nt/message-created', {
+            message: {
+                msgId: 'reply-to-pic',
+                msgTime: 1700000010,
+                msgSeq: 51,
+                msgRandom: 0,
+                senderUid: 'u_67890',
+                senderUin: 67890,
+                peerUid: '20001',
+                peerUin: 20001,
+                sendNickName: 'Bob',
+                chatType: NT_CHAT_TYPE.Group,
+                elements: [
+                    {
+                        elementType: NT_ELEMENT_TYPE.Reply,
+                        replyElement: { replyMsgSeq: 50, senderUin: 12345, replyMsgTime: 1700000005 },
+                    },
+                    {
+                        elementType: NT_ELEMENT_TYPE.Text,
+                        textElement: { content: '好看', atType: 0, atUin: 0 },
+                    },
+                ],
+            },
+        })
+
+        const expectedReplyId = encodeGroupMessageId(20001, 12345, 50, 0)
+        const replyMsgId = encodeGroupMessageId(20001, 67890, 51, 0)
+        const storedReply = await adapter.getMessageFromStorage(-20001, replyMsgId)
+        assert.ok(storedReply)
+        assert.equal(storedReply.content, '好看')
+        assert.equal(storedReply.replyMessage?._id, expectedReplyId)
+        assert.equal(
+            storedReply.replyMessage?.file?.url,
+            'https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=EhQ_reply_pic&spec=0&rkey=TEST',
+        )
+
+        // 5. 回复本地已有消息直接命中存储中的原消息
+        const localOrigId = encodeGroupMessageId(20001, 12345, 60, 0)
+        await emit('nt/message-created', {
+            message: {
+                msgId: 'local-orig',
+                msgTime: 1700000020,
+                msgSeq: 60,
+                msgRandom: 0,
+                senderUid: 'u_12345',
+                senderUin: 12345,
+                peerUid: '20001',
+                peerUin: 20001,
+                sendNickName: 'AliceStored',
+                chatType: NT_CHAT_TYPE.Group,
+                elements: [{ elementType: NT_ELEMENT_TYPE.Text, textElement: { content: 'local text', atType: 0 } }],
+            },
+        })
+        await emit('nt/message-created', {
+            message: {
+                msgId: 'reply-to-local',
+                msgTime: 1700000021,
+                msgSeq: 61,
+                msgRandom: 0,
+                senderUid: 'u_67890',
+                senderUin: 67890,
+                peerUid: '20001',
+                peerUin: 20001,
+                sendNickName: 'Bob',
+                chatType: NT_CHAT_TYPE.Group,
+                elements: [
+                    {
+                        elementType: NT_ELEMENT_TYPE.Reply,
+                        replyElement: { replyMsgSeq: 60, senderUin: 12345, replyMsgTime: 1700000020 },
+                    },
+                    { elementType: NT_ELEMENT_TYPE.Text, textElement: { content: 'reply local', atType: 0 } },
+                ],
+            },
+        })
+        const storedLocalReply = await adapter.getMessageFromStorage(-20001, encodeGroupMessageId(20001, 67890, 61, 0))
+        assert.ok(storedLocalReply)
+        assert.equal(storedLocalReply.replyMessage?._id, localOrigId)
+        assert.equal(storedLocalReply.replyMessage?.username, 'AliceStored')
+        assert.equal(storedLocalReply.replyMessage?.content, 'local text')
+
+        await adapter.stop()
+    } finally {
+        await adapter.stop().catch(() => {})
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})

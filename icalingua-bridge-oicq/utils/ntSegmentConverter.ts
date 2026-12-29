@@ -204,7 +204,8 @@ export async function ntElementsToOicqSegments(
                             senderId: Number(re.senderUin || replyMsg?.senderUin || 0),
                             senderName: replyMsg?.sendMemberName || replyMsg?.sendNickName || null,
                             time: Number(re.replyMsgTime || replyMsg?.msgTime || 0),
-                            segments: replySegments,
+                            // 这里已是 OICQ 段格式，不能放进 Milky 专用的 segments 字段以免被 milkySegmentsToOicq 误转
+                            oicqSegments: replySegments,
                         },
                     },
                 } as unknown as MessageElem)

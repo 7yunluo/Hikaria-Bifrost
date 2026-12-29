@@ -556,38 +556,70 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         )
     }
 
+    const getCookiesString = async (domain: string): Promise<string> => {
+        const raw = await ctx.ntWebApi?.getCookies?.(domain)
+        if (!raw) return ''
+        if (typeof raw === 'string') return raw
+        if (typeof raw === 'object') {
+            const cookiesObj: Record<string, any> = { ...raw }
+            if (!cookiesObj.p_skey && typeof ctx.ntUserApi?.getPSkey === 'function') {
+                try {
+                    const psKeys = await ctx.ntUserApi.getPSkey([domain])
+                    const pSkey =
+                        psKeys instanceof Map
+                            ? psKeys.get(domain)
+                            : psKeys && typeof psKeys === 'object'
+                              ? psKeys[domain]
+                              : undefined
+                    if (pSkey) cookiesObj.p_skey = pSkey
+                } catch {
+                    // getPSkey 失败时继续返回已有 cookies
+                }
+            }
+            return Object.entries(cookiesObj)
+                .filter(([, v]) => v !== undefined && v !== null && v !== '')
+                .map(([k, v]) => `${k}=${v}`)
+                .join('; ')
+        }
+        return ''
+    }
+
     const refreshBkn = async () => {
         try {
-            if (typeof ctx.ntWebApi?.getCookies === 'function') {
-                const cookies = await ctx.ntWebApi.getCookies('qun.qq.com')
-                const match = typeof cookies === 'string' ? cookies.match(/(?:^|;\s*)(?:skey|p_skey)=([^;]+)/) : null
-                if (match?.[1]) {
-                    bkn = parseBknFromSkey(match[1])
-                }
+            const cookies = await getCookiesString('qun.qq.com')
+            const match = cookies ? cookies.match(/(?:^|;\s*)(?:skey|p_skey)=([^;]+)/) : null
+            if (match?.[1]) {
+                bkn = parseBknFromSkey(match[1])
             }
         } catch {
             // bkn 非关键信息，失败保持原值
         }
     }
 
-    const mapNtGroup = (g: any) => ({
-        group_id: Number(g.groupCode),
-        group_name: g.groupName || String(g.groupCode),
-        group_remark: g.remark || '',
-        member_count: Number(g.memberCount || 0),
-        max_member_count: Number(g.maxMemberCount || 0),
-        owner_id: Number(g.ownerUin || 0),
-        admin_flag: g.memberRole === 3 || g.memberRole === 4,
-        last_join_time: 0,
-        last_sent_time: 0,
-        shutup_time_whole: Number(g.groupShutupExpireTime || 0),
-        shutup_time_me: Number(g.personShutupExpireTime || 0),
-        create_time: Number(g.createdAt || 0),
-        grade: 0,
-        active_member_count: 0,
-        avatar_flag: 0,
-        msgMask: g.msgMask,
-    })
+    const mapNtGroup = (g: any) => {
+        const groupId = Number(g.groupCode)
+        const groupName = g.groupName || String(g.groupCode)
+        const groupRemark = g.remark || ''
+        return {
+            group_id: groupId,
+            group_name: groupName,
+            group_remark: groupRemark,
+            member_count: Number(g.memberCount || 0),
+            max_member_count: Number(g.maxMemberCount || 0),
+            owner_id: Number(g.ownerUin || 0),
+            admin_flag: g.memberRole === 3 || g.memberRole === 4,
+            last_join_time: 0,
+            last_sent_time: 0,
+            shutup_time_whole: Number(g.groupShutupExpireTime || 0),
+            shutup_time_me: Number(g.personShutupExpireTime || 0),
+            create_time: Number(g.createdAt || 0),
+            grade: 0,
+            active_member_count: 0,
+            avatar_flag: 0,
+            msgMask: g.msgMask,
+            sc: `${groupName}${groupRemark}${groupId}`.toUpperCase(),
+        }
+    }
 
     const mapNtMember = (m: any, groupId: number) => ({
         group_id: groupId,
@@ -824,6 +856,18 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         }
 
         const oicqElems = await ntElementsToOicqSegments(ntMsg, segmentDeps)
+        // 将 reply 段的原始 seq 编码为 Milky 消息 ID，确保能命中本地存储并支持客户端跳转
+        for (const seg of oicqElems as any[]) {
+            if (seg?.type === 'reply' && seg.data) {
+                const replySeq = Number(seg.data.id)
+                if (Number.isFinite(replySeq) && replySeq > 0) {
+                    const replySenderId = Number(seg.data._milkyReply?.senderId || 0)
+                    seg.data.id = isGroup
+                        ? encodeGroupMessageId(Number(ntMsg.peerUin), replySenderId, replySeq, 0)
+                        : encodePrivateMessageId(Number(ntMsg.peerUin), replySeq, 0, replySenderId === uin)
+                }
+            }
+        }
         const lastMessage: { content?: string } = { content: '' }
         await processMessage(oicqElems, message, lastMessage, roomId, isHistory)
         if (storage && (await storage.isChatIgnored(senderId))) {
@@ -1799,18 +1843,30 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
 
         async getFriendsList(resolve: (friends: any[]) => void) {
             try {
-                const friends = await ctx.ntFriendApi.getFriends(false)
+                const res = await ctx.ntFriendApi.getFriends(false)
+                // ntFriendApi.getFriends 返回 { friends, categories }，兼容旧 mock 直接返回数组
+                const list = Array.isArray(res) ? res : Array.isArray(res?.friends) ? res.friends : []
                 safeCall(
                     resolve,
-                    (friends || []).map((f: any) => ({
-                        user_id: Number(f.uin),
-                        nickname: f.nick || String(f.uin),
-                        remark: f.remark || '',
-                        sex: mapSex(f.sex),
-                        class_id: Number(f.categoryId || 0),
-                    })),
+                    list.map((f: any) => {
+                        const uinNum = Number(f.uin)
+                        const nick = f.nick || String(uinNum)
+                        const remark = f.remark || ''
+                        return {
+                            user_id: uinNum,
+                            uin: uinNum,
+                            nick,
+                            nickname: nick,
+                            remark,
+                            age: Number(f.age || 0),
+                            sex: mapSex(f.gender ?? f.sex),
+                            class_id: Number(f.categoryId || 0),
+                            sc: (nick + remark + uinNum).toUpperCase(),
+                        }
+                    }),
                 )
-            } catch {
+            } catch (err) {
+                logger.error?.('[llbot-nt] getFriendsList error:', err)
                 safeCall(resolve, [])
             }
         },
@@ -3211,7 +3267,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         },
         async getCookies(domain: string, resolve: (cookies: string) => void) {
             try {
-                safeCall(resolve, (await ctx.ntWebApi?.getCookies?.(domain)) || '')
+                safeCall(resolve, await getCookiesString(domain))
             } catch {
                 safeCall(resolve, '')
             }
