@@ -1409,13 +1409,39 @@ test('llbotNtAdapter supports +1 media URLs (image & silk voice), chunked upload
             getGroupMembers: async () => [],
         },
         ntMsgApi: {
-            getSingleMsg: async () => ({ msgList: [] }),
             getMsgsBySeqAndCount: async () => ({ msgList: [] }),
             getLatestMsgSeq: async () => 0,
             setMsgRead: async () => {},
             sendGroupFileMessage: async (groupCode: number, fileId: string, busId: number) => {
                 groupFileCalls.push({ groupCode, fileId, busId })
                 return { retCode: 0 }
+            },
+            getSingleMsg: async (_peer: any, seq: number) => {
+                if (seq === 88) {
+                    return {
+                        msgList: [
+                            {
+                                msgId: '88',
+                                msgTime: 1700000088,
+                                msgSeq: 88,
+                                msgRandom: 0,
+                                senderUid: 'u_sender',
+                                senderUin: 30001,
+                                peerUid: '20001',
+                                peerUin: 20001,
+                                sendNickName: 'Alice',
+                                chatType: NT_CHAT_TYPE.Group,
+                                elements: [
+                                    {
+                                        elementType: NT_ELEMENT_TYPE.File,
+                                        fileElement: { fileUuid: 'f-msg', fileName: '报告.pdf', fileSize: 123 },
+                                    },
+                                ],
+                            },
+                        ],
+                    }
+                }
+                return { msgList: [] }
             },
             sendPrivateFileMessage: async (opts: any) => {
                 privateFileSendCalls.push(opts)
@@ -1428,7 +1454,19 @@ test('llbotNtAdapter supports +1 media URLs (image & silk voice), chunked upload
             getVideoUrl: async () => '',
             getFileUrl: async (fid: string, isGroup: boolean, receiverUid: string) => {
                 getFileUrlCalls.push({ fid, isGroup, receiverUid })
-                return { url: `https://example.com/gfs/${receiverUid}/${fid}` }
+                if (fid === 'f-bad-empty-host') {
+                    return { retCode: 0, url: 'https:///ftn_handler//?fname=' }
+                }
+                if (fid === 'f-bad-ret') {
+                    return { retCode: -1, url: 'https://example.com/should-ignore' }
+                }
+                if (fid === 'f-priv-sent' && receiverUid === 'u_self') {
+                    return { retCode: 0, url: 'https:///ftn_handler//?fname=' }
+                }
+                if (fid === 'f-msg') {
+                    return { retCode: 0, url: `https://example.com/ftn_handler/abcdef/?fname=` }
+                }
+                return { retCode: 0, url: `https://example.com/gfs/${receiverUid}/${fid}` }
             },
             uploadGroupFile: async (_g: number, p: string, name: string) => {
                 assert.deepEqual(fs.readFileSync(p), fileBytes)
@@ -1506,10 +1544,48 @@ test('llbotNtAdapter supports +1 media URLs (image & silk voice), chunked upload
             },
         ])
 
-        // 5. gfs.download 透传群号
+        // 5. gfs.download / gfs.stat / getGroupFileMeta 透传群号，且过滤畸形 ftn_handler URL 与非零 retCode
         const dl = await adapter.acquireGfs(20001).download('f1')
         assert.equal(dl.url, 'https://example.com/gfs/20001/f1')
-        assert.deepEqual(getFileUrlCalls, [{ fid: 'f1', isGroup: true, receiverUid: '20001' }])
+        const st = await adapter.acquireGfs(20001).stat('f1')
+        assert.equal(st.url, 'https://example.com/gfs/20001/f1')
+        const groupMeta = await new Promise<{ url: string }>((resolve) =>
+            adapter.getGroupFileMeta(20001, 'f-bad-empty-host', resolve),
+        )
+        assert.equal(groupMeta.url, '')
+        const groupMetaRet = await new Promise<{ url: string }>((resolve) =>
+            adapter.getGroupFileMeta(20001, 'f-bad-ret', resolve),
+        )
+        assert.equal(groupMetaRet.url, '')
+
+        // 6. getPrivateFileUrl 优先传 selfUid，失败/畸形时回退传 peerUid
+        const privRecvUrl = await new Promise<string>((resolve) =>
+            adapter.getPrivateFileUrl('30001|f-priv-recv|hash', resolve),
+        )
+        assert.equal(privRecvUrl, 'https://example.com/gfs/u_self/f-priv-recv')
+        const privSentUrl = await new Promise<string>((resolve) =>
+            adapter.getPrivateFileUrl('30001|f-priv-sent|hash', resolve),
+        )
+        assert.equal(privSentUrl, 'https://example.com/gfs/u_30001/f-priv-sent')
+
+        // 7. getMsgNewURL 支持群文件消息元素并补全 fname
+        const groupFileMsgId = encodeGroupMessageId(20001, 30001, 88, 0)
+        const refreshedFileUrl = await new Promise<string>((resolve) => adapter.getMsgNewURL(groupFileMsgId, resolve))
+        assert.equal(
+            refreshedFileUrl,
+            `https://example.com/ftn_handler/abcdef/?fname=${encodeURIComponent('报告.pdf')}`,
+        )
+
+        assert.deepEqual(getFileUrlCalls, [
+            { fid: 'f1', isGroup: true, receiverUid: '20001' },
+            { fid: 'f1', isGroup: true, receiverUid: '20001' },
+            { fid: 'f-bad-empty-host', isGroup: true, receiverUid: '20001' },
+            { fid: 'f-bad-ret', isGroup: true, receiverUid: '20001' },
+            { fid: 'f-priv-recv', isGroup: false, receiverUid: 'u_self' },
+            { fid: 'f-priv-sent', isGroup: false, receiverUid: 'u_self' },
+            { fid: 'f-priv-sent', isGroup: false, receiverUid: 'u_30001' },
+            { fid: 'f-msg', isGroup: true, receiverUid: '20001' },
+        ])
 
         await adapter.stop()
     } finally {

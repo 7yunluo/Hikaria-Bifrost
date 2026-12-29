@@ -124,6 +124,7 @@ export interface LlbotNtContext {
     store: {
         getMsgBySeq(peerUid: string, msgSeq: number): NtMessageLike | undefined
         getMsgByRandom?(peerUid: string, msgRandom: number): NtMessageLike | undefined
+        getFileCacheById?(fileId: string): Promise<Array<{ fileName?: string }>> | Array<{ fileName?: string }>
     }
     ntUserApi: any
     ntFriendApi: any
@@ -478,6 +479,50 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             }
         }
         return fallbackRkeyCache
+    }
+
+    const extractValidFileUrl = (res: any, fallbackFileName?: string): string => {
+        if (!res || (typeof res.retCode === 'number' && res.retCode !== 0)) return ''
+        const rawUrl = typeof res.url === 'string' ? res.url.trim() : ''
+        // WHATWG new URL 会把 https:///ftn_handler//... 的 ftn_handler 误解析为 hostname，先拦截空 host 和空 token
+        if (!rawUrl || !/^https?:\/\/[^/]+/i.test(rawUrl) || rawUrl.includes('/ftn_handler//')) return ''
+        if (fallbackFileName && rawUrl.endsWith('?fname=')) {
+            return `${rawUrl}${encodeURIComponent(fallbackFileName)}`
+        }
+        return rawUrl
+    }
+
+    const resolveGroupFileUrl = async (groupId: number, fid: string, fileName?: string): Promise<string> => {
+        if (!groupId || !fid || typeof ctx.ntFileApi?.getFileUrl !== 'function') return ''
+        let resolvedName = fileName || ''
+        if (!resolvedName && typeof ctx.store?.getFileCacheById === 'function') {
+            try {
+                const cached = await ctx.store.getFileCacheById(fid)
+                resolvedName = cached?.[0]?.fileName || ''
+            } catch {
+                // 缓存查询失败不影响取下载地址
+            }
+        }
+        const res = await ctx.ntFileApi.getFileUrl(fid, true, String(groupId))
+        return extractValidFileUrl(res, resolvedName)
+    }
+
+    const resolvePrivateFileUrl = async (fileUuid: string, peerUid?: string, fileName?: string): Promise<string> => {
+        if (!fileUuid || typeof ctx.ntFileApi?.getFileUrl !== 'function') return ''
+        // 0xe37_1200 取收到的私聊文件需传 selfUid，自己发送的私聊文件才需回退传对方 peerUid
+        const candidates = [selfUid, peerUid].filter(
+            (uid, idx, arr): uid is string => Boolean(uid) && arr.indexOf(uid) === idx,
+        )
+        for (const receiverUid of candidates) {
+            try {
+                const res = await ctx.ntFileApi.getFileUrl(fileUuid, false, receiverUid)
+                const url = extractValidFileUrl(res, fileName)
+                if (url) return url
+            } catch {
+                // 尝试下一个 receiverUid 候选
+            }
+        }
+        return ''
     }
 
     const replaceNtImageRkey = async (url: string, forceRefresh = false): Promise<string> => {
@@ -2185,6 +2230,14 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 if (video) {
                     return safeCall(resolve, await segmentDeps.getVideoUrl(video, ntMsg))
                 }
+                const file = ntMsg.elements?.find((e: any) => e.elementType === NT_ELEMENT_TYPE.File)?.fileElement
+                if (file?.fileUuid) {
+                    const url =
+                        decoded.type === 'group'
+                            ? await resolveGroupFileUrl(decoded.groupId, file.fileUuid, file.fileName)
+                            : await resolvePrivateFileUrl(file.fileUuid, peer.peerUid, file.fileName)
+                    return safeCall(resolve, url)
+                }
                 safeCall(resolve, '')
             } catch {
                 safeCall(resolve, '')
@@ -2652,8 +2705,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     return this.ls(pid, start, limit)
                 },
                 async stat(fid: string) {
-                    const res = await ctx.ntFileApi.getFileUrl(fid, true, '')
-                    return { fid, url: res?.url || '' }
+                    return { fid, url: await resolveGroupFileUrl(gid, fid) }
                 },
                 async mkdir(name: string) {
                     return await ctx.ntGroupApi.createGroupFolder(gid, name)
@@ -2682,8 +2734,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     )
                 },
                 async download(fid: string) {
-                    const res = await ctx.ntFileApi.getFileUrl(fid, true, String(gid))
-                    return { url: res?.url || '' }
+                    return { url: await resolveGroupFileUrl(gid, fid) }
                 },
             }
         },
@@ -2695,9 +2746,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 const hasUserPrefix = parts.length >= 2 && /^\d+$/.test(parts[0])
                 const peerUin = hasUserPrefix ? Number(parts[0]) : 0
                 const realFileId = hasUserPrefix ? parts[1] : parts[0]
-                const receiverUid = peerUin > 0 ? (await ctx.ntUserApi.getUidByUin(peerUin)) || selfUid : selfUid
-                const res = await ctx.ntFileApi.getFileUrl(realFileId, false, receiverUid)
-                safeCall(cb, res?.url || '')
+                const peerUid = peerUin > 0 ? (await ctx.ntUserApi.getUidByUin(peerUin)) || '' : ''
+                safeCall(cb, await resolvePrivateFileUrl(realFileId, peerUid))
             } catch {
                 safeCall(cb, '')
             }
@@ -2705,8 +2755,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
 
         async getGroupFileMeta(gin: number, fid: string, resolve: (meta: { url: string }) => void) {
             try {
-                const res = await ctx.ntFileApi.getFileUrl(fid, true, '')
-                safeCall(resolve, { url: res?.url || '' })
+                safeCall(resolve, { url: await resolveGroupFileUrl(gin, fid) })
             } catch {
                 safeCall(resolve, { url: '' })
             }
