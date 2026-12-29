@@ -414,8 +414,8 @@ test('registerSocketHandlers preserves llbotNtAdapter client_upload_version 2 an
             async getSelfNick() {
                 return 'RealNick'
             },
-            async getUidByUin(u: string) {
-                return u === '20002' ? 'u_friend_20002' : ''
+            async getUidByUin(u: number) {
+                return u === 20002 ? 'u_friend_20002' : ''
             },
         },
         ntFriendApi: {},

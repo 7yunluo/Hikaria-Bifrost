@@ -4,6 +4,7 @@
  */
 
 import type { MessageElem } from 'oicq-icalingua-plus-plus'
+import { faceIdToLottie } from '@icalingua/types/LottieFaceType'
 import { MessageElemPlus } from '../types/MessageElemPlus'
 import { buildMilkyForwardJson } from './forwardMessageMeta'
 import { convertLegacyIcalinguaAt, decodeIcalinguaAtName, findIcalinguaAtMarkup } from './icalinguaAt'
@@ -192,7 +193,18 @@ export async function ntElementsToOicqSegments(
                         type: 'face',
                         data: {
                             id: Number(fe.faceIndex),
-                            qlottie: fe.faceType === 3 ? String(fe.faceIndex) : undefined,
+                            qlottie:
+                                fe.faceType === 3
+                                    ? String(
+                                          fe.stickerId ||
+                                              faceIdToLottie.get(Number(fe.faceIndex))?.lottieId ||
+                                              fe.faceIndex,
+                                      )
+                                    : undefined,
+                            extra:
+                                fe.faceType === 3 && fe.resultId !== undefined
+                                    ? JSON.stringify({ resultId: fe.resultId })
+                                    : undefined,
                         },
                     } as MessageElem)
                 }
@@ -422,10 +434,18 @@ export interface NtForwardNodeInput {
     msgTime?: number
 }
 
+export interface NtFaceExtraOptions {
+    packId?: string
+    stickerId?: string
+    stickerType?: number
+    resultId?: string
+    faceText?: string
+}
+
 export interface NtSendElementBuilders {
     text(content: string): any
     at(uin: number, atType: number, display: string): any
-    face(faceId: number, faceType?: number): any
+    face(faceId: number, faceType?: number, extra?: NtFaceExtraOptions): any
     dice(resultId?: string | number): any
     rps(resultId?: string | number): any
     shake(): any
@@ -461,9 +481,17 @@ export const defaultNtSendElementBuilders: NtSendElementBuilders = {
         elementType: NT_ELEMENT_TYPE.Text,
         textElement: { content: display, atType, atUin: uin },
     }),
-    face: (faceId, faceType = 1) => ({
+    face: (faceId, faceType = 1, extra) => ({
         elementType: NT_ELEMENT_TYPE.Face,
-        faceElement: { faceIndex: faceId, faceType, faceText: '' },
+        faceElement: {
+            faceIndex: faceId,
+            faceType,
+            faceText: extra?.faceText ?? '',
+            ...(extra?.packId !== undefined ? { packId: extra.packId } : {}),
+            ...(extra?.stickerId !== undefined ? { stickerId: extra.stickerId } : {}),
+            ...(extra?.stickerType !== undefined ? { stickerType: extra.stickerType } : {}),
+            ...(extra?.resultId !== undefined ? { resultId: extra.resultId } : {}),
+        },
     }),
     dice: (resultId) => ({
         elementType: NT_ELEMENT_TYPE.Face,
@@ -612,9 +640,18 @@ export const parseTextContentToNtElements = (
     allowStandaloneQlottie = true,
 ): any[] => {
     if (!rawContent) return []
-    const qlottieMatch = allowStandaloneQlottie ? rawContent.match(/^\[QLottie:\s*([^\],]+),\s*(\d+)\]$/i) : null
+    const qlottieMatch = allowStandaloneQlottie
+        ? rawContent.match(/^\[QLottie:\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*(\d+))?\]$/i)
+        : null
     if (qlottieMatch) {
-        return [builders.face(Number(qlottieMatch[2]), 3)]
+        const faceId = Number(qlottieMatch[2])
+        const lottieMeta = faceIdToLottie.get(faceId) as
+            { packId?: string; lottieId?: string; lottieType?: number } | undefined
+        const stickerId = lottieMeta?.lottieId || qlottieMatch[1]
+        const packId = lottieMeta?.packId || '1'
+        const resultId = qlottieMatch[3]
+        const stickerType = lottieMeta?.lottieType ?? (resultId ? 2 : 1)
+        return [builders.face(faceId, 3, { packId, stickerId, stickerType, resultId })]
     }
 
     const out: any[] = []

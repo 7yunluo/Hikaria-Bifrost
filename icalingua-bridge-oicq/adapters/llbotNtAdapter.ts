@@ -42,10 +42,7 @@ import type {
 } from '@icalingua/types/MessagePage'
 import type { MessageCalendarDay } from '@icalingua/types/MessageCalendar'
 import { applyReactionUserIdChange, normalizeReactionUserIds } from '@icalingua/storage-providers/MessageReactions'
-import {
-    normalizeCalendarTzOffsetMinutes,
-    sortCalendarDaysAscending,
-} from '@icalingua/storage-providers/MessageCalendar'
+import { normalizeCalendarTzOffsetMinutes } from '@icalingua/storage-providers/MessageCalendar'
 import type { Fetch7DaysHistoryOptions, FetchRoomHistoryResult } from '../utils/historySync'
 import {
     buildRoomLastMessageFromMessage,
@@ -255,22 +252,40 @@ const parseImageDimensions = (buf: Buffer): { width: number; height: number } =>
     return { width: 0, height: 0 }
 }
 
-const createStorageInstance = (uin: number, loginForm: LoginForm, dataDir: string): StorageProvider => {
-    const type = loginForm.storageType || 'sqlite'
-    if (type === 'mongodb') {
-        return new MongoStorageProvider(loginForm.mdbConnStr || 'mongodb://localhost', String(uin), console.error)
+export const buildRedisConnStr = (loginForm: {
+    rdsHost?: string
+    rdsPort?: number
+    rdsPassword?: string
+    rdsDb?: number
+}): string => {
+    const rawHost = String(loginForm.rdsHost || '127.0.0.1').trim()
+    if (/^rediss?:\/\//i.test(rawHost)) return rawHost
+    const hasPort = /:\d+$/.test(rawHost)
+    const port = Number(loginForm.rdsPort)
+    const hostPart = hasPort ? rawHost : `${rawHost}:${Number.isFinite(port) && port > 0 ? Math.trunc(port) : 6379}`
+    const authPart = loginForm.rdsPassword ? `:${encodeURIComponent(String(loginForm.rdsPassword))}@` : ''
+    const dbNum = Number(loginForm.rdsDb)
+    const dbPart = Number.isInteger(dbNum) && dbNum >= 0 ? `/${dbNum}` : ''
+    return `redis://${authPart}${hostPart}${dbPart}`
+}
+
+export const createStorageInstance = (uin: number, loginForm: LoginForm, dataDir: string): StorageProvider => {
+    const extended = loginForm as LoginForm & {
+        storageType?: LoginForm['storageType'] | 'mongodb'
+        rdsPort?: number
+        rdsPassword?: string
+        rdsDb?: number
+    }
+    const type = extended.storageType || 'sqlite'
+    if (type === 'mongodb' || type === 'mdb') {
+        const mongo = new MongoStorageProvider(extended.mdbConnStr || 'mongodb://localhost', String(uin), dataDir)
+        mongo.onUpgradeProgress = (progress) => broadcastDatabaseUpgradeProgress(progress)
+        return mongo
     }
     if (type === 'redis') {
-        return new RedisStorageProvider(
-            String(uin),
-            {
-                host: loginForm.rdsHost || '127.0.0.1',
-                port: loginForm.rdsPort || 6379,
-                password: loginForm.rdsPassword,
-                db: loginForm.rdsDb,
-            },
-            console.error,
-        )
+        const redis = new RedisStorageProvider(buildRedisConnStr(extended), String(uin), dataDir)
+        redis.onUpgradeProgress = (progress) => broadcastDatabaseUpgradeProgress(progress)
+        return redis
     }
     if (type === 'pg' || type === 'mysql') {
         const sqlProvider = new SQLStorageProvider(
@@ -1234,7 +1249,14 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             const emojiId = String(data.faceId)
             const isAdd = Boolean(data.isAdd)
 
-            const cached = ctx.store.getMsgBySeq(String(groupId), msgSeq)
+            let cached = ctx.store.getMsgBySeq(String(groupId), msgSeq)
+            // 较老消息可能已从内存缓存过期，回退到服务器拉单条消息获取真实 senderUin
+            if (!cached && typeof ctx.ntMsgApi?.getSingleMsg === 'function') {
+                const singleRes = await ctx.ntMsgApi
+                    .getSingleMsg({ chatType: NT_CHAT_TYPE.Group, peerUid: String(groupId) }, msgSeq)
+                    .catch(() => null)
+                cached = singleRes?.msgList?.[0]
+            }
             const candidateId = cached
                 ? encodeGroupMessageId(groupId, Number(cached.senderUin), msgSeq, 0)
                 : encodeGroupMessageId(groupId, 0, msgSeq, 0)
@@ -1248,8 +1270,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             const nextCount = Number.isFinite(Number(data.count))
                 ? Math.max(0, Number(data.count))
                 : Math.max(0, (prev?.count || 0) + (isAdd ? 1 : -1))
-            const nextUserIds = applyReactionUserIdChange(prev?.user_ids, operatorUin, isAdd)
             const nextClicked = operatorUin === uin ? isAdd : Boolean(prev?.is_clicked)
+            const nextUserIds = applyReactionUserIdChange(prev?.user_ids, operatorUin, isAdd, uin, nextClicked)
             if (nextCount <= 0 && nextUserIds.length === 0) {
                 if (idx >= 0) list.splice(idx, 1)
             } else {
@@ -3713,7 +3735,11 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         day.previewImageUrl = await replaceNtImageRkey(day.previewImageUrl)
                     }
                 }
-                safeCall(callback, { roomId, tzOffsetMinutes: offset, days: sortCalendarDaysAscending(days) })
+                safeCall(callback, {
+                    roomId,
+                    tzOffsetMinutes: offset,
+                    days: [...days].sort((a, b) => a.epochDay - b.epochDay),
+                })
             } catch {
                 safeCall(callback, { roomId, tzOffsetMinutes: offset, days: [] })
             }
@@ -4031,7 +4057,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         let uploaderUid = String(ctx.qqProtocol.selfInfo?.uid || '').trim()
                         if (!uploaderUid && typeof ctx.ntUserApi?.getUidByUin === 'function') {
                             try {
-                                uploaderUid = String((await ctx.ntUserApi.getUidByUin(String(uin))) || '').trim()
+                                uploaderUid = String((await ctx.ntUserApi.getUidByUin(uin)) || '').trim()
                             } catch {
                                 // 忽略 UID 兜底查询失败
                             }
@@ -4087,10 +4113,15 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                                 if (Number(rawTarget) === uin && selfUid) {
                                     peerUid = selfUid
                                 } else if (typeof ctx.ntUserApi?.getUidByUin === 'function') {
-                                    try {
-                                        peerUid = String((await ctx.ntUserApi.getUidByUin(rawTarget)) || '').trim()
-                                    } catch {
-                                        peerUid = ''
+                                    const targetUinNum = Number(rawTarget)
+                                    if (Number.isSafeInteger(targetUinNum) && targetUinNum > 0) {
+                                        try {
+                                            peerUid = String(
+                                                (await ctx.ntUserApi.getUidByUin(targetUinNum)) || '',
+                                            ).trim()
+                                        } catch {
+                                            peerUid = ''
+                                        }
                                     }
                                 }
                             }

@@ -18,7 +18,12 @@ import {
     ntElementsToOicqSegments,
     parseTextContentToNtElements,
 } from '../utils/ntSegmentConverter'
-import { createLlbotNtAdapter, LlbotNtContext } from '../adapters/llbotNtAdapter'
+import {
+    buildRedisConnStr,
+    createLlbotNtAdapter,
+    createStorageInstance,
+    LlbotNtContext,
+} from '../adapters/llbotNtAdapter'
 import { encodeGroupMessageId, encodePrivateMessageId } from '../utils/milkyMessageId'
 import {
     decodeOidbBase,
@@ -206,10 +211,11 @@ test('parseTextContentToNtElements parses Face, Dice, Rps, IcaAt, and QLottie', 
     assert.equal(elems[7].faceElement.faceIndex, 359)
     assert.equal(elems[7].faceElement.resultId, '2')
 
-    const qlottie = parseTextContentToNtElements('[QLottie: test, 321]', true)
+    const qlottie = parseTextContentToNtElements('[QLottie: 1, 321]', true)
     assert.equal(qlottie.length, 1)
     assert.equal(qlottie[0].faceElement.faceIndex, 321)
     assert.equal(qlottie[0].faceElement.faceType, 3)
+    assert.equal(qlottie[0].faceElement.stickerId, '1')
 })
 
 test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, deleteFriend block, and cleans up on stop', async () => {
@@ -3210,6 +3216,201 @@ test('llbotNtAdapter: 群荣誉 Map pSkey 拆包、群精华 msgRandom 回查与
         assert.equal(sysMsgs['llbot_group:77777:1001:1:0'].comment, '求过')
     } finally {
         await adapter.stop().catch(() => {})
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})
+
+test('llbotNtAdapter: 存储实例化(mdb/mongodb/redis)、闪传 getUidByUin 数字类型、老消息表情回应与 QLottie', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-nt-misc-'))
+    const listeners = new Map<string, Set<(...args: any[]) => any>>()
+    const uidQueries: any[] = []
+    const getSingleMsgCalls: number[] = []
+
+    const redisUrl = buildRedisConnStr({
+        rdsHost: '127.0.0.1',
+        rdsPort: 6380,
+        rdsPassword: 'p@ss',
+        rdsDb: 2,
+    })
+    assert.equal(redisUrl, 'redis://:p%40ss@127.0.0.1:6380/2')
+    assert.equal(buildRedisConnStr({ rdsHost: 'rediss://cache.example.com/1' }), 'rediss://cache.example.com/1')
+
+    const mdbStorage = createStorageInstance(
+        10001,
+        { ...emptyLoginForm, storageType: 'mdb', mdbConnStr: 'mongodb://127.0.0.1:27017/test' },
+        tmpDir,
+    ) as any
+    assert.equal(mdbStorage.connStr, 'mongodb://127.0.0.1:27017/test')
+    assert.equal(mdbStorage.id, '10001')
+
+    const mongoStorage = createStorageInstance(
+        10001,
+        { ...emptyLoginForm, storageType: 'mongodb' as any, mdbConnStr: 'mongodb://127.0.0.1:27017/test2' },
+        tmpDir,
+    ) as any
+    assert.equal(mongoStorage.connStr, 'mongodb://127.0.0.1:27017/test2')
+
+    const redisStorage = createStorageInstance(
+        10001,
+        { ...emptyLoginForm, storageType: 'redis', rdsHost: '127.0.0.1', rdsPort: 6380, rdsDb: 3 } as any,
+        tmpDir,
+    ) as any
+    assert.equal(redisStorage.connStr, 'redis://127.0.0.1:6380/3')
+    assert.equal(redisStorage.qid, 'eqq:10001')
+
+    // QLottie 超级表情发送与接收
+    const diceElems = parseTextContentToNtElements('[QLottie: 33,358,5]', true)
+    assert.equal(diceElems[0]?.faceElement?.faceIndex, 358)
+    assert.equal(diceElems[0]?.faceElement?.faceType, 3)
+    assert.equal(diceElems[0]?.faceElement?.stickerId, '33')
+    assert.equal(diceElems[0]?.faceElement?.packId, '1')
+    assert.equal(diceElems[0]?.faceElement?.stickerType, 2)
+    assert.equal(diceElems[0]?.faceElement?.resultId, '5')
+
+    const lottieElems = parseTextContentToNtElements('[QLottie: 1,311]', true)
+    assert.equal(lottieElems[0]?.faceElement?.stickerId, '1')
+    assert.equal(lottieElems[0]?.faceElement?.packId, '1')
+    assert.equal(lottieElems[0]?.faceElement?.stickerType, 1)
+
+    const parsedSegments = await ntElementsToOicqSegments(
+        {
+            msgId: '1',
+            msgTime: 1,
+            msgSeq: 1,
+            msgRandom: 1,
+            senderUid: 'u_1',
+            senderUin: 1,
+            peerUid: '1',
+            peerUin: 1,
+            sendNickName: 'n',
+            chatType: NT_CHAT_TYPE.Group,
+            elements: [
+                {
+                    elementType: NT_ELEMENT_TYPE.Face,
+                    faceElement: { faceIndex: 311, faceType: 3, stickerId: '1', resultId: '2' },
+                },
+            ],
+        },
+        {
+            getImageUrl: async () => '',
+            getPttUrl: async () => '',
+            getVideoUrl: async () => '',
+        },
+    )
+    assert.equal((parsedSegments[0] as any)?.data?.qlottie, '1')
+    assert.equal((parsedSegments[0] as any)?.data?.extra, JSON.stringify({ resultId: '2' }))
+
+    const ctx: LlbotNtContext = {
+        app: { sendMessage: async () => null as any },
+        qqProtocol: {
+            selfInfo: { uin: '10001', uid: 'u_self', nick: '自己' },
+            sendPB: async (cmd: string, pb?: Buffer | Uint8Array) => {
+                const reqBase = decodeOidbBase(Buffer.from(pb || []))
+                const peerBuf = decodeRawPbFields(reqBase.body).find((f) => f.fieldNo === 1 && f.bytes)?.bytes
+                return {
+                    cmd,
+                    pb: encodeOidbBase(
+                        0x93d7,
+                        1,
+                        encodeMessageField(1, [
+                            encodeVarintField(1, 0),
+                            encodeBytesField(3, peerBuf || Buffer.alloc(0)),
+                        ]),
+                    ),
+                }
+            },
+        },
+        store: { getMsgBySeq: () => undefined },
+        ntUserApi: {
+            getUidByUin: async (u: any) => {
+                uidQueries.push(u)
+                return `u_${u}`
+            },
+        },
+        ntFriendApi: {},
+        ntGroupApi: { getGroup: async () => ({ groupCode: 20001, groupName: 'G', msgMask: 1 }) },
+        ntMsgApi: {
+            getSingleMsg: async (_peer: any, seq: number) => {
+                getSingleMsgCalls.push(seq)
+                return { msgList: [{ msgSeq: seq, senderUin: 30001, msgRandom: 123 }] }
+            },
+        },
+        ntFileApi: {},
+        on(event, listener) {
+            let set = listeners.get(event)
+            if (!set) {
+                set = new Set()
+                listeners.set(event, set)
+            }
+            set.add(listener)
+            return () => set!.delete(listener)
+        },
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        dataDir: tmpDir,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+    })
+
+    try {
+        await adapter.start()
+        const storage = (adapter as any).storage
+        const oldMsgId = encodeGroupMessageId(20001, 30001, 777, 0)
+        await storage.addRoom({
+            roomId: -20001,
+            roomName: 'G',
+            utime: 1700000000000,
+            lastMessage: { content: 'hi', timestamp: '00:00' },
+        })
+        await storage.addMessage(-20001, {
+            _id: oldMsgId,
+            senderId: 30001,
+            username: 'Alice',
+            content: 'old',
+            timestamp: '00:00:00',
+            date: '2026/01/01',
+            time: 1700000000000,
+            files: [],
+        })
+
+        // store 缓存未命中时应回查 getSingleMsg 拿 senderUin 再更新表情回应
+        for (const fn of listeners.get('nt/group-message-reaction') || []) {
+            await fn({
+                groupCode: 20001,
+                msgSeq: 777,
+                operatorUin: 10001,
+                faceId: '66',
+                type: 1,
+                count: 1,
+                isAdd: true,
+            })
+        }
+        assert.deepEqual(getSingleMsgCalls, [777])
+        const updated = await storage.getMessage(-20001, oldMsgId)
+        assert.equal(updated.emoji_reactions?.[0]?.id, '66')
+        assert.equal(updated.emoji_reactions?.[0]?.is_clicked, true)
+        assert.deepEqual(updated.emoji_reactions?.[0]?.user_ids, [10001])
+
+        // 闪传私聊发送卡片传给 getUidByUin 的必须是 number
+        const sendRes = await adapter.flashTransferRequest({
+            action: 'send',
+            fileset_id: '11111111-1111-1111-1111-111111111111',
+            group: false,
+            target: '20002',
+        })
+        assert.equal(sendRes.ok, true)
+        assert.deepEqual(uidQueries, [20002])
+        assert.equal(typeof uidQueries[0], 'number')
+
+        // fetchMessageCalendar 应按 epochDay 升序返回数组
+        const calRes = await new Promise<any>((resolve) => adapter.fetchMessageCalendar(-20001, 480, resolve))
+        assert.equal(Array.isArray(calRes.days), true)
+    } finally {
+        await adapter.stop().catch(() => {})
+        await mdbStorage.close?.().catch(() => {})
+        await mongoStorage.close?.().catch(() => {})
+        await redisStorage.close?.().catch(() => {})
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
