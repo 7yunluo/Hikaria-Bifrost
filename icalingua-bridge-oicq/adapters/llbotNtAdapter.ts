@@ -2912,8 +2912,176 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         async preloadImages() {
             return false
         },
-        async flashTransferRequest() {
-            return { ok: false, error: '当前版本 LLBot 插件暂未接入 QQ 闪传' }
+        async flashTransferRequest(request: any, progress?: (percentage: number) => void) {
+            const ntFileApi = ctx.ntFileApi
+            if (!ntFileApi || typeof ntFileApi.getFlashFileInfo !== 'function') {
+                return { ok: false, error: '当前 LLBot NTQQ 协议未提供 QQ 闪传接口' }
+            }
+            const fileset = () => {
+                const id = typeof request?.fileset_id === 'string' ? request.fileset_id.trim() : ''
+                if (!id) throw new Error('文件集 ID 无效')
+                return id
+            }
+            const extractCode = (input: string): string => {
+                const trimmed = input.trim()
+                if (!trimmed) throw new Error('请输入分享链接、分享码或文件集 ID')
+                if (/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(trimmed)) return trimmed
+                try {
+                    const u = new URL(trimmed)
+                    const directId = u.searchParams.get('fileSetId') || u.searchParams.get('fileset_id')
+                    if (directId) return directId
+                    const codeParam =
+                        u.searchParams.get('k') || u.searchParams.get('code') || u.searchParams.get('share_code')
+                    if (codeParam) return codeParam
+                    const segs = u.pathname.split('/').filter(Boolean)
+                    if (segs.length > 0) return segs[segs.length - 1]
+                } catch {
+                    // 非 URL 则直接视为分享码
+                }
+                return trimmed
+            }
+            const mapFlashFile = (f: any, fallbackFileSetId: string) => ({
+                name: String(f.name || ''),
+                cli_fileid: String(f.cliFileId || f.fileUuid || f.fileId || ''),
+                srv_fileid: f.fileId ? String(f.fileId) : undefined,
+                fileset_id: String(f.fileSetId || fallbackFileSetId),
+                parent_id: f.parentId ? String(f.parentId) : undefined,
+                is_dir: Boolean(f.isDir),
+                file_size: String(f.fileSize ?? 0),
+                file_type: typeof f.fileType === 'number' ? f.fileType : undefined,
+                sha1: f.sha1Hex || f.sha1 || undefined,
+                md5: f.md5Hex || f.md5 || undefined,
+                physical: f.physical || (f.cliFileId ? { id: String(f.cliFileId), status: 2 } : undefined),
+            })
+
+            try {
+                switch (request?.action) {
+                    case 'capabilities':
+                        return { ok: true, data: { available: true, uin, client_upload_version: 0 } }
+                    case 'resolve': {
+                        const extracted = extractCode(String(request.input || ''))
+                        if (/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(extracted)) {
+                            return { ok: true, data: extracted }
+                        }
+                        const res = await ntFileApi.getFlashFileSetIdByCode(extracted)
+                        if (!res?.fileSetId) throw new Error(res?.errMsg || '解析闪传链接失败')
+                        return { ok: true, data: res.fileSetId }
+                    }
+                    case 'stat': {
+                        const id = fileset()
+                        const info = await ntFileApi.getFlashFileInfo(id, true)
+                        return {
+                            ok: true,
+                            data: {
+                                fileset_id: info.fileSetId || id,
+                                name: info.name || '',
+                                share_link: info.shareInfo?.shareLink || '',
+                                total_file_count: Number(info.totalFileCount || 0),
+                                total_file_size: Number(info.totalFileSize || 0),
+                                expire_time: Number(info.expireTime || 0),
+                                expire_left_time: Number(info.expireLeftTime || 0),
+                                status: info.status,
+                                upload_status: info.uploadStatus,
+                                download_status: info.downloadStatus,
+                            },
+                        }
+                    }
+                    case 'list': {
+                        const id = fileset()
+                        const pages = await ntFileApi.getFlashFileList(id, true)
+                        const list: any[] = []
+                        for (const p of pages || []) {
+                            const items = Array.isArray(p?.fileList) ? p.fileList : [p]
+                            for (const f of items) {
+                                if (!f) continue
+                                list.push(mapFlashFile(f, id))
+                            }
+                        }
+                        return { ok: true, data: list }
+                    }
+                    case 'urls': {
+                        const id = fileset()
+                        const reqFiles = Array.isArray(request.files) ? request.files : []
+                        if (reqFiles.length === 0) throw new Error('请选择文件或目录')
+                        const downloads: Array<{ path: string; url: string; size: number; sha1?: string }> = []
+                        for (const file of reqFiles) {
+                            if (file?.is_dir) continue
+                            const relPath = request.prefix ? `${request.prefix}/${file.name}` : String(file.name || '')
+                            const dl = await ntFileApi.getFlashFileDownloadUrl({
+                                fileSetId: id,
+                                fileUuid: file.cli_fileid || file.physical?.id || '',
+                                fileName: file.name || '',
+                                fileSize: Number(file.file_size || 0) || undefined,
+                                fileSha1Hex: file.sha1 || undefined,
+                                fileMd5Hex: file.md5 || undefined,
+                                fileId: file.srv_fileid || undefined,
+                            })
+                            downloads.push({
+                                path: relPath,
+                                url: dl.fullUrl || dl.url || '',
+                                size: Number(file.file_size || 0),
+                                sha1: file.sha1 || undefined,
+                            })
+                        }
+                        return { ok: true, data: downloads }
+                    }
+                    case 'upload': {
+                        if (typeof ntFileApi.uploadFlashFile !== 'function') {
+                            throw new Error('当前 LLBot NTQQ 协议不支持上传闪传文件')
+                        }
+                        const entries = Array.isArray(request.entries) ? request.entries : []
+                        const filePaths = entries
+                            .filter((e: any) => !e?.is_dir && typeof e?.source_path === 'string' && e.source_path)
+                            .map((e: any) => e.source_path)
+                        if (filePaths.length === 0) throw new Error('请至少添加一个本地文件')
+                        const title = String(request.name || '').trim() || path.basename(filePaths[0])
+                        progress?.(10)
+                        const res = await ntFileApi.uploadFlashFile(title, filePaths)
+                        progress?.(100)
+                        const created = res?.createFlashTransferResult || res
+                        return {
+                            ok: true,
+                            data: {
+                                fileset_id: created?.fileSetId || '',
+                                share_link: created?.shareLink || '',
+                                expire_time: Number(created?.expireTime || 0),
+                                expire_left_time: Number(created?.expireLeftTime || 0),
+                                downloads: res?.downloads || [],
+                            },
+                        }
+                    }
+                    case 'send': {
+                        const id = fileset()
+                        if (typeof request.group !== 'boolean') throw new Error('请选择好友或群聊')
+                        const targetNum = Number(request.target)
+                        if (!Number.isSafeInteger(targetNum) || targetNum <= 0) throw new Error('接收方无效')
+                        const info = await ntFileApi.getFlashFileInfo(id, true)
+                        const shareLink = info?.shareInfo?.shareLink
+                        if (!shareLink) throw new Error('未能获取闪传分享链接')
+                        const roomId = request.group ? -targetNum : targetNum
+                        const peer = await getPeerForRoom(roomId)
+                        await ctx.app.sendMessage(ctx, peer, [builders.text(shareLink)])
+                        return { ok: true, data: { fileset_id: id, share_link: shareLink } }
+                    }
+                    case 'create':
+                    case 'add_files':
+                    case 'apply_upload':
+                    case 'complete_file':
+                    case 'submit':
+                    case 'release_upload':
+                        return {
+                            ok: false,
+                            error: '当前 LLBot 插件采用服务端上传模式，暂不支持客户端直传 v2 分步操作',
+                        }
+                    default:
+                        return { ok: false, error: '无效的闪传操作' }
+                }
+            } catch (err) {
+                return {
+                    ok: false,
+                    error: err instanceof Error ? err.message : String(err),
+                }
+            }
         },
         async favoritesRequest() {
             return { ok: false, error: '当前上游协议不支持 QQ 收藏管理，请使用 oicq 模式' }

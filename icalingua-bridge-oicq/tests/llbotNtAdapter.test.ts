@@ -301,6 +301,48 @@ test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, delete
                 url: `https://example.com/dl?uid=${uid}`,
             }),
             uploadGroupFile: async () => ({ fileId: 'f_up', busId: 102 }),
+            getFlashFileSetIdByCode: async (code: string) => ({
+                result: 0,
+                errMsg: '',
+                fileSetId: `fs-${code}`,
+            }),
+            getFlashFileInfo: async (id: string) => ({
+                fileSetId: id,
+                name: 'bundle.zip',
+                totalFileCount: '1',
+                totalFileSize: '2048',
+                shareInfo: { shareLink: `https://flash.example.com/${id}` },
+                expireTime: '1800000000',
+                expireLeftTime: 3600,
+                status: 2,
+                uploadStatus: 4,
+                downloadStatus: 0,
+            }),
+            getFlashFileList: async (id: string) => [
+                {
+                    fileList: [
+                        {
+                            fileSetId: id,
+                            cliFileId: 'cli-1',
+                            name: 'demo.bin',
+                            fileSize: '2048',
+                            sha1Hex: 'abc',
+                            fileId: 'tok-1',
+                        },
+                    ],
+                    isEnd: true,
+                },
+            ],
+            getFlashFileDownloadUrl: async () => ({ fullUrl: 'https://flash.example.com/dl/demo.bin' }),
+            uploadFlashFile: async (title: string) => ({
+                createFlashTransferResult: {
+                    fileSetId: 'fs-new',
+                    shareLink: `https://flash.example.com/${title}`,
+                    expireTime: '1800000000',
+                    expireLeftTime: '3600',
+                },
+                downloads: [],
+            }),
         },
         ntWebApi: {
             getCookies: async () => 'skey=@TEST12345',
@@ -463,6 +505,42 @@ test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, delete
             20001,
         )
         assert.ok(calls.includes('send:1'))
+
+        // QQ 闪传全套能力（capabilities/resolve/stat/list/urls/upload/send）
+        const ftCap = await (adapter as any).flashTransferRequest({ action: 'capabilities' })
+        assert.equal(ftCap.ok, true)
+        assert.equal(ftCap.data.available, true)
+        const ftResolved = await (adapter as any).flashTransferRequest({
+            action: 'resolve',
+            input: 'https://flash.example.com/share?k=CODE1',
+        })
+        assert.equal(ftResolved.ok, true)
+        assert.equal(ftResolved.data, 'fs-CODE1')
+        const ftStat = await (adapter as any).flashTransferRequest({ action: 'stat', fileset_id: 'fs-CODE1' })
+        assert.equal(ftStat.data.name, 'bundle.zip')
+        const ftList = await (adapter as any).flashTransferRequest({ action: 'list', fileset_id: 'fs-CODE1' })
+        assert.equal(ftList.data.length, 1)
+        assert.equal(ftList.data[0].cli_fileid, 'cli-1')
+        const ftUrls = await (adapter as any).flashTransferRequest({
+            action: 'urls',
+            fileset_id: 'fs-CODE1',
+            files: ftList.data,
+        })
+        assert.equal(ftUrls.data[0].url, 'https://flash.example.com/dl/demo.bin')
+        const ftUpload = await (adapter as any).flashTransferRequest({
+            action: 'upload',
+            name: 'testpack',
+            entries: [{ relative_path: 'a.txt', source_path: '/tmp/a.txt', is_dir: false, size: 1 }],
+        })
+        assert.equal(ftUpload.ok, true)
+        assert.equal(ftUpload.data.fileset_id, 'fs-new')
+        const ftSend = await (adapter as any).flashTransferRequest({
+            action: 'send',
+            fileset_id: 'fs-new',
+            group: true,
+            target: 20001,
+        })
+        assert.equal(ftSend.ok, true)
 
         // stop() 彻底卸载所有监听
         await adapter.stop()
