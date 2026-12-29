@@ -57,7 +57,7 @@ import { createGroupMembersFetcher } from '../utils/groupMembersFetch'
 import { createSelfRecallTracker, handleSelfRecalledMessage, isRecalledBySelf } from '../utils/selfRecallHelper'
 import { encodeGroupMessageId, encodePrivateMessageId, decodeMessageId } from '../utils/milkyMessageId'
 import { removeMessagesFromStorage } from '../utils/removeMessagesHelper'
-import { normalizeNotifyMode, notifyModeToPriority, priorityToNotifyMode } from '../utils/notifyMode'
+import { inferNotifyMode, normalizeNotifyMode, notifyModeToPriority, priorityToNotifyMode } from '../utils/notifyMode'
 import { pickUsableAtName } from '../utils/mentionDisplay'
 import { acquireUploadedFile, isValidUploadHash, releaseUploadedFile } from '../utils/uploadFileManager'
 import { setSilkRecordsDir, setSilkExternalDecoder } from '../utils/silkDecode'
@@ -982,17 +982,52 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         const room = await ensureRoomWithNotifyMode(roomId, roomName)
         const { message, lastMessage } = await convertNtMessageToIca(ntMsg, roomId, false)
 
+        if (!room.priority) {
+            room.priority = isGroup ? 2 : 4
+        }
+
         const msgTimeMs = Number(message.time || Date.now())
-        if (shouldUpdateRoomLastMessage(room, msgTimeMs, lastMessage.content)) {
+        // 新建会话时 createRoom 会填入当前毫秒级时间戳，可能略快于秒级 msgTime，需以 !timestamp 兜底更新首条摘要
+        if (shouldUpdateRoomLastMessage(room, msgTimeMs, lastMessage.content) || !room.lastMessage?.timestamp) {
             room.utime = Math.max(Number(room.utime || 0), msgTimeMs)
             room.lastMessage = buildRoomLastMessageFromMessage(message, lastMessage.content || '', uin)
         }
-        if (!isSelf && !message.hide) {
-            room.unreadCount = (room.unreadCount || 0) + 1
-            if (message.at) room.atMessageId = String(message._id)
-        } else if (isSelf) {
-            room.unreadCount = 0
+
+        if (message.at && !message.hide) {
+            room.at = message.at
+            room.atMessageId = String(message._id)
         }
+
+        // 与 oicqAdapter / milkyAdapter 对齐：由服务端下发 notify 事件，由客户端根据通知模式决定是否弹窗
+        if (message.system !== true && !message.hide) {
+            const notifyImage =
+                (message.file?.type?.startsWith('image/') && message.file.url) ||
+                message.files?.find((f) => f?.type?.startsWith('image/') && f.url)?.url ||
+                undefined
+            const previewBody = (lastMessage.content || room.lastMessage?.content || message.content || '').trim()
+            broadcast('notify', {
+                priority: room.priority,
+                notifyMode: inferNotifyMode(room),
+                roomId,
+                at: message.at || false,
+                isSelfMsg: isSelf,
+                image: notifyImage,
+                data: {
+                    title: room.roomName,
+                    body: (isGroup ? `${message.username}: ` : '') + previewBody,
+                    hasReply: true,
+                    replyPlaceholder: 'Reply to ' + room.roomName,
+                },
+            })
+        }
+
+        if (isSelf) {
+            room.unreadCount = 0
+            room.at = false
+        } else if (!message.hide && message.system !== true) {
+            room.unreadCount = (room.unreadCount || 0) + 1
+        }
+        if (!room.at) room.atMessageId = null
 
         await storage.addMessage(roomId, message)
         await storage.updateRoom(roomId, room)
@@ -1393,13 +1428,17 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             await refreshBkn()
             attachEventHandlers()
 
-            sendOnlineDataInterval = setInterval(() => sendOnlineState(), 60 * 1000)
+            // 必须调用 sendOnlineData() 同步下发按 utime DESC 排序的 setAllRooms 快照，避免客户端收到 onlineData 后用未重排缓存覆盖列表
+            sendOnlineDataInterval = setInterval(
+                () => void adapterImpl.sendOnlineData().catch(console.error),
+                60 * 1000,
+            )
             sendOnlineDataInterval.unref?.()
             bknInterval = setInterval(() => void refreshBkn(), 30 * 60 * 1000)
             bknInterval.unref?.()
 
             broadcast('login', { uin, nick: nickname, sysInfo: getSysInfo() + backendInfo })
-            sendOnlineState()
+            await adapterImpl.sendOnlineData()
 
             if (config.autoSyncNotificationSettings) {
                 void adapterImpl.syncNotificationSettings().catch((err: unknown) => {
@@ -3213,10 +3252,12 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             return storage?.addRoom(room)
         },
         updateRoom(roomId: number, room: Partial<Room>) {
-            return storage?.updateRoom(roomId, room)
+            return clients.applyRoomUpdate(storage, roomId, room)
         },
-        removeChat(roomId: number) {
-            return storage?.removeRoom(roomId)
+        async removeChat(roomId: number) {
+            if (!storage) return
+            await storage.removeRoom(roomId)
+            await clients.refreshRooms(storage)
         },
         async fetchMessages(
             roomId: number,

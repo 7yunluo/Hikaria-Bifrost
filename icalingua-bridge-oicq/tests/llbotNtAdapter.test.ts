@@ -1706,3 +1706,331 @@ test('socketIoProvider closes without sending Socket.IO DISCONNECT packet (41) a
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
+
+test('llbotNtAdapter sendOnlineData publishes utime-sorted setAllRooms snapshot and updateRoom routes read state through syncRead', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-room-order-test-'))
+    const privKey = ed.utils.randomPrivateKey()
+    const pubKeyHex = Buffer.from(await ed.getPublicKey(privKey)).toString('hex')
+    const port = await new Promise<number>((resolve, reject) => {
+        const probe = net.createServer()
+        probe.listen(0, '127.0.0.1', () => {
+            const addr = probe.address()
+            if (addr && typeof addr === 'object') {
+                probe.close(() => resolve(addr.port))
+            } else {
+                probe.close(() => reject(new Error('failed to allocate port')))
+            }
+        })
+        probe.on('error', reject)
+    })
+
+    configureBridge({
+        host: '127.0.0.1',
+        port,
+        pubKey: pubKeyHex,
+        serverToken: '',
+        dataDir: tmpDir,
+        autoSyncNotificationSettings: false,
+    })
+
+    const listeners = new Map<string, Set<(...args: any[]) => any>>()
+    const ctx: LlbotNtContext = {
+        qqProtocol: {
+            selfInfo: { uin: 10000, uid: 'u_self', nick: 'SelfBot' },
+        },
+        app: {
+            sendMessage: async () => {
+                throw new Error('unexpected sendMessage')
+            },
+        },
+        store: {
+            getMsgBySeq: () => undefined,
+        },
+        ntUserApi: {
+            getUidByUin: async (u: number) => `u_${u}`,
+        },
+        ntFriendApi: {
+            getFriendByUin: async () => null,
+            isFriend: async () => true,
+        },
+        ntGroupApi: {
+            getGroup: async () => ({ groupCode: '20001', groupName: 'NotifyGroup' }),
+            getGroups: async () => [],
+        },
+        ntMsgApi: {},
+        ntFileApi: {
+            getImageUrl: async () => 'https://example.com/notify.png',
+            getPttUrl: async () => '',
+            getVideoUrl: async () => '',
+        },
+        on(event, listener) {
+            let set = listeners.get(event)
+            if (!set) {
+                set = new Set()
+                listeners.set(event, set)
+            }
+            set.add(listener)
+            return () => set!.delete(listener)
+        },
+    }
+    const emitNt = async (event: string, payload: any) => {
+        for (const fn of listeners.get(event) || []) {
+            await fn(payload)
+        }
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        dataDir: tmpDir,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+    })
+
+    let server: Awaited<ReturnType<typeof startBridgeServer>> | null = null
+    let ws: WebSocket | null = null
+    const events: Array<{ name: string; args: any[] }> = []
+
+    try {
+        await adapter.start()
+        const storage = (adapter as any).storage
+        assert.ok(storage)
+        await storage.addRoom({
+            roomId: 101,
+            roomName: 'Older',
+            index: 0,
+            unreadCount: 2,
+            priority: 4,
+            utime: 1000,
+            users: [],
+            lastMessage: { content: 'old', timestamp: '10:00' },
+            at: true,
+            atMessageId: 'm1',
+        })
+        await storage.addRoom({
+            roomId: 102,
+            roomName: 'Newer',
+            index: 0,
+            unreadCount: 0,
+            priority: 4,
+            utime: 3000,
+            users: [],
+            lastMessage: { content: 'new', timestamp: '10:02' },
+            at: false,
+            atMessageId: null,
+        })
+        await storage.addRoom({
+            roomId: 103,
+            roomName: 'Middle',
+            index: 0,
+            unreadCount: 0,
+            priority: 4,
+            utime: 2000,
+            users: [],
+            lastMessage: { content: 'mid', timestamp: '10:01' },
+            at: false,
+            atMessageId: null,
+        })
+
+        server = await startBridgeServer(adapter as any, { managedLogin: true })
+
+        await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('timeout waiting for auth snapshot')), 5000)
+            ws = new WebSocket(`ws://127.0.0.1:${port}/socket.io/?EIO=4&transport=websocket`)
+            ws.on('error', reject)
+            ws.on('message', async (raw) => {
+                const msg = raw.toString()
+                if (msg.startsWith('0')) {
+                    ws!.send('40')
+                } else if (msg.startsWith('42["requireAuth"')) {
+                    const [, salt] = JSON.parse(msg.slice(2))
+                    const sig = Buffer.from(await ed.sign(salt, privKey)).toString('hex')
+                    ws!.send(`42${JSON.stringify(['auth', sig, 'main', true])}`)
+                } else if (msg.startsWith('42[')) {
+                    const [name, ...args] = JSON.parse(msg.slice(2))
+                    events.push({ name, args })
+                    if (name === 'setAllRooms') {
+                        clearTimeout(timer)
+                        resolve()
+                    }
+                }
+            })
+        })
+
+        const initialSnapshot = events.find((e) => e.name === 'setAllRooms')
+        assert.deepEqual(
+            initialSnapshot!.args[0].map((r: any) => r.roomId),
+            [102, 103, 101],
+        )
+
+        // 模拟 sendOnlineData() 周期刷新：应推送按 utime DESC 排序的 setAllRooms
+        events.length = 0
+        await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('timeout waiting for refresh snapshot')), 5000)
+            const check = () => {
+                if (events.some((e) => e.name === 'onlineData') && events.some((e) => e.name === 'setAllRooms')) {
+                    clearTimeout(timer)
+                    resolve()
+                    return
+                }
+                setTimeout(check, 10)
+            }
+            void adapter.sendOnlineData()
+            check()
+        })
+        const refreshed = events.find((e) => e.name === 'setAllRooms')
+        assert.deepEqual(
+            refreshed!.args[0].map((r: any) => r.roomId),
+            [102, 103, 101],
+        )
+
+        // updateRoom 传已读状态时应通过 clients.applyRoomUpdate 广播 syncRead
+        events.length = 0
+        await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('timeout waiting for syncRead')), 5000)
+            const check = () => {
+                if (events.some((e) => e.name === 'syncRead' && e.args[0] === 101)) {
+                    clearTimeout(timer)
+                    resolve()
+                    return
+                }
+                setTimeout(check, 10)
+            }
+            void adapter.updateRoom(101, { unreadCount: 0, at: false, atMessageId: null })
+            check()
+        })
+        const updatedRoom = await storage.getRoom(101)
+        assert.equal(updatedRoom.unreadCount, 0)
+        assert.equal(updatedRoom.at, false)
+        assert.equal(updatedRoom.atMessageId, null)
+
+        // removeChat 应触发刷新后的 setAllRooms
+        events.length = 0
+        await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('timeout waiting for setAllRooms after removeChat')), 5000)
+            const check = () => {
+                if (events.some((e) => e.name === 'setAllRooms')) {
+                    clearTimeout(timer)
+                    resolve()
+                    return
+                }
+                setTimeout(check, 10)
+            }
+            void adapter.removeChat(103)
+            check()
+        })
+        const afterRemove = events.find((e) => e.name === 'setAllRooms')
+        assert.deepEqual(
+            afterRemove!.args[0].map((r: any) => r.roomId),
+            [102, 101],
+        )
+
+        // 普通群消息（带 @ 与图片）应广播 notify 事件并写入 room.at / room.atMessageId
+        events.length = 0
+        await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('timeout waiting for incoming notify')), 5000)
+            const check = () => {
+                if (events.some((e) => e.name === 'notify')) {
+                    clearTimeout(timer)
+                    resolve()
+                    return
+                }
+                setTimeout(check, 10)
+            }
+            void emitNt('nt/message-created', {
+                message: {
+                    msgId: '501',
+                    msgTime: 1700000501,
+                    msgSeq: 501,
+                    msgRandom: 0,
+                    senderUid: 'u_alice',
+                    senderUin: 30001,
+                    peerUid: '20001',
+                    peerUin: 20001,
+                    peerName: 'NotifyGroup',
+                    sendNickName: 'Alice',
+                    chatType: NT_CHAT_TYPE.Group,
+                    elements: [
+                        {
+                            elementType: NT_ELEMENT_TYPE.Text,
+                            textElement: { content: '@SelfBot', atType: NT_AT_TYPE.One, atUin: 10000 },
+                        },
+                        {
+                            elementType: NT_ELEMENT_TYPE.Text,
+                            textElement: { content: ' hi', atType: NT_AT_TYPE.Unknown, atUin: 0 },
+                        },
+                        {
+                            elementType: NT_ELEMENT_TYPE.Pic,
+                            picElement: {
+                                fileUuid: 'pic-notify',
+                                originImageUrl: 'https://example.com/notify.png',
+                                md5HexStr: 'abcd',
+                                picWidth: 100,
+                                picHeight: 100,
+                                picSubType: 0,
+                            },
+                        },
+                    ],
+                },
+            })
+            check()
+        })
+        const notifyEv = events.find((e) => e.name === 'notify')
+        assert.ok(notifyEv)
+        assert.equal(notifyEv.args[0].roomId, -20001)
+        assert.equal(notifyEv.args[0].priority, 2)
+        assert.equal(notifyEv.args[0].notifyMode, 1)
+        assert.equal(notifyEv.args[0].at, true)
+        assert.equal(notifyEv.args[0].isSelfMsg, false)
+        assert.equal(notifyEv.args[0].image, 'https://example.com/notify.png')
+        assert.equal(notifyEv.args[0].data.title, 'NotifyGroup')
+        assert.ok(String(notifyEv.args[0].data.body).startsWith('Alice: '))
+        const groupRoomAfterMention = await storage.getRoom(-20001)
+        assert.equal(groupRoomAfterMention.at, true)
+        assert.ok(groupRoomAfterMention.atMessageId)
+
+        // 自己发送消息后应清空 room.at 与 room.atMessageId 并广播 isSelfMsg=true 的 notify
+        events.length = 0
+        await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('timeout waiting for self notify')), 5000)
+            const check = () => {
+                if (events.some((e) => e.name === 'notify' && e.args[0].isSelfMsg === true)) {
+                    clearTimeout(timer)
+                    resolve()
+                    return
+                }
+                setTimeout(check, 10)
+            }
+            void emitNt('nt/message-sent', {
+                message: {
+                    msgId: '502',
+                    msgTime: 1700000502,
+                    msgSeq: 502,
+                    msgRandom: 0,
+                    senderUid: 'u_self',
+                    senderUin: 10000,
+                    peerUid: '20001',
+                    peerUin: 20001,
+                    peerName: 'NotifyGroup',
+                    sendNickName: 'SelfBot',
+                    chatType: NT_CHAT_TYPE.Group,
+                    elements: [
+                        {
+                            elementType: NT_ELEMENT_TYPE.Text,
+                            textElement: { content: '收到', atType: NT_AT_TYPE.Unknown, atUin: 0 },
+                        },
+                    ],
+                },
+            })
+            check()
+        })
+        const groupRoomAfterSelf = await storage.getRoom(-20001)
+        assert.equal(groupRoomAfterSelf.at, false)
+        assert.equal(groupRoomAfterSelf.atMessageId, null)
+        assert.equal(groupRoomAfterSelf.unreadCount, 0)
+    } finally {
+        ws?.close()
+        await server?.close().catch(() => {})
+        await adapter.stop().catch(() => {})
+        resetBridgeConfig()
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})
