@@ -56,6 +56,7 @@ export interface NtMessageLike {
     clientSeq?: number
     memberRole?: number
     forwardAvatar?: string
+    msgStyle?: { bubbleId?: number }
 }
 
 export interface NtSegmentResolverDeps {

@@ -238,15 +238,15 @@ test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, delete
                         ]),
                     ])
                     const body = Buffer.concat([encodeVarintField(3, 1), friendDnd])
-                    return { cmd, pb: encodeOidbBase(0xfd4, 1, body).toString('hex') }
+                    return { cmd, pb: encodeOidbBase(0xfd4, 1, body) }
                 }
                 if (cmd === 'OidbSvcTrpcTcp.0x93d7_1') {
-                    const reqBase = decodeOidbBase(Buffer.from(pb))
+                    const reqBase = decodeOidbBase(Buffer.from(pb || []))
                     const peer = decodeRawPbFields(reqBase.body).find((f) => f.fieldNo === 1 && f.bytes)?.bytes
                     const body = peer
                         ? encodeMessageField(1, [encodeVarintField(1, 0), encodeBytesField(3, peer)])
                         : Buffer.alloc(0)
-                    return { cmd, pb: encodeOidbBase(0x93d7, 1, body).toString('hex') }
+                    return { cmd, pb: encodeOidbBase(0x93d7, 1, body) }
                 }
                 return { cmd, pb: Buffer.alloc(0) }
             },
@@ -1553,7 +1553,7 @@ test('llbotNtAdapter supports +1 media URLs (image & silk voice), chunked upload
         // 5. gfs.download / gfs.stat / getGroupFileMeta 透传群号，且过滤畸形 ftn_handler URL 与非零 retCode
         const dl = await adapter.acquireGfs(20001).download('f1')
         assert.equal(dl.url, 'https://example.com/gfs/20001/f1')
-        const st = await adapter.acquireGfs(20001).stat('f1')
+        const st = (await adapter.acquireGfs(20001).stat('f1')) as any
         assert.equal(st.url, 'https://example.com/gfs/20001/f1')
         const groupMeta = await new Promise<{ url: string }>((resolve) =>
             adapter.getGroupFileMeta(20001, 'f-bad-empty-host', resolve),
@@ -1734,8 +1734,6 @@ test('llbotNtAdapter sendOnlineData publishes utime-sorted setAllRooms snapshot 
         host: '127.0.0.1',
         port,
         pubKey: pubKeyHex,
-        serverToken: '',
-        dataDir: tmpDir,
         autoSyncNotificationSettings: false,
     })
 
@@ -2062,8 +2060,6 @@ test('llbotNtAdapter fixes recall, ignored rooms, same-second offsets, shutUp, o
         host: '127.0.0.1',
         port,
         pubKey: pubKeyHex,
-        serverToken: '',
-        dataDir: tmpDir,
         autoSyncNotificationSettings: false,
     })
 
@@ -2205,7 +2201,7 @@ test('llbotNtAdapter fixes recall, ignored rooms, same-second offsets, shutUp, o
                     unreadCount: 0,
                     priority: 2,
                     utime: 1700000000000,
-                    users: [],
+                    users: [] as any,
                     lastMessage: { content: '', timestamp: '' },
                     at: false,
                     atMessageId: null,
@@ -2322,7 +2318,7 @@ test('llbotNtAdapter fixes recall, ignored rooms, same-second offsets, shutUp, o
         // 7. clearUnread 同时清 at 并广播 syncRead
         await storage.updateRoom(-20001, { unreadCount: 3, at: true, atMessageId: 'm1' })
         events.length = 0
-        const unreadAfter = await new Promise<number>((resolve) => adapter.clearUnread(-20001, resolve))
+        const unreadAfter = await new Promise<number>((resolve) => (adapter as any).clearUnread(-20001, resolve))
         assert.equal(unreadAfter, 0)
         await waitForEvent((e) => e.name === 'syncRead' && e.args[0] === -20001, 'syncRead from clearUnread')
         const clearedRoom = await storage.getRoom(-20001)
@@ -2536,8 +2532,6 @@ test('llbotNtAdapter completes async SILK decoding via renewMessage and persists
         host: '127.0.0.1',
         port,
         pubKey: pubKeyHex,
-        serverToken: '',
-        dataDir: tmpDir,
         autoSyncNotificationSettings: false,
     })
 
@@ -2736,6 +2730,9 @@ test('llbotNtAdapter: getGroupMembers 正确映射 LLBot GroupMember 字段、�
         },
         qqProtocol: {
             selfInfo: { uin: '10001', uid: 'u_owner', nick: '群主昵称' },
+        },
+        store: {
+            getMsgBySeq: () => undefined,
         },
         ntUserApi: {
             getUidByUin: async (u: number) => `u_${u}`,
@@ -3022,7 +3019,7 @@ test('llbotNtAdapter: 群文件 items 解析与 / 开头 fileId 删改移、收�
             { id: 2, url: 'https://p.qpic.cn/qq_expression/10001/e3/0' },
         ])
 
-        const searchRes = await adapter.searchEmoticons('猫')
+        const searchRes = await adapter.searchEmoticons('猫', '')
         assert.deepEqual(
             searchRes.items.map((i: any) => i.url),
             ['https://example.com/a.gif', 'https://example.com/b.gif'],

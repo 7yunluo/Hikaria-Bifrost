@@ -7,7 +7,12 @@ import { configureBridge, emptyLoginForm, resetBridgeConfig } from '../../icalin
 import { startBridgeServer, BridgeServerHandle } from '../../icalingua-bridge-oicq/providers/socketIoProvider'
 import { setBridgeIdentity, resetBridgeIdentity } from '../../icalingua-bridge-oicq/utils/getSysInfo'
 import { cleanupOnStartup, configureUploadCache, setTempDir } from '../../icalingua-bridge-oicq/utils/uploadFileManager'
-import { createLlbotNtAdapter, LlbotFFmpegApi, LlbotNtAdapterInstance } from '../../icalingua-bridge-oicq/adapters/llbotNtAdapter'
+import {
+  createLlbotNtAdapter,
+  LlbotFFmpegApi,
+  LlbotLoginForm,
+  LlbotNtAdapterInstance,
+} from '../../icalingua-bridge-oicq/adapters/llbotNtAdapter'
 import type LoginForm from '../../packages/types/LoginForm'
 
 export { Config }
@@ -35,7 +40,7 @@ const resolveDataDir = async (ctx: Context, config: Config): Promise<string> => 
   }
   const storage = (ctx as any).storage
   if (storage?.dir) {
-    const uin = String(ctx.qqProtocol?.selfInfo?.uin || 'default')
+    const uin = String((ctx as any).qqProtocol?.selfInfo?.uin || 'default')
     return await storage.dir('bot', `ntqq:${uin}`)
   }
   const fallback = path.resolve(process.cwd(), 'data', 'hikaria-bifrost')
@@ -43,7 +48,7 @@ const resolveDataDir = async (ctx: Context, config: Config): Promise<string> => 
   return fallback
 }
 
-const buildLoginForm = (config: Config): LoginForm => ({
+const buildLoginForm = (config: Config): LlbotLoginForm => ({
   ...emptyLoginForm,
   storageType: config.storage.type,
   sqlHost: config.storage.sqlHost,
@@ -114,7 +119,7 @@ class HikariaBifrostService extends Service {
             } as any)
           : undefined,
       },
-      loginForm,
+      loginForm as LoginForm,
     )
 
     if (this.config.tempDir?.trim()) {

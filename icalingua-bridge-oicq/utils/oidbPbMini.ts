@@ -114,7 +114,13 @@ export const decodeOidbBase = (
     raw: unknown,
 ): { command: number; subCommand: number; errorCode: number; body: Buffer; errorMsg: string } => {
     const buf = pbResponseToBuffer(raw)
-    const out = { command: 0, subCommand: 0, errorCode: 0, body: Buffer.alloc(0), errorMsg: '' }
+    const out: { command: number; subCommand: number; errorCode: number; body: Buffer; errorMsg: string } = {
+        command: 0,
+        subCommand: 0,
+        errorCode: 0,
+        body: Buffer.alloc(0),
+        errorMsg: '',
+    }
     for (const f of decodeRawPbFields(buf)) {
         if (f.fieldNo === 1 && f.varint !== undefined) out.command = Number(f.varint)
         else if (f.fieldNo === 2 && f.varint !== undefined) out.subCommand = Number(f.varint)

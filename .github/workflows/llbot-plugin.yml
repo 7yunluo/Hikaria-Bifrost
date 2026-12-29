@@ -50,6 +50,58 @@ jobs:
       - name: Install bridge dependencies
         run: pnpm install --frozen-lockfile --filter icalingua-bridge-oicq...
 
+      - name: Typecheck LLBot plugin and adapter files
+        shell: bash
+        run: |
+          node -e '
+          const { spawnSync } = require("node:child_process");
+          const targets = [
+            {
+              cwd: "icalingua-bridge-oicq",
+              include: [
+                "adapters/llbotNtAdapter.ts",
+                "utils/ntSegmentConverter.ts",
+                "utils/llbotFlashTransfer.ts",
+                "utils/oidbPbMini.ts",
+                "tests/llbotNtAdapter.test.ts",
+                "tests/llbotFlashTransfer.test.ts",
+                "tests/oidbPbMini.test.ts",
+              ],
+            },
+            {
+              cwd: "llbot-plugin",
+              include: [
+                "src/",
+                "../icalingua-bridge-oicq/adapters/llbotNtAdapter.ts",
+                "../icalingua-bridge-oicq/utils/ntSegmentConverter.ts",
+                "../icalingua-bridge-oicq/utils/llbotFlashTransfer.ts",
+                "../icalingua-bridge-oicq/utils/oidbPbMini.ts",
+              ],
+            },
+          ];
+          const errRe = /^(.+?)\(\d+,\d+\): error (TS\d+):/;
+          let failed = false;
+          for (const t of targets) {
+            const res = spawnSync("npx", ["tsc", "--noEmit"], { cwd: t.cwd, encoding: "utf8" });
+            const lines = `${res.stdout || ""}\n${res.stderr || ""}`.split(/\r?\n/);
+            const hits = [];
+            for (const line of lines) {
+              const m = line.match(errRe);
+              if (!m || m[2] === "TS6305") continue;
+              if (t.include.some((p) => m[1] === p || m[1].startsWith(p))) {
+                hits.push(line);
+              }
+            }
+            if (hits.length) {
+              failed = true;
+              console.error(`[typecheck:${t.cwd}] Found ${hits.length} error(s):\n${hits.join("\n")}`);
+            } else {
+              console.log(`[typecheck:${t.cwd}] OK (0 errors in LLBot plugin files)`);
+            }
+          }
+          if (failed) process.exit(1);
+          '
+
       - name: Run llbotNtAdapter, llbotFlashTransfer and oidbPbMini tests
         working-directory: icalingua-bridge-oicq
         env:

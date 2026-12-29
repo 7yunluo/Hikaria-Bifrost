@@ -22,24 +22,25 @@ import Message, { MessageReaction } from '@icalingua/types/Message'
 import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
 import LoginForm from '@icalingua/types/LoginForm'
 import SendMessageParams from '@icalingua/types/SendMessageParams'
-import type {
-    GroupEssenceActionResult,
-    GroupEssenceListResult,
-    GroupManagementResult,
-    SelfProfileActionResult,
-    SelfProfileResponse,
-} from '@icalingua/types/Adapter'
+import type { SelfProfileActionResult, SelfProfileResponse } from '@icalingua/types/SelfProfile'
 import type {
     MessageReactionRequest,
     MessageReactionUsersRequest,
     MessageReactionUsersResponse,
 } from '@icalingua/types/Message'
-import type {
-    MessageCursor,
-    MessagePageOptions,
-    MessagePagination,
-    MessageSearchPagination,
-} from '@icalingua/types/MessagePage'
+import type MessagePageOptions from '@icalingua/types/MessagePage'
+import type { MessagePagination, MessageSearchPagination } from '@icalingua/types/MessagePage'
+
+type GroupEssenceActionResult = { ok: boolean; error?: string }
+type GroupEssenceListResult = { ok: boolean; messages?: any[]; isEnd?: boolean; error?: string }
+type GroupManagementResult = { ok: boolean; error?: string }
+
+export type LlbotLoginForm = Omit<LoginForm, 'storageType'> & {
+    storageType?: LoginForm['storageType'] | 'mongodb'
+    rdsPort?: number
+    rdsPassword?: string
+    rdsDb?: number
+}
 import type { MessageCalendarDay } from '@icalingua/types/MessageCalendar'
 import { applyReactionUserIdChange, normalizeReactionUserIds } from '@icalingua/storage-providers/MessageReactions'
 import { normalizeCalendarTzOffsetMinutes } from '@icalingua/storage-providers/MessageCalendar'
@@ -140,7 +141,7 @@ export interface LlbotNtContext {
 
 export interface LlbotNtAdapterOptions {
     ctx: LlbotNtContext
-    loginForm: LoginForm
+    loginForm: LlbotLoginForm
     dataDir: string
     audioGain?: number
     getFFmpeg?: () => LlbotFFmpegApi | undefined
@@ -269,21 +270,15 @@ export const buildRedisConnStr = (loginForm: {
     return `redis://${authPart}${hostPart}${dbPart}`
 }
 
-export const createStorageInstance = (uin: number, loginForm: LoginForm, dataDir: string): StorageProvider => {
-    const extended = loginForm as LoginForm & {
-        storageType?: LoginForm['storageType'] | 'mongodb'
-        rdsPort?: number
-        rdsPassword?: string
-        rdsDb?: number
-    }
-    const type = extended.storageType || 'sqlite'
+export const createStorageInstance = (uin: number, loginForm: LlbotLoginForm, dataDir: string): StorageProvider => {
+    const type: string = loginForm.storageType || 'sqlite'
     if (type === 'mongodb' || type === 'mdb') {
-        const mongo = new MongoStorageProvider(extended.mdbConnStr || 'mongodb://localhost', String(uin), dataDir)
+        const mongo = new MongoStorageProvider(loginForm.mdbConnStr || 'mongodb://localhost', String(uin), dataDir)
         mongo.onUpgradeProgress = (progress) => broadcastDatabaseUpgradeProgress(progress)
         return mongo
     }
     if (type === 'redis') {
-        const redis = new RedisStorageProvider(buildRedisConnStr(extended), String(uin), dataDir)
+        const redis = new RedisStorageProvider(buildRedisConnStr(loginForm), String(uin), dataDir)
         redis.onUpgradeProgress = (progress) => broadcastDatabaseUpgradeProgress(progress)
         return redis
     }
@@ -2657,7 +2652,6 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         roomId,
                         fetchedCount: 0,
                         scannedCount: 0,
-                        pages: 0,
                         stopped: false,
                         error: '存储未初始化',
                     }
@@ -2794,7 +2788,6 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     roomId,
                     fetchedCount,
                     scannedCount,
-                    pages,
                     stopped: state.stopRequested,
                     error: fetchError,
                 }
@@ -3695,7 +3688,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     client?.emit('setShutUp', false)
                 }
             }
-            const messages = (await storage?.fetchMessages(roomId, options || {}, options?.limit || 20)) || []
+            const limit = Number((options as (MessagePageOptions & { limit?: number }) | undefined)?.limit) || 20
+            const messages = (await storage?.fetchMessages(roomId, options || {}, limit)) || []
             await processMessagesRkey(messages)
             safeCall(callback, messages)
         },
