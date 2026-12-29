@@ -50,12 +50,12 @@ jobs:
       - name: Install bridge dependencies
         run: pnpm install --frozen-lockfile --filter icalingua-bridge-oicq...
 
-      - name: Run llbotNtAdapter and oidbPbMini tests
+      - name: Run llbotNtAdapter, llbotFlashTransfer and oidbPbMini tests
         working-directory: icalingua-bridge-oicq
         env:
           ICALINGUA_SQLITE_DRIVER: node:sqlite
           TS_NODE_TRANSPILE_ONLY: "1"
-        run: node -r ts-node/register --test tests/llbotNtAdapter.test.ts tests/oidbPbMini.test.ts
+        run: node -r ts-node/register --test tests/llbotNtAdapter.test.ts tests/llbotFlashTransfer.test.ts tests/oidbPbMini.test.ts
 
       - name: Run node:sqlite storage tests
         working-directory: packages/storageProviders
