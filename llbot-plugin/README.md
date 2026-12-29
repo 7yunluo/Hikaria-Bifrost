@@ -17,7 +17,7 @@ cd llbot-plugin && npm pack
 
 产物包含 `lib/index.js`（ESM）、`lib/dbWorker.cjs`（CJS）、`lib/client/index.js`（WebUI）和 `lib/static/`。
 
-## 从现有 `icab-self`（PG + Milky）迁移配置
+## 从现有 PG + Milky 部署迁移配置
 
 在 LLBot 容器中挂载原 `./icalingua` 数据目录（如 `/app/llbot/data/ica`），然后在插件面板填写：
 
