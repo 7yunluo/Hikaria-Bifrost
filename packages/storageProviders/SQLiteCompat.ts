@@ -67,12 +67,32 @@ const normalizeRunResult = (result: any): { changes: number | bigint; lastInsert
         typeof result?.lastInsertRowid === 'bigint' ? Number(result.lastInsertRowid) : (result?.lastInsertRowid ?? 0),
 })
 
+export const normalizeNodeSQLiteBinding = (value: unknown): unknown => {
+    // Node 22 的 node:sqlite 不接受 undefined/boolean/Date 绑定参数，统一转换为 SQLite 原生类型
+    if (value === undefined) return null
+    if (value instanceof Date) return value.valueOf()
+    if (typeof value === 'boolean') return Number(value)
+    return value
+}
+
 const flattenStatementParams = (params: any[]): any[] => {
     // 兼容 better-sqlite3 的 stmt.all([a, b]) 与 node:sqlite 的 stmt.all(a, b)
     if (params.length === 1 && Array.isArray(params[0])) {
-        return params[0]
+        return params[0].map(normalizeNodeSQLiteBinding)
     }
-    return params
+    if (
+        params.length === 1 &&
+        params[0] &&
+        typeof params[0] === 'object' &&
+        Object.getPrototypeOf(params[0]) === Object.prototype
+    ) {
+        const normalizedObj: Record<string, unknown> = {}
+        for (const [key, value] of Object.entries(params[0])) {
+            normalizedObj[key] = normalizeNodeSQLiteBinding(value)
+        }
+        return [normalizedObj]
+    }
+    return params.map(normalizeNodeSQLiteBinding)
 }
 
 const wrapNodeSQLiteDatabase = (rawDb: any): SyncSQLiteDatabase => {
@@ -82,7 +102,7 @@ const wrapNodeSQLiteDatabase = (rawDb: any): SyncSQLiteDatabase => {
             const hasColumns =
                 typeof stmt.columns === 'function'
                     ? stmt.columns().length > 0
-                    : /^\s*(SELECT|PRAGMA|WITH|EXPLAIN)\b/i.test(sql)
+                    : /^\s*(SELECT|PRAGMA|WITH|EXPLAIN)\b|\bRETURNING\b/i.test(sql)
             return {
                 reader: hasColumns,
                 all(...params: any[]) {
@@ -202,11 +222,7 @@ class Client_NodeSQLite extends (Client_BetterSQLite3 as any) {
 
     _formatBindings(bindings: any[]) {
         if (!bindings) return []
-        return bindings.map((binding) => {
-            if (binding instanceof Date) return binding.valueOf()
-            if (typeof binding === 'boolean') return Number(binding)
-            return binding
-        })
+        return bindings.map(normalizeNodeSQLiteBinding)
     }
 }
 
