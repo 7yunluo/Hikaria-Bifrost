@@ -27,6 +27,4 @@ cd llbot-plugin && npm pack
 - `storage.type`：`pg`，填入原 PG 连接信息（`sqlHost` / `sqlUsername` / `sqlPassword` / `sqlDatabase`）
 - `audioGain`：如原环境变量为 `FFMPEG_AUDIO_FILTER=volume=3.0`，填写 `3`
 
-完成后把 Traefik 路由指向 `llbot-self:6789` 即可停用原 `icab-self` 容器。
-
 > 许可证提示：本插件包含 `icalingua-bridge-oicq`（AGPL-3.0）代码；`@luckylillia-dev/plugin-nt-protocol` 保持为运行时 `external` 动态调用，未被打包进插件产物。
