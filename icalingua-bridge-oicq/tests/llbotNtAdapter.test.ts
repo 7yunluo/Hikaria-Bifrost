@@ -2034,3 +2034,312 @@ test('llbotNtAdapter sendOnlineData publishes utime-sorted setAllRooms snapshot 
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
+
+test('llbotNtAdapter fixes recall, ignored rooms, same-second offsets, shutUp, offline, clearUnread, addRoom, and pin sync', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-parity-test-'))
+    const privKey = ed.utils.randomPrivateKey()
+    const pubKeyHex = Buffer.from(await ed.getPublicKey(privKey)).toString('hex')
+    const port = await new Promise<number>((resolve, reject) => {
+        const probe = net.createServer()
+        probe.listen(0, '127.0.0.1', () => {
+            const addr = probe.address()
+            if (addr && typeof addr === 'object') {
+                probe.close(() => resolve(addr.port))
+            } else {
+                probe.close(() => reject(new Error('failed to allocate port')))
+            }
+        })
+        probe.on('error', reject)
+    })
+
+    configureBridge({
+        host: '127.0.0.1',
+        port,
+        pubKey: pubKeyHex,
+        serverToken: '',
+        dataDir: tmpDir,
+        autoSyncNotificationSettings: false,
+    })
+
+    const listeners = new Map<string, Set<(...args: any[]) => any>>()
+    const recalledSeqs: number[] = []
+    let groupState: 'muted' | 'normal' | 'gone' = 'muted'
+
+    const ctx: LlbotNtContext = {
+        qqProtocol: {
+            selfInfo: { uin: 10000, uid: 'u_self', nick: 'SelfBot' },
+        },
+        app: {
+            sendMessage: async () => {
+                throw new Error('unexpected sendMessage')
+            },
+        },
+        store: {
+            getMsgBySeq: () => undefined,
+        },
+        ntUserApi: {
+            getUidByUin: async (u: number) => `u_${u}`,
+        },
+        ntFriendApi: {
+            getFriendByUin: async () => null,
+            isFriend: async () => true,
+        },
+        ntGroupApi: {
+            getGroup: async (gid: number) => {
+                if (gid === 99999 || groupState === 'gone') throw new Error('not in group')
+                const nowSec = Math.floor(Date.now() / 1000)
+                return {
+                    groupCode: gid,
+                    groupName: 'TestGroup',
+                    msgMask: 4,
+                    memberRole: 2,
+                    personShutupExpireTime: groupState === 'muted' ? nowSec + 600 : 0,
+                    groupShutupExpireTime: 0,
+                }
+            },
+            getGroups: async () => [
+                {
+                    groupCode: 20001,
+                    groupName: 'TestGroup',
+                    msgMask: 4,
+                },
+            ],
+            getGroupMemberByUin: async (_gid: number, memberUin: number) => ({
+                uin: memberUin,
+                nick: `Nick${memberUin}`,
+                cardName: `Card${memberUin}`,
+            }),
+        },
+        ntMsgApi: {
+            recallMsg: async (_peer: any, seq: number) => {
+                recalledSeqs.push(seq)
+            },
+        },
+        ntFileApi: {
+            getImageUrl: async () => '',
+            getPttUrl: async () => '',
+            getVideoUrl: async () => '',
+        },
+        on(event, listener) {
+            let set = listeners.get(event)
+            if (!set) {
+                set = new Set()
+                listeners.set(event, set)
+            }
+            set.add(listener)
+            return () => set!.delete(listener)
+        },
+    }
+    const emitNt = async (event: string, payload: any) => {
+        for (const fn of listeners.get(event) || []) {
+            await fn(payload)
+        }
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        dataDir: tmpDir,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+    })
+
+    let server: Awaited<ReturnType<typeof startBridgeServer>> | null = null
+    let ws: WebSocket | null = null
+    const events: Array<{ name: string; args: any[] }> = []
+
+    const waitForEvent = async (pred: (ev: { name: string; args: any[] }) => boolean, label: string) => {
+        await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error(`timeout waiting for ${label}`)), 5000)
+            const check = () => {
+                if (events.some(pred)) {
+                    clearTimeout(timer)
+                    resolve()
+                    return
+                }
+                setTimeout(check, 10)
+            }
+            check()
+        })
+    }
+
+    try {
+        await adapter.start()
+        const storage = (adapter as any).storage
+        server = await startBridgeServer(adapter as any, { managedLogin: true })
+
+        await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('timeout waiting for auth')), 5000)
+            ws = new WebSocket(`ws://127.0.0.1:${port}/socket.io/?EIO=4&transport=websocket`)
+            ws.on('error', reject)
+            ws.on('message', async (raw) => {
+                const msg = raw.toString()
+                if (msg.startsWith('0')) {
+                    ws!.send('40')
+                } else if (msg.startsWith('42["requireAuth"')) {
+                    const [, salt] = JSON.parse(msg.slice(2))
+                    const sig = Buffer.from(await ed.sign(salt, privKey)).toString('hex')
+                    ws!.send(`42${JSON.stringify(['auth', sig, 'main', true])}`)
+                } else if (msg.startsWith('42[')) {
+                    const [name, ...args] = JSON.parse(msg.slice(2))
+                    events.push({ name, args })
+                    if (name === 'setAllRooms') {
+                        clearTimeout(timer)
+                        resolve()
+                    }
+                }
+            })
+        })
+
+        // 1. addRoom 自动补齐 notifyMode/priority 并回调 resolve
+        const added = await new Promise<any>((resolve) =>
+            adapter.addRoom(
+                {
+                    roomId: -20001,
+                    roomName: 'TestGroup',
+                    index: 0,
+                    unreadCount: 0,
+                    priority: 2,
+                    utime: 1700000000000,
+                    users: [],
+                    lastMessage: { content: '', timestamp: '' },
+                    at: false,
+                    atMessageId: null,
+                },
+                resolve,
+            ),
+        )
+        assert.ok(added)
+        assert.equal(added.notifyMode, 4)
+
+        // 2. 同秒两条消息 time 严格递增
+        await emitNt('nt/message-sent', {
+            message: {
+                msgId: '701',
+                msgTime: 1700000700,
+                msgSeq: 701,
+                msgRandom: 0,
+                senderUid: 'u_self',
+                senderUin: 10000,
+                peerUid: '20001',
+                peerUin: 20001,
+                peerName: 'TestGroup',
+                sendNickName: 'SelfBot',
+                chatType: NT_CHAT_TYPE.Group,
+                elements: [
+                    { elementType: NT_ELEMENT_TYPE.Text, textElement: { content: 'first', atType: 0, atUin: 0 } },
+                ],
+            },
+        })
+        await emitNt('nt/message-sent', {
+            message: {
+                msgId: '702',
+                msgTime: 1700000700,
+                msgSeq: 702,
+                msgRandom: 0,
+                senderUid: 'u_self',
+                senderUin: 10000,
+                peerUid: '20001',
+                peerUin: 20001,
+                peerName: 'TestGroup',
+                sendNickName: 'SelfBot',
+                chatType: NT_CHAT_TYPE.Group,
+                elements: [
+                    { elementType: NT_ELEMENT_TYPE.Text, textElement: { content: 'second', atType: 0, atUin: 0 } },
+                ],
+            },
+        })
+        const msgId1 = encodeGroupMessageId(20001, 10000, 701, 0)
+        const msgId2 = encodeGroupMessageId(20001, 10000, 702, 0)
+        const saved1 = await storage.getMessage(-20001, msgId1)
+        const saved2 = await storage.getMessage(-20001, msgId2)
+        assert.equal(saved2.time - saved1.time, 1)
+
+        // 3. deleteMessage 主动撤回不再报错且生成正确灰条
+        events.length = 0
+        await adapter.deleteMessage(-20001, msgId1)
+        assert.deepEqual(recalledSeqs, [701])
+        await waitForEvent((e) => e.name === 'removeMessages', 'removeMessages')
+        const rmEv = events.find((e) => e.name === 'removeMessages')!
+        assert.equal(rmEv.args[0].replacementMessage.content, '你撤回了一条消息')
+
+        // 4. 忽略的会话不会入库或通知
+        await storage.addIgnoredChat({ id: -88888, name: 'Ignored' })
+        events.length = 0
+        await emitNt('nt/message-created', {
+            message: {
+                msgId: '801',
+                msgTime: 1700000800,
+                msgSeq: 801,
+                msgRandom: 0,
+                senderUid: 'u_bob',
+                senderUin: 30002,
+                peerUid: '88888',
+                peerUin: 88888,
+                peerName: 'Ignored',
+                sendNickName: 'Bob',
+                chatType: NT_CHAT_TYPE.Group,
+                elements: [
+                    { elementType: NT_ELEMENT_TYPE.Text, textElement: { content: 'mute me', atType: 0, atUin: 0 } },
+                ],
+            },
+        })
+        assert.equal(await storage.getRoom(-88888), null)
+        assert.equal(
+            events.some((e) => e.name === 'notify' && e.args[0]?.roomId === -88888),
+            false,
+        )
+
+        // 5. nt/group-mute 展示群名片并在禁言自己时发 setShutUp(true)
+        events.length = 0
+        await emitNt('nt/group-mute', { groupCode: 20001, memberUin: 10000, duration: 120 })
+        await waitForEvent((e) => e.name === 'setShutUp' && e.args[0] === true, 'setShutUp true')
+        await waitForEvent(
+            (e) => e.name === 'addMessage' && String(e.args[0]?.message?.content || '').includes('Card10000'),
+            'group mute gray tip with card name',
+        )
+
+        // 6. fetchMessages 首页正确下发禁言/退群/私聊 setShutUp
+        const emittedToClient: Array<{ ch: string; val: any }> = []
+        const mockClient = { emit: (ch: string, val: any) => emittedToClient.push({ ch, val }) } as any
+        await adapter.fetchMessages(-20001, {}, mockClient, () => {})
+        assert.deepEqual(emittedToClient.at(-1), { ch: 'setShutUp', val: true })
+        emittedToClient.length = 0
+        groupState = 'gone'
+        await adapter.fetchMessages(-20001, {}, mockClient, () => {})
+        assert.deepEqual(emittedToClient, [
+            { ch: 'setShutUp', val: true },
+            { ch: 'message', val: '你已经不是群成员了' },
+        ])
+        emittedToClient.length = 0
+        await adapter.fetchMessages(30001, {}, mockClient, () => {})
+        assert.deepEqual(emittedToClient, [{ ch: 'setShutUp', val: false }])
+
+        // 7. clearUnread 同时清 at 并广播 syncRead
+        await storage.updateRoom(-20001, { unreadCount: 3, at: true, atMessageId: 'm1' })
+        events.length = 0
+        const unreadAfter = await new Promise<number>((resolve) => adapter.clearUnread(-20001, resolve))
+        assert.equal(unreadAfter, 0)
+        await waitForEvent((e) => e.name === 'syncRead' && e.args[0] === -20001, 'syncRead from clearUnread')
+        const clearedRoom = await storage.getRoom(-20001)
+        assert.equal(clearedRoom.unreadCount, 0)
+        assert.equal(clearedRoom.at, false)
+        assert.equal(clearedRoom.atMessageId, null)
+
+        // 8. nt/pin-changed 同步 room.index
+        events.length = 0
+        await emitNt('nt/pin-changed', { chatType: NT_CHAT_TYPE.Group, peerUin: 20001, isPinned: true })
+        await waitForEvent((e) => e.name === 'updateRoom' && e.args[0]?.roomId === -20001, 'pin updateRoom')
+        assert.equal((await storage.getRoom(-20001)).index, 1)
+
+        // 9. nt/kicked-offline 同步广播 setOffline
+        events.length = 0
+        await emitNt('nt/kicked-offline', { tipsDesc: '被踢下线' })
+        await waitForEvent((e) => e.name === 'setOffline' && e.args[0] === '被踢下线', 'setOffline')
+        assert.equal(adapter.loggedIn, false)
+    } finally {
+        ws?.close()
+        await server?.close().catch(() => {})
+        await adapter.stop().catch(() => {})
+        resetBridgeConfig()
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})

@@ -327,6 +327,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
     const disposers: Array<() => void> = []
     const activeRoomFetches = new Map<number, { promise: Promise<FetchRoomHistoryResult>; stopRequested: boolean }>()
     const selfRecallTracker = createSelfRecallTracker()
+    let lastReceivedMessageInfo = { timestamp: 0, id: 0 }
     const memberInfoCache = new Map<string, { info: any; timestamp: number }>()
     const groupMaskCache = new Map<number, { mode: RoomNotifyMode; timestamp: number }>()
     const friendModeCache = new Map<number, { mode: RoomNotifyMode; timestamp: number }>()
@@ -932,6 +933,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
 
     const emitSystemGrayTip = async (roomId: number, content: string, id: string, roomName?: string) => {
         if (!storage) return
+        if (await storage.isChatIgnored(roomId)) return
         const nowMs = Date.now()
         const now = new Date(nowMs)
         const room = await ensureRoomWithNotifyMode(
@@ -966,6 +968,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         if (!storage) return
         const isGroup = ntMsg.chatType === NT_CHAT_TYPE.Group
         const roomId = isGroup ? -Number(ntMsg.peerUin) : Number(ntMsg.peerUin)
+        if (await storage.isChatIgnored(roomId)) return
         const isSelf = Number(ntMsg.senderUin) === uin
         let roomName = ntMsg.peerName || ''
         if (isGroup && !roomName) {
@@ -986,7 +989,15 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             room.priority = isGroup ? 2 : 4
         }
 
-        const msgTimeMs = Number(message.time || Date.now())
+        const rawMsgTimeMs = Number(message.time || Date.now())
+        const msgTimeSec = Math.floor(rawMsgTimeMs / 1000)
+        if (msgTimeSec !== lastReceivedMessageInfo.timestamp) {
+            lastReceivedMessageInfo.timestamp = msgTimeSec
+            lastReceivedMessageInfo.id = 0
+        }
+        // 同秒多条消息追加递增毫秒偏移，保证客户端与数据库严格保序
+        const msgTimeMs = msgTimeSec * 1000 + Math.min(lastReceivedMessageInfo.id++, 999)
+        message.time = msgTimeMs
         // 新建会话时 createRoom 会填入当前毫秒级时间戳，可能略快于秒级 msgTime，需以 !timestamp 兜底更新首条摘要
         if (shouldUpdateRoomLastMessage(room, msgTimeMs, lastMessage.content) || !room.lastMessage?.timestamp) {
             room.utime = Math.max(Number(room.utime || 0), msgTimeMs)
@@ -1195,6 +1206,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
 
             if (isRecalledBySelf({ selfUin: uin, operatorId: data.operatorUin })) {
                 await handleSelfRecalledMessage(storage, roomId, messageId, selfRecallTracker, {
+                    selfUin: uin,
                     fallbackSenderId: senderId,
                 })
                 return
@@ -1253,19 +1265,30 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
 
         registerListener('nt/group-mute', async (data: any) => {
             const groupId = Number(data.groupCode)
-            const action = Number(data.duration) > 0 ? `被禁言 ${data.duration} 秒` : '已解除禁言'
-            await emitSystemGrayTip(
-                -groupId,
-                `${data.memberUin} ${action}`,
-                `mute-${Date.now()}-${groupId}-${data.memberUin}`,
-            )
+            const memberUin = Number(data.memberUin || 0)
+            const duration = Number(data.duration || 0)
+            const displayName = await getGroupMemberDisplayName(groupId, memberUin)
+            const action = duration > 0 ? `被禁言 ${duration} 秒` : '已解除禁言'
+            if (memberUin === uin) {
+                clients.setShutUp(duration > 0)
+            }
+            await emitSystemGrayTip(-groupId, `${displayName} ${action}`, `mute-${Date.now()}-${groupId}-${memberUin}`)
         })
 
         registerListener('nt/group-whole-mute', async (data: any) => {
             const groupId = Number(data.groupCode)
+            const isMute = Boolean(data.isMute)
+            try {
+                const group = await ctx.ntGroupApi?.getGroup?.(groupId, false)
+                if (group && Number(group.memberRole ?? 2) < 3) {
+                    clients.setShutUp(isMute)
+                }
+            } catch {
+                // 查群角色失败时不影响灰条记录
+            }
             await emitSystemGrayTip(
                 -groupId,
-                data.isMute ? '已开启全员禁言' : '已关闭全员禁言',
+                isMute ? '已开启全员禁言' : '已关闭全员禁言',
                 `wholemute-${Date.now()}-${groupId}`,
             )
         })
@@ -1287,35 +1310,61 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             const groupId = Number(data.groupCode)
             const targetUin = Number(data.targetUin || data.memberUin || 0)
             const isAdmin = Boolean(data.isSet ?? data.isAdmin)
+            const displayName = await getGroupMemberDisplayName(groupId, targetUin)
             memberInfoCache.delete(`${groupId}:${targetUin}`)
             await emitSystemGrayTip(
                 -groupId,
-                `${targetUin} ${isAdmin ? '成为管理员' : '被取消管理员'}`,
+                `${displayName} ${isAdmin ? '成为管理员' : '被取消管理员'}`,
                 `admin-${Date.now()}-${groupId}-${targetUin}`,
             )
         })
 
+        registerListener('nt/group-added', async () => {
+            groupListCache = null
+        })
+
+        registerListener('nt/group-removed', async (data: any) => {
+            groupListCache = null
+            const groupId = Number(data.groupCode || 0)
+            if (groupId > 0) {
+                await adapter.removeChat(-groupId).catch(() => {})
+            }
+        })
+
         registerListener('nt/group-member-added', async (data: any) => {
             const groupId = Number(data.groupCode)
-            await emitSystemGrayTip(
-                -groupId,
-                `${data.memberUin} 加入了群聊`,
-                `join-${Date.now()}-${groupId}-${data.memberUin}`,
-            )
+            const memberUin = Number(data.memberUin || 0)
+            const displayName = await getGroupMemberDisplayName(groupId, memberUin)
+            await emitSystemGrayTip(-groupId, `${displayName} 加入了群聊`, `join-${Date.now()}-${groupId}-${memberUin}`)
         })
 
         registerListener('nt/group-member-removed', async (data: any) => {
             const groupId = Number(data.groupCode)
-            if (Number(data.memberUin) === uin) {
+            const memberUin = Number(data.memberUin || 0)
+            if (memberUin === uin) {
+                groupListCache = null
                 await adapter.removeChat(-groupId).catch(() => {})
                 return
             }
-            memberInfoCache.delete(`${groupId}:${data.memberUin}`)
+            const displayName = await getGroupMemberDisplayName(groupId, memberUin)
+            memberInfoCache.delete(`${groupId}:${memberUin}`)
             await emitSystemGrayTip(
                 -groupId,
-                `${data.memberUin} 离开了群聊`,
-                `leave-${Date.now()}-${groupId}-${data.memberUin}`,
+                `${displayName} 离开了群聊`,
+                `leave-${Date.now()}-${groupId}-${memberUin}`,
             )
+        })
+
+        registerListener('nt/pin-changed', async (data: any) => {
+            if (!storage) return
+            const peerUin = Number(data.peerUin || 0)
+            if (!peerUin) return
+            const roomId = data.chatType === NT_CHAT_TYPE.Group ? -peerUin : peerUin
+            const room = await storage.getRoom(roomId)
+            const nextIndex = data.isPinned ? 1 : 0
+            if (room && Number(room.index || 0) !== nextIndex) {
+                await clients.updateRoomSettings(storage, roomId, { index: nextIndex })
+            }
         })
 
         registerListener('nt/group-disband', async (data: any) => {
@@ -1391,18 +1440,22 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
 
         registerListener('nt/kicked-offline', async (data: any) => {
             adapter.loggedIn = false
+            const message = data?.tipsDesc || data?.reason || '账号在别处登录或被踢下线'
             clients.notifyError({
                 title: '账号已下线',
-                message: data?.tipsDesc || data?.reason || '账号在别处登录或被踢下线',
+                message,
             })
+            clients.setOffline(message)
         })
 
         registerListener('qq/session-expired', async (reason: any) => {
             adapter.loggedIn = false
+            const message = typeof reason === 'string' ? reason : '请重新登录宿主 LLBot'
             clients.notifyError({
                 title: '登录已过期',
-                message: typeof reason === 'string' ? reason : '请重新登录宿主 LLBot',
+                message,
             })
+            clients.setOffline(message)
         })
     }
 
@@ -1451,6 +1504,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             running = false
             adapterImpl.loggedIn = false
             historySyncStopRequested = true
+            lastReceivedMessageInfo = { timestamp: 0, id: 0 }
             for (const entry of activeRoomFetches.values()) {
                 entry.stopRequested = true
             }
@@ -2216,7 +2270,6 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             const decoded = decodeMessageId(messageId)
             if (!decoded) return
             const peer = await getPeerForRoom(roomId)
-            selfRecallTracker.mark(roomId, messageId)
             if (roomId < 0) {
                 await ctx.ntMsgApi.recallMsg(peer, decoded.messageSeq)
             } else {
@@ -2230,6 +2283,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             }
             if (storage) {
                 await handleSelfRecalledMessage(storage, roomId, messageId, selfRecallTracker, {
+                    selfUin: uin,
                     fallbackSenderId: uin,
                 })
             }
@@ -3248,8 +3302,47 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         async getAllRooms(cb: (rooms: Room[]) => void) {
             safeCall(cb, (await storage?.getAllRooms()) || [])
         },
-        addRoom(room: Room) {
-            return storage?.addRoom(room)
+        async addRoom(room: Room, resolve?: (savedRoom: Room | null) => void) {
+            if (!storage || !room || !Number.isFinite(Number(room.roomId)) || Number(room.roomId) === 0) {
+                safeCall(resolve, null)
+                return null
+            }
+            try {
+                const roomId = Number(room.roomId)
+                let savedRoom = await storage.getRoom(roomId)
+                if (!savedRoom) {
+                    const fallbackName =
+                        room.roomName || (roomId < 0 ? String(-roomId) : await getPrivateRoomName(roomId))
+                    const nextRoom: Room = {
+                        ...createRoom(roomId, fallbackName),
+                        ...room,
+                        roomId,
+                        roomName: fallbackName,
+                    }
+                    if (roomId < 0) {
+                        const mode = await resolveGroupNotifyMode(-roomId)
+                        if (mode !== null) {
+                            nextRoom.notifyMode = mode
+                            nextRoom.priority = notifyModeToPriority(mode, true)
+                        }
+                    } else if (roomId > 0) {
+                        const mode = await resolveFriendNotifyMode(roomId)
+                        if (mode !== null) {
+                            nextRoom.notifyMode = mode
+                            nextRoom.priority = notifyModeToPriority(mode, false)
+                        }
+                    }
+                    await storage.addRoom(nextRoom)
+                    savedRoom = (await storage.getRoom(roomId)) || nextRoom
+                }
+                clients.updateRoom(savedRoom)
+                safeCall(resolve, savedRoom)
+                return savedRoom
+            } catch (err) {
+                logger.error?.('[llbot-nt] addRoom failed:', err)
+                safeCall(resolve, null)
+                return null
+            }
         },
         updateRoom(roomId: number, room: Partial<Room>) {
             return clients.applyRoomUpdate(storage, roomId, room)
@@ -3269,6 +3362,22 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             if (initialPage && storage) {
                 void clients.clearRoomUnread(storage, roomId).catch(console.error)
                 if (roomId < 0) {
+                    try {
+                        const group = await ctx.ntGroupApi?.getGroup?.(-roomId, false)
+                        if (group) {
+                            const nowSec = Math.floor(Date.now() / 1000)
+                            const isShutUp =
+                                Number(group.personShutupExpireTime || 0) > nowSec ||
+                                (Number(group.groupShutupExpireTime || 0) > nowSec && Number(group.memberRole ?? 2) < 3)
+                            client?.emit('setShutUp', isShutUp)
+                        } else {
+                            client?.emit('setShutUp', false)
+                        }
+                    } catch {
+                        client?.emit('setShutUp', true)
+                        client?.emit('message', '你已经不是群成员了')
+                    }
+                } else {
                     client?.emit('setShutUp', false)
                 }
             }
@@ -3319,9 +3428,10 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         },
         async clearUnread(roomId: number, callback: (unreadCount: number) => void) {
             try {
-                await storage?.updateRoom(roomId, { unreadCount: 0, atMessageId: undefined })
-                const updated = await storage?.getRoom(roomId)
-                safeCall(callback, updated?.unreadCount || 0)
+                if (storage) {
+                    await clients.clearRoomUnread(storage, roomId)
+                }
+                safeCall(callback, 0)
             } catch {
                 safeCall(callback, 0)
             }
