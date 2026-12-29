@@ -47,7 +47,11 @@ import {
     sortCalendarDaysAscending,
 } from '@icalingua/storage-providers/MessageCalendar'
 import type { Fetch7DaysHistoryOptions, FetchRoomHistoryResult } from '../utils/historySync'
-import { buildRoomLastMessageFromMessage, shouldUpdateRoomLastMessage } from '../utils/historySync'
+import {
+    buildRoomLastMessageFromMessage,
+    prioritizeSyncTargets,
+    shouldUpdateRoomLastMessage,
+} from '../utils/historySync'
 import createProcessMessage from '../utils/processMessage'
 import createRoom from '../utils/createRoom'
 import formatDate from '../utils/formatDate'
@@ -2580,17 +2584,15 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             historySyncStopRequested = true
         },
 
-        async fetchHistory(
+        async fetchRoomHistoryInternal(
             messageId: string,
             roomId: number,
             currentLoadedMessagesCount = 0,
-            ack?: (res: FetchRoomHistoryResult) => void,
+            internalOptions?: { minTimeMs?: number; isAuto?: boolean; initialSeq?: number },
         ): Promise<FetchRoomHistoryResult> {
             const existing = activeRoomFetches.get(roomId)
             if (existing) {
-                const res = await existing.promise
-                ack?.(res)
-                return res
+                return await existing.promise
             }
 
             const state = { stopRequested: false, promise: null as unknown as Promise<FetchRoomHistoryResult> }
@@ -2609,12 +2611,22 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 const room = await storage.getRoom(roomId)
                 const roomName = room?.roomName || String(Math.abs(roomId))
                 const peer = await getPeerForRoom(roomId)
-                const minDate = config.fetchHistoryMinDate ? new Date(config.fetchHistoryMinDate).getTime() : null
+                const configuredMinDate = config.fetchHistoryMinDate
+                    ? new Date(config.fetchHistoryMinDate).getTime()
+                    : 0
+                const optionMinTime = Number(internalOptions?.minTimeMs || 0)
+                const effectiveMinTimeMs = Math.max(
+                    Number.isFinite(configuredMinDate) ? configuredMinDate : 0,
+                    Number.isFinite(optionMinTime) ? optionMinTime : 0,
+                )
 
                 let startSeq = 0
                 if (messageId) {
                     const decoded = decodeMessageId(messageId)
                     if (decoded && decoded.messageSeq > 0) startSeq = decoded.messageSeq - 1
+                }
+                if (startSeq <= 0 && Number(internalOptions?.initialSeq || 0) > 0) {
+                    startSeq = Number(internalOptions!.initialSeq)
                 }
                 if (startSeq <= 0) {
                     startSeq = await ctx.ntMsgApi.getLatestMsgSeq(peer)
@@ -2624,6 +2636,9 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 let scannedCount = 0
                 let pages = 0
                 let fetchError: string | undefined
+                const seenIds = new Set<string>()
+                let bestTimeMs = 0
+                let bestLastMessage: ReturnType<typeof buildRoomLastMessageFromMessage> | null = null
 
                 while (startSeq > 0 && !state.stopRequested) {
                     try {
@@ -2633,28 +2648,44 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         pages++
                         if (msgList.length === 0) break
 
-                        const batchMessages: Message[] = []
+                        const toInsert: Message[] = []
                         let reachedMinDate = false
+                        let hitExisting = false
                         let minSeqInBatch = startSeq
 
                         for (const raw of msgList) {
                             const seq = Number(raw.msgSeq)
-                            if (seq < minSeqInBatch) minSeqInBatch = seq
-                            if (minDate && Number(raw.msgTime) * 1000 < minDate) {
+                            if (seq > 0 && seq < minSeqInBatch) minSeqInBatch = seq
+                            const rawTimeMs = Number(raw.msgTime || 0) * 1000
+                            if (effectiveMinTimeMs > 0 && rawTimeMs > 0 && rawTimeMs < effectiveMinTimeMs) {
                                 reachedMinDate = true
                                 continue
                             }
-                            const { message } = await convertNtMessageToIca(raw, roomId, true)
-                            batchMessages.push(message)
+                            const { message, lastMessage } = await convertNtMessageToIca(raw, roomId, true)
+                            scannedCount++
+                            const msgId = String(message._id)
+                            if (seenIds.has(msgId)) continue
+                            seenIds.add(msgId)
+                            const exists = await storage.getMessage(roomId, msgId)
+                            if (exists) {
+                                hitExisting = true
+                                continue
+                            }
+                            toInsert.push(message)
+                            const msgTimeMs = Number(message.time || 0)
+                            if (msgTimeMs >= bestTimeMs) {
+                                bestTimeMs = msgTimeMs
+                                bestLastMessage = buildRoomLastMessageFromMessage(
+                                    message,
+                                    lastMessage.content || '',
+                                    uin,
+                                )
+                            }
                         }
 
-                        scannedCount += batchMessages.length
-                        if (batchMessages.length > 0) {
-                            const firstId = String(batchMessages[0]._id)
-                            const exists = await storage.getMessage(roomId, firstId)
-                            await storage.addMessages(roomId, batchMessages)
-                            fetchedCount += batchMessages.length
-                            if (exists || reachedMinDate) break
+                        if (toInsert.length > 0) {
+                            await storage.addMessages(roomId, toInsert)
+                            fetchedCount += toInsert.length
                         }
                         clients.roomHistoryProgress({
                             roomId,
@@ -2665,6 +2696,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                             scannedCount,
                             pages,
                         })
+                        if (hitExisting || reachedMinDate || minSeqInBatch <= 1) break
                         startSeq = minSeqInBatch - 1
                     } catch (err) {
                         fetchError = err instanceof Error ? err.message : String(err)
@@ -2672,10 +2704,26 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     }
                 }
 
-                const refreshed =
-                    (await storage.fetchMessages(roomId, {}, (Number(currentLoadedMessagesCount) || 0) + 20)) || []
-                await processMessagesRkey(refreshed)
-                clients.setMessages(roomId, refreshed)
+                // 拉到比当前会话更新的历史消息时同步更新房间摘要与排序时间
+                if (bestTimeMs > 0 && bestLastMessage) {
+                    const latestRoom = await storage.getRoom(roomId)
+                    if (latestRoom && shouldUpdateRoomLastMessage(latestRoom, bestTimeMs, bestLastMessage.content)) {
+                        latestRoom.utime = Math.max(Number(latestRoom.utime || 0), bestTimeMs)
+                        latestRoom.lastMessage = bestLastMessage
+                        await storage.updateRoom(roomId, {
+                            utime: latestRoom.utime,
+                            lastMessage: latestRoom.lastMessage,
+                        })
+                        clients.updateRoom(latestRoom)
+                    }
+                }
+
+                if (!internalOptions?.isAuto || fetchedCount > 0) {
+                    const refreshed =
+                        (await storage.fetchMessages(roomId, {}, (Number(currentLoadedMessagesCount) || 0) + 20)) || []
+                    await processMessagesRkey(refreshed)
+                    clients.setMessages(roomId, refreshed)
+                }
                 const phase = state.stopRequested ? 'stopped' : fetchError ? 'error' : 'done'
                 clients.roomHistoryProgress({
                     roomId,
@@ -2702,7 +2750,16 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 activeRoomFetches.delete(roomId)
             })
             activeRoomFetches.set(roomId, state)
-            const res = await state.promise
+            return await state.promise
+        },
+
+        async fetchHistory(
+            messageId: string,
+            roomId: number,
+            currentLoadedMessagesCount = 0,
+            ack?: (res: FetchRoomHistoryResult) => void,
+        ): Promise<FetchRoomHistoryResult> {
+            const res = await adapterImpl.fetchRoomHistoryInternal(messageId, roomId, currentLoadedMessagesCount)
             ack?.(res)
             return res
         },
@@ -2724,12 +2781,20 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             const reason = options?.reason || 'manual'
             try {
                 const rooms = await storage.getAllRooms()
-                const totalRooms = rooms.length
+                const roomMap = new Map(rooms.map((r) => [r.roomId, r]))
+                const targets = prioritizeSyncTargets(
+                    rooms.map((r) => ({ roomId: r.roomId, unread: r.unreadCount })),
+                    roomMap,
+                    options?.priorityRoomId,
+                )
+                const sevenDaysMinTime = Date.now() - 7 * 24 * 60 * 60 * 1000
+                const totalRooms = targets.length
                 let completedRooms = 0
                 let updatedRooms = 0
                 let syncedMessages = 0
-                for (const room of rooms) {
+                for (const target of targets) {
                     if (historySyncStopRequested) break
+                    const room = roomMap.get(target.roomId)!
                     try {
                         const peer = await getPeerForRoom(room.roomId)
                         const latestSeq = await ctx.ntMsgApi.getLatestMsgSeq(peer)
@@ -2738,7 +2803,11 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                             ? decodeMessageId(String(latestLocal[0]._id))?.messageSeq || 0
                             : 0
                         if (latestSeq > 0 && latestSeq > localSeq) {
-                            const r = await adapterImpl.fetchHistory('', room.roomId, 0)
+                            const r = await adapterImpl.fetchRoomHistoryInternal('', room.roomId, 0, {
+                                minTimeMs: sevenDaysMinTime,
+                                isAuto: true,
+                                initialSeq: latestSeq,
+                            })
                             if (r?.fetchedCount > 0) {
                                 updatedRooms++
                                 syncedMessages += r.fetchedCount

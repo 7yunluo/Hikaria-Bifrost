@@ -2343,3 +2343,156 @@ test('llbotNtAdapter fixes recall, ignored rooms, same-second offsets, shutUp, o
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
+
+test('llbotNtAdapter fetchHistory deduplicates, updates room summary, and fetch7DaysHistory prioritizes rooms with 7-day window', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-history-test-'))
+    const nowSec = Math.floor(Date.now() / 1000)
+    const oldSec = nowSec - 10 * 24 * 60 * 60
+    const syncOrder: number[] = []
+
+    const mkGroupMsg = (groupId: number, seq: number, msgTime: number, text: string) => ({
+        msgId: String(seq),
+        msgTime,
+        msgSeq: seq,
+        msgRandom: 0,
+        senderUid: 'u_alice',
+        senderUin: 30001,
+        peerUid: String(groupId),
+        peerUin: groupId,
+        peerName: `G${groupId}`,
+        sendNickName: 'Alice',
+        chatType: NT_CHAT_TYPE.Group,
+        elements: [{ elementType: NT_ELEMENT_TYPE.Text, textElement: { content: text, atType: 0, atUin: 0 } }],
+    })
+
+    const ctx: LlbotNtContext = {
+        qqProtocol: {
+            selfInfo: { uin: 10000, uid: 'u_self', nick: 'SelfBot' },
+        },
+        app: {
+            sendMessage: async () => {
+                throw new Error('unexpected sendMessage')
+            },
+        },
+        store: {
+            getMsgBySeq: () => undefined,
+        },
+        ntUserApi: {
+            getUidByUin: async (u: number) => `u_${u}`,
+        },
+        ntFriendApi: {
+            getFriendByUin: async () => null,
+            isFriend: async () => true,
+        },
+        ntGroupApi: {
+            getGroup: async () => null,
+            getGroups: async () => [],
+        },
+        ntMsgApi: {
+            getLatestMsgSeq: async (peer: any) => {
+                const gid = Number(peer.peerUid)
+                syncOrder.push(gid)
+                return gid === 20001 ? 10 : 5
+            },
+            getMsgsBySeqAndCount: async (peer: any, startSeq: number) => {
+                const gid = Number(peer.peerUid)
+                if (gid === 20001) {
+                    if (startSeq >= 10) {
+                        return {
+                            msgList: [
+                                mkGroupMsg(20001, 8, nowSec - 60, 'existing'),
+                                mkGroupMsg(20001, 9, nowSec - 30, 'middle-new'),
+                                mkGroupMsg(20001, 10, nowSec - 10, 'latest-new'),
+                            ],
+                        }
+                    }
+                    return { msgList: [] }
+                }
+                if (gid === 20002) {
+                    return {
+                        msgList: [
+                            mkGroupMsg(20002, 4, oldSec, 'too-old'),
+                            mkGroupMsg(20002, 5, nowSec - 120, 'recent-msg'),
+                        ],
+                    }
+                }
+                return { msgList: [] }
+            },
+        },
+        ntFileApi: {
+            getImageUrl: async () => '',
+            getPttUrl: async () => '',
+            getVideoUrl: async () => '',
+        },
+        on: () => () => {},
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        dataDir: tmpDir,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+    })
+
+    try {
+        await adapter.start()
+        const storage = (adapter as any).storage
+
+        await storage.addRoom({
+            roomId: -20001,
+            roomName: 'G20001',
+            index: 0,
+            unreadCount: 0,
+            priority: 2,
+            utime: (nowSec - 60) * 1000,
+            users: [],
+            lastMessage: { content: 'existing', timestamp: '10:00' },
+            at: false,
+            atMessageId: null,
+        })
+        await storage.addMessage(-20001, {
+            _id: encodeGroupMessageId(20001, 30001, 8, 0),
+            senderId: 30001,
+            username: 'Alice',
+            content: 'existing',
+            timestamp: '10:00:00',
+            date: '2026/12/29',
+            time: (nowSec - 60) * 1000,
+            files: [],
+        })
+        await storage.addRoom({
+            roomId: -20002,
+            roomName: 'G20002',
+            index: 0,
+            unreadCount: 0,
+            priority: 2,
+            utime: (nowSec - 500) * 1000,
+            users: [],
+            lastMessage: { content: 'older', timestamp: '09:00' },
+            at: false,
+            atMessageId: null,
+        })
+
+        // fetchHistory 对已有 seq=8 去重、停翻页，并用 seq=10 更新 room 摘要和 utime
+        const histRes = await adapter.fetchHistory('', -20001, 0)
+        assert.equal(histRes.ok, true)
+        assert.equal(histRes.fetchedCount, 2)
+        const room1 = await storage.getRoom(-20001)
+        assert.equal(room1.lastMessage.content, 'latest-new')
+        assert.equal(room1.utime, (nowSec - 10) * 1000)
+
+        // fetch7DaysHistory 优先同步 priorityRoomId 并过滤 7 天前消息
+        syncOrder.length = 0
+        const syncRes = await adapter.fetch7DaysHistory({ priorityRoomId: -20002, reason: 'manual' })
+        assert.equal(syncRes.ok, true)
+        assert.deepEqual(syncOrder, [20002, 20001])
+        assert.equal(syncRes.updatedRooms, 1)
+        assert.equal(syncRes.syncedMessages, 1)
+        assert.equal(await storage.getMessage(-20002, encodeGroupMessageId(20002, 30001, 4, 0)), null)
+        assert.ok(await storage.getMessage(-20002, encodeGroupMessageId(20002, 30001, 5, 0)))
+        const room2 = await storage.getRoom(-20002)
+        assert.equal(room2.lastMessage.content, 'recent-msg')
+    } finally {
+        await adapter.stop().catch(() => {})
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})
