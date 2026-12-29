@@ -9,7 +9,9 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "lib",
+    "lib/**/*.js",
+    "lib/**/*.cjs",
+    "lib/static",
     "README.md"
   ],
   "author": "clansty",
