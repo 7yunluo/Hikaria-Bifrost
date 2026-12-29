@@ -1309,34 +1309,6 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             await emitSystemGrayTip(-groupId, text, `gnudge-${Date.now()}-${groupId}-${senderUin}`)
         })
 
-        registerListener('nt/friend-request', async (data: any) => {
-            clients.notify({
-                title: '好友申请',
-                message: `${data.initiatorUin || data.uin || ''} 请求添加你为好友`,
-            })
-        })
-
-        registerListener('nt/group-join-request', async (data: any) => {
-            clients.notify({
-                title: '入群申请',
-                message: `${data.initiatorUin || ''} 申请加入群 ${data.groupCode || ''}`,
-            })
-        })
-
-        registerListener('nt/group-invited-join-request', async (data: any) => {
-            clients.notify({
-                title: '入群邀请审核',
-                message: `群 ${data.groupCode || ''} 收到邀请入群申请`,
-            })
-        })
-
-        registerListener('nt/group-invitation', async (data: any) => {
-            clients.notify({
-                title: '群邀请',
-                message: `你被邀请加入群 ${data.groupCode || ''}`,
-            })
-        })
-
         registerListener('nt/kicked-offline', async (data: any) => {
             adapter.loggedIn = false
             clients.notifyError({
