@@ -337,6 +337,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
     const friendModeCache = new Map<number, { mode: RoomNotifyMode; timestamp: number }>()
     let friendModeCacheFetchedAt = 0
     let groupListCache: { groups: any[]; timestamp: number } | null = null
+    // 缓存群文件元信息（是否目录、所在目录、busId），避免用 fid.startsWith('/') 误判群文件
+    const gfsEntryCache = new Map<number, Map<string, { isDir: boolean; pid: string; busid: number }>>()
     // 强制刷新 rkey 冷却时间，避免多张过期图片同时 onImageError 时反复发包
     const FORCED_RKEY_REFRESH_COOLDOWN_MS = 15_000
     let lastForcedRkeyRefreshAt = 0
@@ -1553,6 +1555,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             setSilkExternalDecoder(null)
             setSilkExternalEncoder(null)
             groupMembersFetcher.clear()
+            gfsEntryCache.clear()
 
             const activeStorage = storage
             storage = null
@@ -1642,7 +1645,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         user_id: Number(f.uin),
                         nickname: f.nick || String(targetUin),
                         remark: f.remark || '',
-                        sex: mapSex(f.sex),
+                        sex: mapSex(f.gender ?? f.sex),
                         class_id: Number(f.categoryId || 0),
                     })
                 }
@@ -1653,8 +1656,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         ? {
                               user_id: Number(u.uin || targetUin),
                               nickname: u.nick || String(targetUin),
-                              remark: '',
-                              sex: mapSex(u.sex),
+                              remark: u.remark || '',
+                              sex: mapSex(u.gender ?? u.sex),
                               class_id: 0,
                           }
                         : null,
@@ -2020,7 +2023,10 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
 
         async getUserProfile(targetUin: number, resolve: (profile: any) => void) {
             try {
-                const u = await ctx.ntUserApi.getUserByUin(targetUin)
+                const [u, friend] = await Promise.all([
+                    ctx.ntUserApi.getUserByUin(targetUin),
+                    ctx.ntFriendApi?.getFriendByUin?.(targetUin, false)?.catch?.(() => null) ?? null,
+                ])
                 if (!u) return safeCall(resolve, null)
                 const birthday =
                     u.birthdayYear && u.birthdayMonth && u.birthdayDay
@@ -2029,12 +2035,14 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 safeCall(resolve, {
                     user_id: Number(u.uin || targetUin),
                     nickname: u.nick || String(targetUin),
-                    sex: mapSex(u.sex),
+                    remark: friend?.remark || u.remark || '',
+                    sex: mapSex(u.gender ?? u.sex),
                     age: Number(u.age || 0),
                     area: [u.country, u.city].filter(Boolean).join(' '),
                     birthday,
-                    sign: u.longNick || '',
-                    qq_level: Number(u.qqLevel || 0),
+                    signature: u.bio ?? u.longNick ?? '',
+                    qq_level: Number(u.level ?? u.qqLevel ?? 0),
+                    isFriend: Boolean(friend),
                 })
             } catch {
                 safeCall(resolve, null)
@@ -2867,28 +2875,87 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
 
         // === 完整群文件系统 ===
         acquireGfs(gid: number) {
-            const toStat = (f: any, isDir = false) => ({
-                fid: isDir ? f.folderId : f.fileId,
-                name: isDir ? f.folderName : f.fileName,
-                size: isDir ? 0 : Number(f.fileSize || 0),
-                is_dir: isDir,
-                create_time: Number(f.createTime || f.uploadTime || 0),
-                modify_time: Number(f.modifyTime || f.uploadTime || 0),
-                download_times: Number(f.downloadTimes || 0),
-                user_id: Number(f.uploaderUin || 0),
-                busid: Number(f.busId || 102),
-                pid: f.parentFolderId || '/',
-            })
+            const getCache = () => {
+                let map = gfsEntryCache.get(gid)
+                if (!map) {
+                    map = new Map()
+                    gfsEntryCache.set(gid, map)
+                }
+                return map
+            }
+            const toStat = (f: any, isDir = false, fallbackPid = '/') => {
+                if (isDir) {
+                    return {
+                        fid: f.folderId,
+                        name: f.folderName,
+                        size: 0,
+                        is_dir: true,
+                        create_time: Number(f.createTime || 0),
+                        modify_time: Number(f.modifyTime || 0),
+                        user_id: Number(f.createUin || f.uploaderUin || 0),
+                        file_count: Number(f.totalFileCount || 0),
+                        pid: f.parentFolderId || fallbackPid || '/',
+                    }
+                }
+                return {
+                    fid: f.fileId,
+                    name: f.fileName,
+                    size: Number(f.fileSize || 0),
+                    is_dir: false,
+                    create_time: Number(f.uploadedTime ?? f.uploadTime ?? f.createTime ?? 0),
+                    modify_time: Number(f.modifiedTime ?? f.modifyTime ?? f.uploadedTime ?? f.uploadTime ?? 0),
+                    duration: Number(f.expireTime || 0),
+                    download_times: Number(f.downloadedTimes ?? f.downloadTimes ?? 0),
+                    user_id: Number(f.uploaderUin || 0),
+                    busid: Number(f.busId || 102),
+                    pid: f.parentDirectory || f.parentFolderId || fallbackPid || '/',
+                }
+            }
+            const ls = async (pid = '/', start = 0, limit = 100) => {
+                const currentPid = pid || '/'
+                const res = await ctx.ntGroupApi.getGroupFileList(gid, currentPid, start, limit)
+                const cache = getCache()
+                let entries: any[]
+                if (Array.isArray(res?.items)) {
+                    entries = []
+                    for (const item of res.items) {
+                        if (item?.folderInfo) entries.push(toStat(item.folderInfo, true, currentPid))
+                        else if (item?.fileInfo) entries.push(toStat(item.fileInfo, false, currentPid))
+                    }
+                } else {
+                    const folders = (res?.folderList || []).map((f: any) => toStat(f, true, currentPid))
+                    const files = (res?.fileList || []).map((f: any) => toStat(f, false, currentPid))
+                    entries = [...folders, ...files]
+                }
+                for (const entry of entries) {
+                    if (entry?.fid) {
+                        cache.set(String(entry.fid), {
+                            isDir: Boolean(entry.is_dir),
+                            pid: String(entry.pid || currentPid),
+                            busid: Number(entry.busid || 102),
+                        })
+                    }
+                }
+                return entries
+            }
+            const resolveGfsEntryMeta = async (fid: string) => {
+                const cache = getCache()
+                let meta = cache.get(fid)
+                if (!meta) {
+                    try {
+                        await ls('/')
+                        meta = cache.get(fid)
+                    } catch {
+                        // 拉根目录失败时按文件兜底
+                    }
+                }
+                return meta || { isDir: false, pid: '/', busid: 102 }
+            }
             return {
                 gid,
-                async ls(pid = '/', start = 0, limit = 100) {
-                    const res = await ctx.ntGroupApi.getGroupFileList(gid, pid || '/', start, limit)
-                    const folders = (res?.folderList || []).map((f: any) => toStat(f, true))
-                    const files = (res?.fileList || []).map((f: any) => toStat(f, false))
-                    return [...folders, ...files]
-                },
+                ls,
                 async dir(pid = '/', start = 0, limit = 100) {
-                    return this.ls(pid, start, limit)
+                    return ls(pid, start, limit)
                 },
                 async stat(fid: string) {
                     return { fid, url: await resolveGroupFileUrl(gid, fid) }
@@ -2897,19 +2964,28 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     return await ctx.ntGroupApi.createGroupFolder(gid, name)
                 },
                 async rm(fid: string) {
-                    if (fid.startsWith('/')) {
-                        return await ctx.ntGroupApi.deleteGroupFolder(gid, fid)
-                    }
-                    return await ctx.ntGroupApi.deleteGroupFile(gid, fid, 102)
+                    const meta = await resolveGfsEntryMeta(fid)
+                    const res = meta.isDir
+                        ? await ctx.ntGroupApi.deleteGroupFolder(gid, fid)
+                        : await ctx.ntGroupApi.deleteGroupFile(gid, fid, meta.busid || 102)
+                    getCache().delete(fid)
+                    return res
                 },
                 async mv(fid: string, pid: string) {
-                    return await ctx.ntGroupApi.moveGroupFile(gid, fid, '/', pid || '/')
+                    const meta = await resolveGfsEntryMeta(fid)
+                    const targetPid = pid || '/'
+                    const res = await ctx.ntGroupApi.moveGroupFile(gid, fid, meta.pid || '/', targetPid)
+                    if (getCache().has(fid)) {
+                        getCache().set(fid, { ...meta, pid: targetPid })
+                    }
+                    return res
                 },
                 async rename(fid: string, name: string) {
-                    if (fid.startsWith('/')) {
+                    const meta = await resolveGfsEntryMeta(fid)
+                    if (meta.isDir) {
                         return await ctx.ntGroupApi.renameGroupFolder(gid, fid, name)
                     }
-                    return await ctx.ntGroupApi.renameGroupFile(gid, fid, '/', name)
+                    return await ctx.ntGroupApi.renameGroupFile(gid, fid, meta.pid || '/', name)
                 },
                 async upload(filePath: string, pid = '/', name?: string) {
                     return await ctx.ntFileApi.uploadGroupFile(
@@ -3221,7 +3297,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     profile: {
                         uin,
                         nickname: u?.nick || nickname,
-                        signature: u?.longNick || '',
+                        signature: u?.bio ?? u?.longNick ?? '',
                     },
                 }
             } catch (err) {
@@ -3244,7 +3320,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
 
         async setSelfSignature(signature: string): Promise<SelfProfileActionResult> {
             try {
-                await ctx.ntUserApi.modifySelfProfile({ longNick: typeof signature === 'string' ? signature : '' })
+                // LLBot modifySelfProfile 接收 bio 字段并在内部映射到协议的 longNick
+                await ctx.ntUserApi.modifySelfProfile({ bio: typeof signature === 'string' ? signature : '' })
                 return { ok: true }
             } catch (err) {
                 return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -3364,7 +3441,16 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 throw new Error('当前协议不支持表情搜索')
             }
             const res = await ctx.ntMsgApi.getRecommendFace(keyword)
-            const urls: string[] = Array.isArray(res?.url) ? res.url : Array.isArray(res) ? res : []
+            const rawItems: any[] = Array.isArray(res?.info)
+                ? res.info
+                : Array.isArray(res?.url)
+                  ? res.url
+                  : Array.isArray(res)
+                    ? res
+                    : []
+            const urls = rawItems
+                .map((item) => (typeof item === 'string' ? item : item?.url || ''))
+                .filter((u): u is string => Boolean(u))
             return {
                 items: urls.map((url, idx) => ({
                     id: `${keyword}-${idx}`,
@@ -3632,11 +3718,19 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             const cb = typeof noCacheOrCb === 'function' ? noCacheOrCb : maybeCb
             try {
                 const res = await ctx.ntMsgApi.getCustomFaceList()
-                const rawList = Array.isArray(res) ? res : Array.isArray(res?.urls) ? res.urls : []
-                const stamps = rawList.map((item: any, index: number) => ({
-                    id: index,
-                    url: typeof item === 'string' ? item : item?.url || String(item),
-                }))
+                const rawList = Array.isArray(res?.emojiInfoList)
+                    ? res.emojiInfoList
+                    : Array.isArray(res?.urls)
+                      ? res.urls
+                      : Array.isArray(res)
+                        ? res
+                        : []
+                const stamps = rawList
+                    .map((item: any, index: number) => ({
+                        id: index,
+                        url: typeof item === 'string' ? item : item?.url || '',
+                    }))
+                    .filter((item: { id: number; url: string }) => Boolean(item.url))
                 safeCall(cb, stamps)
             } catch {
                 safeCall(cb, [])

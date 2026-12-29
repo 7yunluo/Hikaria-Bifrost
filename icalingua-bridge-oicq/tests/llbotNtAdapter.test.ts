@@ -2867,3 +2867,184 @@ test('llbotNtAdapter: getGroupMembers 正确映射 LLBot GroupMember 字段、�
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
+
+test('llbotNtAdapter: 群文件 items 解析与 / 开头 fileId 删改移、收藏/搜索表情、个人资料与好友 gender 映射', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-nt-fields-'))
+    const gfsCalls: Array<{ fn: string; args: any[] }> = []
+    let modifiedProfile: any = null
+
+    const ctx: LlbotNtContext = {
+        app: { sendMessage: async () => null },
+        qqProtocol: { selfInfo: { uin: '10001', uid: 'u_self', nick: '自己' } },
+        store: { getMsgBySeq: () => undefined },
+        ntUserApi: {
+            getUidByUin: async (u: number) => `u_${u}`,
+            getUserByUin: async (u: number) => ({
+                uin: u,
+                nick: u === 10001 ? '自己昵称' : '好友昵称',
+                gender: 2,
+                age: 22,
+                country: 'CN',
+                city: 'SH',
+                birthdayYear: 2004,
+                birthdayMonth: 5,
+                birthdayDay: 6,
+                bio: '我的签名',
+                level: 66,
+                remark: '用户备注',
+            }),
+            modifySelfProfile: async (p: any) => {
+                modifiedProfile = p
+            },
+        },
+        ntFriendApi: {
+            getFriendByUin: async (u: number) =>
+                u === 20002 ? { uin: 20002, nick: '好友昵称', remark: '好友备注', gender: 1, categoryId: 3 } : null,
+        },
+        ntGroupApi: {
+            getGroupFileList: async () => ({
+                items: [
+                    {
+                        type: 2,
+                        folderInfo: {
+                            folderId: '/dir-abc',
+                            parentFolderId: '/',
+                            folderName: '子目录',
+                            createTime: 100,
+                            modifyTime: 200,
+                            createUin: 12345,
+                            totalFileCount: 7,
+                        },
+                    },
+                    {
+                        type: 1,
+                        fileInfo: {
+                            fileId: '/file-xyz',
+                            fileName: 'report.pdf',
+                            fileSize: 4096,
+                            busId: 104,
+                            uploadedTime: 300,
+                            modifiedTime: 400,
+                            expireTime: 900,
+                            downloadedTimes: 12,
+                            uploaderUin: 54321,
+                            parentDirectory: '/dir-abc',
+                        },
+                    },
+                ],
+                isEnd: true,
+                nextIndex: 0,
+            }),
+            deleteGroupFile: async (...args: any[]) => gfsCalls.push({ fn: 'deleteGroupFile', args }),
+            deleteGroupFolder: async (...args: any[]) => gfsCalls.push({ fn: 'deleteGroupFolder', args }),
+            renameGroupFile: async (...args: any[]) => gfsCalls.push({ fn: 'renameGroupFile', args }),
+            renameGroupFolder: async (...args: any[]) => gfsCalls.push({ fn: 'renameGroupFolder', args }),
+            moveGroupFile: async (...args: any[]) => gfsCalls.push({ fn: 'moveGroupFile', args }),
+        },
+        ntMsgApi: {
+            getCustomFaceList: async () => ({
+                retCode: 0,
+                errMsg: '',
+                emojiInfoList: [
+                    { emojiId: 'e1', url: 'https://p.qpic.cn/qq_expression/10001/e1/0' },
+                    { emojiId: 'e2', url: '' },
+                    { emojiId: 'e3', url: 'https://p.qpic.cn/qq_expression/10001/e3/0' },
+                ],
+            }),
+            getRecommendFace: async () => ({
+                info: [{ url: 'https://example.com/a.gif' }, { url: '' }, { url: 'https://example.com/b.gif' }],
+            }),
+        },
+        ntFileApi: {},
+        on: () => () => {},
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        dataDir: tmpDir,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+    })
+
+    try {
+        await adapter.start()
+
+        const gfs = adapter.acquireGfs(99999)
+        const list = await gfs.ls('/')
+        assert.equal(list.length, 2)
+        assert.deepEqual(list[0], {
+            fid: '/dir-abc',
+            name: '子目录',
+            size: 0,
+            is_dir: true,
+            create_time: 100,
+            modify_time: 200,
+            user_id: 12345,
+            file_count: 7,
+            pid: '/',
+        })
+        assert.deepEqual(list[1], {
+            fid: '/file-xyz',
+            name: 'report.pdf',
+            size: 4096,
+            is_dir: false,
+            create_time: 300,
+            modify_time: 400,
+            duration: 900,
+            download_times: 12,
+            user_id: 54321,
+            busid: 104,
+            pid: '/dir-abc',
+        })
+
+        await gfs.rename('/file-xyz', 'new.pdf')
+        await gfs.mv('/file-xyz', '/other')
+        await gfs.rm('/file-xyz')
+        await gfs.rename('/dir-abc', '新目录')
+        await gfs.rm('/dir-abc')
+
+        assert.deepEqual(gfsCalls, [
+            { fn: 'renameGroupFile', args: [99999, '/file-xyz', '/dir-abc', 'new.pdf'] },
+            { fn: 'moveGroupFile', args: [99999, '/file-xyz', '/dir-abc', '/other'] },
+            { fn: 'deleteGroupFile', args: [99999, '/file-xyz', 104] },
+            { fn: 'renameGroupFolder', args: [99999, '/dir-abc', '新目录'] },
+            { fn: 'deleteGroupFolder', args: [99999, '/dir-abc'] },
+        ])
+
+        const stamps = await new Promise<any[]>((resolve) => adapter.getRoamingStamp(false, resolve))
+        assert.deepEqual(stamps, [
+            { id: 0, url: 'https://p.qpic.cn/qq_expression/10001/e1/0' },
+            { id: 2, url: 'https://p.qpic.cn/qq_expression/10001/e3/0' },
+        ])
+
+        const searchRes = await adapter.searchEmoticons('猫')
+        assert.deepEqual(
+            searchRes.items.map((i: any) => i.url),
+            ['https://example.com/a.gif', 'https://example.com/b.gif'],
+        )
+
+        const selfProfile = await adapter.getSelfProfile()
+        assert.equal(selfProfile.ok, true)
+        assert.equal(selfProfile.profile?.signature, '我的签名')
+
+        const sigRes = await adapter.setSelfSignature('新签名')
+        assert.equal(sigRes.ok, true)
+        assert.deepEqual(modifiedProfile, { bio: '新签名' })
+
+        const friendProfile = await new Promise<any>((resolve) => adapter.getUserProfile(20002, resolve))
+        assert.equal(friendProfile.sex, 'female')
+        assert.equal(friendProfile.signature, '我的签名')
+        assert.equal(friendProfile.qq_level, 66)
+        assert.equal(friendProfile.remark, '好友备注')
+        assert.equal(friendProfile.isFriend, true)
+
+        const friend = await new Promise<any>((resolve) => adapter.getFriend(20002, resolve))
+        assert.equal(friend.sex, 'male')
+
+        const stranger = await new Promise<any>((resolve) => adapter.getFriend(30003, resolve))
+        assert.equal(stranger.sex, 'female')
+        assert.equal(stranger.remark, '用户备注')
+    } finally {
+        await adapter.stop().catch(() => {})
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})
