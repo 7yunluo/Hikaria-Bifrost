@@ -10,6 +10,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import crypto from 'crypto'
+import { fileURLToPath } from 'url'
 import type { Socket } from 'socket.io'
 import type oicqAdapter from './oicqAdapter'
 import StorageProvider from '@icalingua/types/StorageProvider'
@@ -1914,6 +1915,52 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             const sendElements: any[] = []
             const cleanupFiles: string[] = []
             const topLevelSummary = normalizeNtImageSummary(imageSummary)
+            const hasMediaPayload = Boolean(Array.isArray(media) && media.length > 0)
+            // 客户端分片上传的 SHA-256 哈希放在 file.path，兼容历史 file.hash
+            const uploadHash = isValidUploadHash(file?.hash)
+                ? file.hash
+                : isValidUploadHash(file?.path)
+                  ? file.path
+                  : ''
+            const isChunkedFile = Boolean(uploadHash && !hasMediaPayload)
+            const isVoiceFile = Boolean(
+                file && typeof file.type === 'string' && file.type.startsWith('audio') && !isChunkedFile,
+            )
+            const isOrdinaryFileOrVideo = Boolean(
+                file &&
+                !isVoiceFile &&
+                (isChunkedFile || (!hasMediaPayload && (!file.type || !file.type.includes('image')))),
+            )
+
+            const loadBufferFromUrlOrPath = async (rawUrl: string): Promise<Buffer> => {
+                const trimmed = rawUrl.trim()
+                if (/^file:\/\//i.test(trimmed)) {
+                    return await fs.promises.readFile(fileURLToPath(trimmed))
+                }
+                if (/^https?:\/\//i.test(trimmed)) {
+                    const targetUrl = await replaceNtImageRkey(trimmed)
+                    const resp = await fetch(targetUrl)
+                    if (!resp.ok) {
+                        throw new Error(`下载媒体失败 (${resp.status})`)
+                    }
+                    return Buffer.from(await resp.arrayBuffer())
+                }
+                if (fs.existsSync(trimmed)) {
+                    return await fs.promises.readFile(trimmed)
+                }
+                throw new Error('媒体地址无效或文件不存在')
+            }
+
+            const pushAudioBuf = async (buf: Buffer) => {
+                const { filePath, duration } = await encodeAudioToTempSilk(buf)
+                cleanupFiles.push(filePath)
+                const stat = await fs.promises.stat(filePath)
+                if (options.createPttElement) {
+                    sendElements.push(await options.createPttElement(filePath))
+                } else {
+                    sendElements.push(builders.ptt(filePath, duration, path.basename(filePath), stat.size))
+                }
+            }
 
             try {
                 if (replyMessage?._id) {
@@ -1942,12 +1989,12 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 }
 
                 // 单文件（含原生视频 / 分片上传文件）
-                if (file) {
-                    let acquired: { filePath: string; fileName: string; size: number } | null = null
+                if (isOrdinaryFileOrVideo && file) {
+                    let acquired: { filePath: string; fileName: string; size: number } | undefined
                     let localPath = ''
-                    if (isValidUploadHash(file.hash)) {
-                        acquired = await acquireUploadedFile(file.hash)
-                        localPath = acquired.filePath
+                    if (uploadHash) {
+                        acquired = acquireUploadedFile(uploadHash)
+                        localPath = acquired?.filePath || ''
                     } else if (typeof file.path === 'string' && fs.existsSync(file.path)) {
                         localPath = file.path
                     }
@@ -1968,7 +2015,14 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         } else if (isGroup) {
                             const res = await ctx.ntFileApi.uploadGroupFile(Number(-roomId), localPath, fileName, '/')
                             if (!res?.fileId) throw new Error('群文件上传失败')
-                            await ctx.ntMsgApi.sendGroupFileMessage(Number(-roomId), res.fileId, res.busId || 102)
+                            const sendRes = await ctx.ntMsgApi.sendGroupFileMessage(
+                                Number(-roomId),
+                                res.fileId,
+                                res.busId || 102,
+                            )
+                            if (sendRes?.retCode && sendRes.retCode !== 0) {
+                                throw new Error(sendRes.clientWording || `群文件发送失败 (${sendRes.retCode})`)
+                            }
                         } else {
                             const info = await ctx.ntFileApi.uploadPrivateFile(
                                 peer.chatType,
@@ -1976,16 +2030,21 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                                 localPath,
                                 fileName,
                             )
-                            await ctx.ntMsgApi.sendPrivateFileMessage({
-                                chatType: peer.chatType,
-                                peerUid: peer.peerUid,
-                                fileId: info.fileId,
+                            const sendRes = await ctx.ntMsgApi.sendPrivateFileMessage({
+                                toUin: Number(roomId),
+                                toUid: peer.peerUid,
+                                fileUuid: info.fileId,
                                 fileName,
                                 fileSize: info.fileSize || acquired?.size || 0,
+                                file10MMd5: info.file10MMd5,
+                                crcMedia: info.crcMedia,
                             })
+                            if (sendRes?.resultCode && sendRes.resultCode !== 0) {
+                                throw new Error(sendRes.errMsg || `私聊文件发送失败 (${sendRes.resultCode})`)
+                            }
                         }
                     } finally {
-                        if (acquired) releaseUploadedFile(file.hash)
+                        if (acquired && uploadHash) releaseUploadedFile(uploadHash)
                     }
                     return
                 }
@@ -2006,23 +2065,40 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     }
                 }
 
+                if (isVoiceFile && !hasMediaPayload && typeof file?.path === 'string' && file.path.trim()) {
+                    const buf = await loadBufferFromUrlOrPath(file.path)
+                    await pushAudioBuf(buf)
+                }
+
                 if (b64img) {
                     const buf = decodeBase64Data(b64img)
                     await pushImageBuf(buf, sticker ? 1 : 0, topLevelSummary)
                 }
 
                 for (const item of media) {
-                    if (!item?.b64) continue
-                    const buf = decodeBase64Data(item.b64)
-                    if (typeof item.type === 'string' && item.type.startsWith('audio/')) {
-                        const { filePath, duration } = await encodeAudioToTempSilk(buf)
-                        cleanupFiles.push(filePath)
-                        const stat = await fs.promises.stat(filePath)
-                        if (options.createPttElement) {
-                            sendElements.push(await options.createPttElement(filePath))
-                        } else {
-                            sendElements.push(builders.ptt(filePath, duration, path.basename(filePath), stat.size))
+                    const isAudio = typeof item?.type === 'string' && item.type.startsWith('audio/')
+                    let buf: Buffer | null = null
+                    if (item?.b64) {
+                        buf = decodeBase64Data(item.b64)
+                    } else if (typeof item?.url === 'string' && item.url.trim()) {
+                        try {
+                            buf = await loadBufferFromUrlOrPath(item.url)
+                        } catch (err) {
+                            if (isAudio && item.fid && typeof ctx.ntFileApi?.getPttUrl === 'function') {
+                                const freshUrl = await ctx.ntFileApi.getPttUrl(item.fid, isGroup)
+                                if (freshUrl) buf = await loadBufferFromUrlOrPath(freshUrl)
+                                else throw err
+                            } else {
+                                throw err
+                            }
                         }
+                    } else if (isAudio && item?.fid && typeof ctx.ntFileApi?.getPttUrl === 'function') {
+                        const freshUrl = await ctx.ntFileApi.getPttUrl(item.fid, isGroup)
+                        if (freshUrl) buf = await loadBufferFromUrlOrPath(freshUrl)
+                    }
+                    if (!buf) continue
+                    if (isAudio) {
+                        await pushAudioBuf(buf)
                     } else {
                         const summary = normalizeNtImageSummary(item.summary) || topLevelSummary
                         await pushImageBuf(buf, sticker || item.sticker ? 1 : 0, summary)
@@ -2033,10 +2109,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     if (!f?.blob) continue
                     const buf = Buffer.isBuffer(f.blob) ? f.blob : Buffer.from(f.blob)
                     if (typeof f.type === 'string' && f.type.startsWith('audio/')) {
-                        const { filePath, duration } = await encodeAudioToTempSilk(buf)
-                        cleanupFiles.push(filePath)
-                        const stat = await fs.promises.stat(filePath)
-                        sendElements.push(builders.ptt(filePath, duration, path.basename(filePath), stat.size))
+                        await pushAudioBuf(buf)
                     } else if (typeof f.type === 'string' && f.type.startsWith('image/')) {
                         await pushImageBuf(buf, sticker ? 1 : 0, topLevelSummary)
                     }
@@ -2062,6 +2135,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 const msg = err instanceof Error ? err.message : String(err)
                 clients.sendMessageFailed?.({
                     roomId,
+                    ...(uploadHash ? { fileHash: uploadHash } : {}),
                     error: msg,
                 })
                 clients.notifyError({ title: 'Failed to send', message: msg })
@@ -2628,7 +2702,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     )
                 },
                 async download(fid: string) {
-                    const res = await ctx.ntFileApi.getFileUrl(fid, true, '')
+                    const res = await ctx.ntFileApi.getFileUrl(fid, true, String(gid))
                     return { url: res?.url || '' }
                 },
             }

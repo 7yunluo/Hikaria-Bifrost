@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { pathToFileURL } from 'node:url'
 import {
     NT_AT_TYPE,
     NT_CHAT_TYPE,
@@ -17,6 +19,7 @@ import { createLlbotNtAdapter, LlbotNtContext } from '../adapters/llbotNtAdapter
 import { encodeGroupMessageId, encodePrivateMessageId } from '../utils/milkyMessageId'
 import { encodeBytesField, encodeMessageField, encodeOidbBase, encodeVarintField } from '../utils/oidbPbMini'
 import { QQ_FRIEND_DND_SNS_FLAG_KEY } from '../utils/qqNotificationSync'
+import { requestUpload, resetUploadCacheForTest, setTempDir, uploadFile } from '../utils/uploadFileManager'
 import { emptyLoginForm } from '../providers/configManager'
 
 test('ntElementsToOicqSegments converts text, mention, image summary, reply, markdown, forward, and dice', async () => {
@@ -1294,6 +1297,196 @@ test('llbotNtAdapter handles object getCookies with p_skey, { friends, categorie
         await adapter.stop()
     } finally {
         await adapter.stop().catch(() => {})
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})
+
+test('llbotNtAdapter supports +1 media URLs (image & silk voice), chunked upload via file.path, private file payload, and gfs.download gid', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-nt-upload-plus1-'))
+    const uploadDir = path.join(tmpDir, 'uploads')
+    resetUploadCacheForTest()
+    setTempDir(uploadDir)
+
+    // 准备 1x1 PNG 与带 #!SILK_V3 头的测试文件
+    const pngBytes = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2Z0AAAAASUVORK5CYII=',
+        'base64',
+    )
+    const pngPath = path.join(tmpDir, 'pic.png')
+    fs.writeFileSync(pngPath, pngBytes)
+
+    const silkBytes = Buffer.concat([Buffer.from('\x02#!SILK_V3'), Buffer.alloc(64, 1)])
+    const silkPath = path.join(tmpDir, 'voice.slk')
+    fs.writeFileSync(silkPath, silkBytes)
+
+    const fileBytes = Buffer.from('hello chunked upload!')
+    const fileHash = crypto.createHash('sha256').update(fileBytes).digest('hex')
+    await new Promise<void>((resolve) => {
+        requestUpload('doc.txt', fileHash, fileBytes.length, () => {
+            uploadFile(fileHash, 0, fileBytes, fileHash, () => resolve())
+        })
+    })
+
+    const sentElements: any[][] = []
+    const groupFileCalls: any[] = []
+    const privateFileSendCalls: any[] = []
+    const getFileUrlCalls: any[] = []
+    const md510M = Buffer.from('0123456789abcdef', 'utf8')
+
+    const ctx: LlbotNtContext = {
+        qqProtocol: {
+            selfInfo: { uin: 10000, uid: 'u_self', nick: 'SelfBot' },
+        },
+        app: {
+            async sendMessage(_ctx, _peer, elements) {
+                sentElements.push(elements)
+                return {
+                    msgId: String(sentElements.length),
+                    msgTime: 1700000100,
+                    msgSeq: sentElements.length,
+                    msgRandom: 0,
+                    senderUid: 'u_self',
+                    senderUin: 10000,
+                    peerUid: '20001',
+                    peerUin: 20001,
+                    sendNickName: 'SelfBot',
+                    chatType: NT_CHAT_TYPE.Group,
+                    elements: [],
+                }
+            },
+        },
+        store: {
+            getMsgBySeq: () => undefined,
+        },
+        ntUserApi: {
+            getUidByUin: async (uin: number) => `u_${uin}`,
+            getUserByUin: async (uin: number) => ({ uin, nick: `User${uin}` }),
+        },
+        ntFriendApi: {
+            getFriends: async () => ({ friends: [], categories: new Map() }),
+            getFriendByUin: async (uin: number) => ({ uin, nick: `Friend${uin}`, remark: '' }),
+            isFriend: async () => true,
+        },
+        ntGroupApi: {
+            getGroups: async () => [
+                { groupCode: 20001, groupName: 'TestGroup', memberCount: 2, maxMemberCount: 100, msgMask: 1 },
+            ],
+            getGroup: async () => ({
+                groupCode: 20001,
+                groupName: 'TestGroup',
+                memberCount: 2,
+                maxMemberCount: 100,
+                msgMask: 1,
+            }),
+            getGroupMembers: async () => [],
+        },
+        ntMsgApi: {
+            getSingleMsg: async () => ({ msgList: [] }),
+            getMsgsBySeqAndCount: async () => ({ msgList: [] }),
+            getLatestMsgSeq: async () => 0,
+            setMsgRead: async () => {},
+            sendGroupFileMessage: async (groupCode: number, fileId: string, busId: number) => {
+                groupFileCalls.push({ groupCode, fileId, busId })
+                return { retCode: 0 }
+            },
+            sendPrivateFileMessage: async (opts: any) => {
+                privateFileSendCalls.push(opts)
+                return { resultCode: 0 }
+            },
+        },
+        ntFileApi: {
+            getImageUrl: async () => '',
+            getPttUrl: async () => '',
+            getVideoUrl: async () => '',
+            getFileUrl: async (fid: string, isGroup: boolean, receiverUid: string) => {
+                getFileUrlCalls.push({ fid, isGroup, receiverUid })
+                return { url: `https://example.com/gfs/${receiverUid}/${fid}` }
+            },
+            uploadGroupFile: async (_g: number, p: string, name: string) => {
+                assert.deepEqual(fs.readFileSync(p), fileBytes)
+                assert.equal(name, 'doc.txt')
+                return { fileId: 'gf-1', busId: 102 }
+            },
+            uploadPrivateFile: async (_ct: number, _uid: string, p: string, name: string) => {
+                assert.deepEqual(fs.readFileSync(p), fileBytes)
+                assert.equal(name, 'doc.txt')
+                return {
+                    fileId: 'pf-1',
+                    fileSize: fileBytes.length,
+                    file10MMd5: md510M,
+                    crcMedia: 'crc-1',
+                }
+            },
+        },
+        ntWebApi: {
+            getCookies: async () => '',
+        },
+        on: () => () => {},
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+        dataDir: tmpDir,
+    })
+
+    try {
+        process.env.ICALINGUA_SQLITE_DRIVER = 'node:sqlite'
+        await adapter.start()
+
+        // 1. 右键 +1 图片（无 content 与 b64，仅 media[].url）
+        await adapter.sendMessage({
+            roomId: -20001,
+            content: '',
+            media: [{ url: pathToFileURL(pngPath).href }],
+        } as any)
+        assert.equal(sentElements.length, 1)
+        assert.equal(sentElements[0][0].elementType, NT_ELEMENT_TYPE.Pic)
+
+        // 2. 右键 +1 语音（无 content 与 b64，仅 media[].url + audio/silk）
+        await adapter.sendMessage({
+            roomId: -20001,
+            content: '',
+            media: [{ url: pathToFileURL(silkPath).href, type: 'audio/silk' }],
+        } as any)
+        assert.equal(sentElements.length, 2)
+        assert.equal(sentElements[1][0].elementType, NT_ELEMENT_TYPE.Ptt)
+
+        // 3. 分片上传发送群文件（哈希位于 file.path）
+        await adapter.sendMessage({
+            roomId: -20001,
+            content: '',
+            file: { path: fileHash, name: 'doc.txt', type: 'text/plain' },
+        } as any)
+        assert.deepEqual(groupFileCalls, [{ groupCode: 20001, fileId: 'gf-1', busId: 102 }])
+
+        // 4. 分片上传发送私聊文件（验证完整 sendPrivateFileMessage 参数）
+        await adapter.sendMessage({
+            roomId: 30001,
+            content: '',
+            file: { path: fileHash, name: 'doc.txt', type: 'text/plain' },
+        } as any)
+        assert.deepEqual(privateFileSendCalls, [
+            {
+                toUin: 30001,
+                toUid: 'u_30001',
+                fileUuid: 'pf-1',
+                fileName: 'doc.txt',
+                fileSize: fileBytes.length,
+                file10MMd5: md510M,
+                crcMedia: 'crc-1',
+            },
+        ])
+
+        // 5. gfs.download 透传群号
+        const dl = await adapter.acquireGfs(20001).download('f1')
+        assert.equal(dl.url, 'https://example.com/gfs/20001/f1')
+        assert.deepEqual(getFileUrlCalls, [{ fid: 'f1', isGroup: true, receiverUid: '20001' }])
+
+        await adapter.stop()
+    } finally {
+        await adapter.stop().catch(() => {})
+        resetUploadCacheForTest()
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
