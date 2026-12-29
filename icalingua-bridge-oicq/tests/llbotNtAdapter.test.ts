@@ -96,6 +96,69 @@ test('ntElementsToOicqSegments converts text, mention, image summary, reply, mar
     assert.equal((result[4] as any).data.id, 5)
 })
 
+test('ntElementsToOicqSegments falls back to MultiForward xmlContent when title/preview/summary/prompt are empty', async () => {
+    const msg = {
+        msgId: 'mf-1',
+        msgTime: 1700000000,
+        msgSeq: 100,
+        msgRandom: 0,
+        senderUid: 'u_sender',
+        senderUin: 123456,
+        peerUid: '10001',
+        peerUin: 10001,
+        sendNickName: 'Alice',
+        chatType: NT_CHAT_TYPE.Group,
+        elements: [
+            {
+                elementType: NT_ELEMENT_TYPE.MultiForward,
+                multiForwardMsgElement: {
+                    resId: 'RES_ID_123',
+                    fileName: 'MultiMsg_1',
+                    title: '',
+                    preview: [],
+                    summary: '',
+                    prompt: '',
+                    xmlContent:
+                        '<msg brief="[聊天记录]" m_resid="RES_ID_123"><item><title>群聊的聊天记录</title><title>Alice: 你好 &amp; 测试 &#x2764;</title><title>Bob: [图片]</title><summary>查看2条转发消息</summary></item></msg>',
+                },
+            },
+            {
+                elementType: NT_ELEMENT_TYPE.MultiForward,
+                multiForwardMsgElement: {
+                    resId: '',
+                    fileName: 'Nested_File_2',
+                    title: '',
+                    preview: [],
+                    summary: '',
+                    prompt: '',
+                    xmlContent:
+                        '<msg brief="[聊天记录]" m_fileName="Nested_File_2"><item><title>嵌套记录</title><title>Carol: inner</title><summary>查看1条转发消息</summary></item></msg>',
+                },
+            },
+        ],
+    }
+
+    const result = await ntElementsToOicqSegments(msg, {
+        getImageUrl: async () => '',
+        getPttUrl: async () => '',
+        getVideoUrl: async () => '',
+    })
+
+    assert.equal(result.length, 2)
+    const outer = JSON.parse((result[0] as any).data.data)
+    assert.equal(outer.app, 'com.tencent.multimsg')
+    assert.equal(outer.prompt, '[聊天记录]')
+    assert.equal(outer.meta.detail.resid, 'RES_ID_123')
+    assert.equal(outer.meta.detail.source, '群聊的聊天记录')
+    assert.deepEqual(outer.meta.detail.news, [{ text: 'Alice: 你好 & 测试 ❤' }, { text: 'Bob: [图片]' }])
+    assert.equal(outer.meta.detail.summary, '查看2条转发消息')
+
+    const nested = JSON.parse((result[1] as any).data.data)
+    assert.equal(nested.meta.detail.resid, undefined)
+    assert.equal(nested.meta.detail.uniseq, 'Nested_File_2')
+    assert.equal(nested.meta.detail.source, '嵌套记录')
+})
+
 test('applyPcmVolumeGain scales and clamps 16-bit PCM samples', () => {
     const pcm = Buffer.alloc(6)
     pcm.writeInt16LE(1000, 0)

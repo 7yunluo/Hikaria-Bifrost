@@ -91,7 +91,12 @@ export const applyPcmVolumeGain = (pcm: Buffer, gain: number): Buffer => {
 
 const extractXmlForwardMeta = (xmlContent: string) => {
     if (typeof xmlContent !== 'string' || !xmlContent) {
-        return { title: undefined, preview: [] as string[], summary: undefined }
+        return {
+            title: undefined,
+            preview: [] as string[],
+            summary: undefined,
+            prompt: undefined,
+        }
     }
     const titles: string[] = []
     const titleRe = /<title[^>]*>([\s\S]*?)<\/title>/gi
@@ -101,19 +106,29 @@ const extractXmlForwardMeta = (xmlContent: string) => {
         if (text) titles.push(text)
     }
     const summaryMatch = xmlContent.match(/<summary[^>]*>([\s\S]*?)<\/summary>/i)
+    const briefMatch = xmlContent.match(/<msg[^>]*\bbrief="([^"]*)"/i)
     return {
         title: titles[0],
         preview: titles.slice(1),
         summary: summaryMatch?.[1]?.trim() || undefined,
+        prompt: briefMatch?.[1]?.trim() || undefined,
     }
 }
 
 const unescapeXmlEntities = (value: string): string =>
     value
+        .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+            const code = Number.parseInt(hex, 16)
+            return Number.isFinite(code) ? String.fromCodePoint(code) : _
+        })
+        .replace(/&#(\d+);/g, (_, dec) => {
+            const code = Number.parseInt(dec, 10)
+            return Number.isFinite(code) ? String.fromCodePoint(code) : _
+        })
+        .replace(/&apos;/g, "'")
         .replace(/&lt;/g, '<')
         .replace(/&gt;/g, '>')
         .replace(/&quot;/g, '"')
-        .replace(/&#39;/g, "'")
         .replace(/&amp;/g, '&')
 
 /**
@@ -303,16 +318,39 @@ export async function ntElementsToOicqSegments(
                 const mf = element.multiForwardMsgElement
                 if (!mf) break
                 const meta = extractXmlForwardMeta(mf.xmlContent || '')
+                // ntqq-protocol 解析 richMsg 时固定填入 title:'' / preview:[] / summary:'' / prompt:''，必须按非空回退到 xmlContent
+                const title =
+                    (typeof mf.title === 'string' && mf.title.trim()) ||
+                    (meta.title ? unescapeXmlEntities(meta.title) : undefined)
+                const preview =
+                    Array.isArray(mf.preview) && mf.preview.length > 0
+                        ? mf.preview
+                        : meta.preview.map(unescapeXmlEntities)
+                const summary =
+                    (typeof mf.summary === 'string' && mf.summary.trim()) ||
+                    (meta.summary ? unescapeXmlEntities(meta.summary) : undefined)
+                const prompt =
+                    (typeof mf.prompt === 'string' && mf.prompt.trim()) ||
+                    (meta.prompt ? unescapeXmlEntities(meta.prompt) : undefined)
+                let forwardJson = buildMilkyForwardJson({
+                    forward_id: mf.resId || '',
+                    title,
+                    preview,
+                    summary,
+                    prompt,
+                })
+                if (!mf.resId && mf.fileName) {
+                    const parsed = JSON.parse(forwardJson)
+                    if (parsed?.meta?.detail) {
+                        delete parsed.meta.detail.resid
+                        parsed.meta.detail.uniseq = mf.fileName
+                        forwardJson = JSON.stringify(parsed)
+                    }
+                }
                 out.push({
                     type: 'json',
                     data: {
-                        data: buildMilkyForwardJson({
-                            forward_id: mf.resId,
-                            title: mf.title ?? (meta.title ? unescapeXmlEntities(meta.title) : undefined),
-                            preview: mf.preview ?? meta.preview.map(unescapeXmlEntities),
-                            summary: mf.summary ?? (meta.summary ? unescapeXmlEntities(meta.summary) : undefined),
-                            prompt: mf.prompt,
-                        }),
+                        data: forwardJson,
                     },
                 })
                 break
@@ -350,6 +388,7 @@ export async function ntElementsToOicqSegments(
                                         ? parsed.meta.detail.news.map((item: any) => String(item?.text ?? ''))
                                         : [],
                                     summary: parsed.meta.detail.summary,
+                                    prompt: parsed.prompt || parsed.desc,
                                 }),
                             },
                         })
