@@ -1229,8 +1229,151 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         async migrateLegacyAtMessages() {
             return await storage?.migrateLegacyAtMessages?.()
         },
-        async makeForward() {
-            clients.messageError('当前版本 LLBot 插件暂未实现创建合并转发')
+        async makeForward(fakes: any, dm: boolean, origin?: number, target?: number) {
+            if (!target) {
+                clients.messageError('需要指定目标会话才能发送合并转发消息')
+                return
+            }
+            const rawList: any[] = Array.isArray(fakes)
+                ? fakes
+                : fakes && typeof fakes === 'object' && typeof fakes.length === 'number'
+                  ? Array.from(fakes)
+                  : fakes
+                    ? [fakes]
+                    : []
+            if (rawList.length === 0) {
+                clients.messageError('合并转发消息为空')
+                return
+            }
+
+            const roomId = dm ? Math.abs(Number(target)) : -Math.abs(Number(target))
+            const isGroup = roomId < 0
+            const cleanupFiles: string[] = []
+            const tmpPicDir = path.join(os.tmpdir(), 'hikaria-llbot-pic')
+            let seq = Math.trunc(Math.random() * 65430)
+
+            const convertFakeElemToNt = async (elem: any): Promise<any | null> => {
+                if (!elem) return null
+                if (typeof elem === 'string') {
+                    return elem ? builders.text(elem) : null
+                }
+                switch (elem.type) {
+                    case 'text': {
+                        const text = elem.data?.text ?? elem.text ?? ''
+                        return text ? builders.text(String(text)) : null
+                    }
+                    case 'at': {
+                        const qq = elem.data?.qq ?? elem.qq
+                        if (qq === 'all' || qq == 0) {
+                            return builders.at(0, NT_AT_TYPE.All, '@全体成员')
+                        }
+                        const targetUin = Number(qq)
+                        const rawName = elem.data?.text ?? elem.text ?? ''
+                        const display = pickUsableAtName(rawName, targetUin) || String(targetUin)
+                        return builders.at(targetUin, NT_AT_TYPE.One, `@${display}`)
+                    }
+                    case 'face':
+                        return builders.face(Number(elem.data?.id ?? elem.id ?? 0), 1)
+                    case 'dice':
+                        return builders.dice(elem.data?.id ?? elem.id)
+                    case 'rps':
+                        return builders.rps(elem.data?.id ?? elem.id)
+                    case 'json': {
+                        const payload = elem.data?.data ?? elem.data
+                        return payload
+                            ? builders.ark(typeof payload === 'string' ? payload : JSON.stringify(payload))
+                            : null
+                    }
+                    case 'image': {
+                        const src = elem.data?.file ?? elem.file ?? elem.data?.url ?? elem.url
+                        let buf: Buffer | null = null
+                        if (Buffer.isBuffer(src)) {
+                            buf = src
+                        } else if (typeof src === 'string') {
+                            if (/^(?:base64:\/\/|data:)/i.test(src)) {
+                                buf = decodeBase64Data(src)
+                            } else if (fs.existsSync(src)) {
+                                buf = await fs.promises.readFile(src)
+                            } else if (/^file:\/\//i.test(src)) {
+                                const filePath = src.replace(/^file:\/\//i, '')
+                                if (fs.existsSync(filePath)) buf = await fs.promises.readFile(filePath)
+                            }
+                        }
+                        if (!buf || buf.length === 0) return null
+                        await fs.promises.mkdir(tmpPicDir, { recursive: true })
+                        const picPath = path.join(tmpPicDir, `fwd-${crypto.randomUUID()}${inferImageExtension(buf)}`)
+                        await fs.promises.writeFile(picPath, buf)
+                        cleanupFiles.push(picPath)
+                        const summary = normalizeNtImageSummary(elem.data?.summary ?? elem.summary) || ''
+                        if (options.createPicElement) {
+                            return await options.createPicElement(picPath, 0, summary)
+                        }
+                        const dims = parseImageDimensions(buf)
+                        return builders.pic(picPath, 0, summary, dims.width, dims.height)
+                    }
+                    case 'record': {
+                        const src = elem.data?.file ?? elem.file
+                        let buf: Buffer | null = null
+                        if (Buffer.isBuffer(src)) buf = src
+                        else if (typeof src === 'string' && fs.existsSync(src)) buf = await fs.promises.readFile(src)
+                        if (!buf || buf.length === 0) return null
+                        const { filePath, duration } = await encodeAudioToTempSilk(buf)
+                        cleanupFiles.push(filePath)
+                        const stat = await fs.promises.stat(filePath)
+                        return builders.ptt(filePath, duration, path.basename(filePath), stat.size)
+                    }
+                    case 'video': {
+                        const src = elem.data?.file ?? elem.file
+                        if (typeof src === 'string' && fs.existsSync(src)) {
+                            const { element, cleanupFiles: videoTmp } = await createVideoSendElement(src)
+                            cleanupFiles.push(...videoTmp)
+                            return element
+                        }
+                        return null
+                    }
+                    default:
+                        return null
+                }
+            }
+
+            try {
+                const nodes: NtForwardNodeInput[] = []
+                for (const fake of rawList) {
+                    const elems: any[] = []
+                    if (Array.isArray(fake?.message)) {
+                        for (const item of fake.message) {
+                            const converted = await convertFakeElemToNt(item)
+                            if (converted) elems.push(converted)
+                        }
+                    } else if (typeof fake?.message === 'string' && fake.message.length > 0) {
+                        elems.push(...parseTextContentToNtElements(fake.message, isGroup, [], builders, false))
+                    } else if (fake?.message && typeof fake.message === 'object') {
+                        const converted = await convertFakeElemToNt(fake.message)
+                        if (converted) elems.push(converted)
+                    }
+                    if (elems.length === 0) continue
+                    nodes.push({
+                        senderUin: Number(fake.user_id || origin || uin),
+                        senderName: String(fake.nickname || fake.sender_name || fake.user_id || ''),
+                        elements: elems,
+                        msgSeq: seq++,
+                        msgTime: fake.time ? Number(fake.time) : undefined,
+                    })
+                }
+                if (nodes.length === 0) {
+                    clients.messageError('没有可发送的合并转发节点')
+                    return
+                }
+                const peer = await getPeerForRoom(roomId)
+                const forwardElement = builders.forward(nodes)
+                await ctx.app.sendMessage(ctx, peer, [forwardElement], cleanupFiles)
+                clients.messageSuccess('转发消息发送成功')
+            } catch (err) {
+                for (const p of cleanupFiles) {
+                    await fs.promises.rm(p, { force: true }).catch(() => {})
+                }
+                clients.messageError('发送转发消息失败: ' + (err instanceof Error ? err.message : String(err)))
+            }
         },
 
         async getGroupList(resolve: (list: any[]) => void) {

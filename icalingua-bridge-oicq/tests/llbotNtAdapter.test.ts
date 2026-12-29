@@ -433,6 +433,18 @@ test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, delete
         const dmAltLookup = await adapter.getMessageFromStorage(30001, encodePrivateMessageId(30001, 88, 0, true))
         assert.equal(dmAltLookup?._id, expectedDmId)
 
+        // 合并转发创建与发送
+        await (adapter as any).makeForward(
+            [
+                { user_id: 12345, nickname: 'Alice', message: '第一条 [Face: 1]' },
+                { user_id: 67890, nickname: 'Bob', message: [{ type: 'text', data: { text: '第二条' } }] },
+            ],
+            false,
+            10000,
+            20001,
+        )
+        assert.ok(calls.includes('send:1'))
+
         // stop() 彻底卸载所有监听
         await adapter.stop()
         assert.equal(adapter.isRunning, false)
