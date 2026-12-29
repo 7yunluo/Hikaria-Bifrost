@@ -375,6 +375,14 @@ test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, delete
         assert.ok(calls.includes('status:11'))
         assert.ok(calls.includes('clockin'))
 
+        // 发送带 @ 的群消息
+        await adapter.sendMessage({
+            roomId: -20001,
+            content: '@Alice hello',
+            at: [{ text: '@Alice', id: 12345 }],
+        } as any)
+        assert.ok(calls.includes('send:2'))
+
         // stop() 彻底卸载所有监听
         await adapter.stop()
         assert.equal(adapter.isRunning, false)

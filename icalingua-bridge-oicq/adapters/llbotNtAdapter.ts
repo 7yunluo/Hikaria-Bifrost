@@ -57,7 +57,7 @@ import { createSelfRecallTracker, handleSelfRecalledMessage, isRecalledBySelf } 
 import { encodeGroupMessageId, encodePrivateMessageId, decodeMessageId } from '../utils/milkyMessageId'
 import { removeMessagesFromStorage } from '../utils/removeMessagesHelper'
 import { normalizeNotifyMode, notifyModeToPriority, priorityToNotifyMode } from '../utils/notifyMode'
-import { resolveMentionTokenName } from '../utils/mentionDisplay'
+import { pickUsableAtName } from '../utils/mentionDisplay'
 import { acquireUploadedFile, isValidUploadHash, releaseUploadedFile } from '../utils/uploadFileManager'
 import { setSilkRecordsDir, setSilkExternalDecoder } from '../utils/silkDecode'
 import { encodeAudioBufferToSilk, setSilkExternalEncoder } from '../utils/silkEncode'
@@ -1460,7 +1460,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                                 sendElements.push(builders.at(0, NT_AT_TYPE.All, '@全体成员'))
                             } else {
                                 const targetUin = Number(token.id ?? token.qq)
-                                const displayName = resolveMentionTokenName(rawText, targetUin) || String(targetUin)
+                                const displayName = pickUsableAtName(rawText, targetUin) || String(targetUin)
                                 sendElements.push(builders.at(targetUin, NT_AT_TYPE.One, `@${displayName}`))
                             }
                             cursor = idx >= 0 ? idx + rawText.length : cursor
@@ -2458,23 +2458,44 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         removeChat(roomId: number) {
             return storage?.removeRoom(roomId)
         },
-        async fetchMessages(roomId: number, options: MessagePageOptions, callback: (messages: Message[]) => void) {
-            callback((await storage?.fetchMessages(roomId, options)) || [])
+        async fetchMessages(
+            roomId: number,
+            options: MessagePageOptions,
+            client: Socket,
+            callback: (messages: Message[]) => void,
+        ) {
+            const initialPage = !options?.before && !options?.after
+            if (initialPage && storage) {
+                void clients.clearRoomUnread(storage, roomId).catch(console.error)
+                if (roomId < 0) {
+                    client?.emit('setShutUp', false)
+                }
+            }
+            const messages = (await storage?.fetchMessages(roomId, options || {}, options?.limit || 20)) || []
+            callback(messages)
         },
         async fetchMessagesAround(
             roomId: number,
             messageId: string,
-            limit: number,
+            before: number,
+            after: number,
+            _client: Socket,
             callback: (messages: Message[]) => void,
         ) {
-            callback((await storage?.fetchMessagesAround(roomId, messageId, limit)) || [])
+            callback((await storage?.fetchMessagesAround(roomId, messageId, before, after)) || [])
         },
-        async fetchImageMessages(roomId: number, callback: (messages: Message[]) => void, cursor?: MessageCursor) {
-            callback((await storage?.fetchImageMessages(roomId, cursor)) || [])
+        async fetchImageMessages(
+            roomId: number,
+            pagination: MessagePagination,
+            endTime: number | undefined,
+            _client: Socket,
+            callback: (messages: Message[]) => void,
+        ) {
+            callback((await storage?.fetchImageMessages(roomId, pagination, 20, endTime)) || [])
         },
         async fetchMessageCalendar(
             roomId: number,
-            tzOffsetMinutes: number,
+            tzOffsetMinutes: number | undefined,
             callback: (res: { roomId: number; tzOffsetMinutes: number; days: MessageCalendarDay[] }) => void,
         ) {
             const offset = normalizeCalendarTzOffsetMinutes(tzOffsetMinutes)
@@ -2501,7 +2522,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             roomId: number,
             senderId: number,
             pagination: MessagePagination,
-            snapshotTime: number,
+            snapshotTime: number | undefined,
+            _client: Socket,
             callback: (messages: Message[]) => void,
         ) {
             callback(
@@ -2509,15 +2531,18 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             )
         },
         async searchMessages(
-            keyword: string,
             roomId: number,
+            keyword: string,
             pagination: MessageSearchPagination,
+            senderId: number | undefined,
+            startTime: number | undefined,
+            endTime: number | undefined,
+            _client: Socket,
             callback: (messages: Message[]) => void,
-            senderId?: number,
-            minTime?: number,
-            maxTime?: number,
         ) {
-            callback((await storage?.searchMessages(keyword, roomId, pagination, 20, senderId, minTime, maxTime)) || [])
+            callback(
+                (await storage?.searchMessages(roomId, keyword, pagination, 20, senderId, startTime, endTime)) || [],
+            )
         },
         updateMessage(roomId: number, messageId: string, message: object) {
             return storage?.updateMessage(roomId, messageId, message)

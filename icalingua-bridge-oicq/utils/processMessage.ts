@@ -13,7 +13,7 @@ import sleep from './sleep'
 import { encodeIcalinguaAt } from './icalinguaAt'
 import { isPlaceholderAtText, resolveAtDisplayText } from './mentionDisplay'
 import { decodeNTVideoMsgInfoMeta } from './ntVideoUpload'
-import { normalizeImageSummary } from './oicqProtocolPatches'
+import { normalizeNtImageSummary as normalizeImageSummary } from './ntSegmentConverter'
 
 export { isPlaceholderAtText, resolveAtDisplayText }
 
