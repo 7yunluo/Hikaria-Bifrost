@@ -71,6 +71,14 @@ import {
     encodeFriendDndIncPullRequest,
 } from '../utils/oidbPbMini'
 import {
+    addFlashFilesV2,
+    applyFlashUploadV2,
+    completeFlashFileV2,
+    createFlashFileSetV2,
+    sendFlashTransferNativeV2,
+    submitFlashUploadV2,
+} from '../utils/llbotFlashTransfer'
+import {
     NT_AT_TYPE,
     NT_CHAT_TYPE,
     NT_ELEMENT_TYPE,
@@ -3369,8 +3377,24 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         },
         async flashTransferRequest(request: any, progress?: (percentage: number) => void) {
             const ntFileApi = ctx.ntFileApi
-            if (!ntFileApi || typeof ntFileApi.getFlashFileInfo !== 'function') {
+            const sendPB =
+                typeof ctx.qqProtocol?.sendPB === 'function'
+                    ? (cmd: string, body: Buffer | Uint8Array) => ctx.qqProtocol.sendPB!(cmd, body)
+                    : null
+            if (!ntFileApi && !sendPB) {
                 return { ok: false, error: '当前 LLBot NTQQ 协议未提供 QQ 闪传接口' }
+            }
+            const requireNtFileApi = () => {
+                if (!ntFileApi || typeof ntFileApi.getFlashFileInfo !== 'function') {
+                    throw new Error('当前 LLBot NTQQ 协议未提供 QQ 闪传查询接口')
+                }
+                return ntFileApi
+            }
+            const requireSendPB = () => {
+                if (!sendPB) {
+                    throw new Error('当前 LLBot NTQQ 协议未提供 sendPB，不支持闪传客户端直传 v2')
+                }
+                return sendPB
             }
             const fileset = () => {
                 const id = typeof request?.fileset_id === 'string' ? request.fileset_id.trim() : ''
@@ -3412,19 +3436,28 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             try {
                 switch (request?.action) {
                     case 'capabilities':
-                        return { ok: true, data: { available: true, uin, client_upload_version: 0 } }
+                        return {
+                            ok: true,
+                            data: {
+                                available: Boolean(ntFileApi?.getFlashFileInfo || sendPB),
+                                uin,
+                                client_upload_version: sendPB ? 2 : 0,
+                            },
+                        }
                     case 'resolve': {
+                        const fileApi = requireNtFileApi()
                         const extracted = extractCode(String(request.input || ''))
                         if (/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(extracted)) {
                             return { ok: true, data: extracted }
                         }
-                        const res = await ntFileApi.getFlashFileSetIdByCode(extracted)
+                        const res = await fileApi.getFlashFileSetIdByCode(extracted)
                         if (!res?.fileSetId) throw new Error(res?.errMsg || '解析闪传链接失败')
                         return { ok: true, data: res.fileSetId }
                     }
                     case 'stat': {
+                        const fileApi = requireNtFileApi()
                         const id = fileset()
-                        const info = await ntFileApi.getFlashFileInfo(id, true)
+                        const info = await fileApi.getFlashFileInfo(id, true)
                         return {
                             ok: true,
                             data: {
@@ -3442,8 +3475,9 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         }
                     }
                     case 'list': {
+                        const fileApi = requireNtFileApi()
                         const id = fileset()
-                        const pages = await ntFileApi.getFlashFileList(id, true)
+                        const pages = await fileApi.getFlashFileList(id, true)
                         const list: any[] = []
                         for (const p of pages || []) {
                             const items = Array.isArray(p?.fileList) ? p.fileList : [p]
@@ -3455,6 +3489,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         return { ok: true, data: list }
                     }
                     case 'urls': {
+                        const fileApi = requireNtFileApi()
                         const id = fileset()
                         const reqFiles = Array.isArray(request.files) ? request.files : []
                         if (reqFiles.length === 0) throw new Error('请选择文件或目录')
@@ -3462,7 +3497,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         for (const file of reqFiles) {
                             if (file?.is_dir) continue
                             const relPath = request.prefix ? `${request.prefix}/${file.name}` : String(file.name || '')
-                            const dl = await ntFileApi.getFlashFileDownloadUrl({
+                            const dl = await fileApi.getFlashFileDownloadUrl({
                                 fileSetId: id,
                                 fileUuid: file.cli_fileid || file.physical?.id || '',
                                 fileName: file.name || '',
@@ -3481,7 +3516,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         return { ok: true, data: downloads }
                     }
                     case 'upload': {
-                        if (typeof ntFileApi.uploadFlashFile !== 'function') {
+                        const fileApi = requireNtFileApi()
+                        if (typeof fileApi.uploadFlashFile !== 'function') {
                             throw new Error('当前 LLBot NTQQ 协议不支持上传闪传文件')
                         }
                         const entries = Array.isArray(request.entries) ? request.entries : []
@@ -3491,7 +3527,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         if (filePaths.length === 0) throw new Error('请至少添加一个本地文件')
                         const title = String(request.name || '').trim() || path.basename(filePaths[0])
                         progress?.(10)
-                        const res = await ntFileApi.uploadFlashFile(title, filePaths)
+                        const res = await fileApi.uploadFlashFile(title, filePaths)
                         progress?.(100)
                         const created = res?.createFlashTransferResult || res
                         return {
@@ -3505,29 +3541,105 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                             },
                         }
                     }
+                    case 'create': {
+                        const pb = requireSendPB()
+                        let uploaderNick = String(ctx.qqProtocol.selfInfo?.nick || '').trim()
+                        if (!uploaderNick && typeof ctx.ntUserApi?.getSelfNick === 'function') {
+                            try {
+                                uploaderNick = String((await ctx.ntUserApi.getSelfNick(true)) || '').trim()
+                            } catch {
+                                // 获取失败时兜底默认昵称，避免 0x93db_1 因空昵称被拒
+                            }
+                        }
+                        if (!uploaderNick) uploaderNick = 'QQ用户'
+                        let uploaderUid = String(ctx.qqProtocol.selfInfo?.uid || '').trim()
+                        if (!uploaderUid && typeof ctx.ntUserApi?.getUidByUin === 'function') {
+                            try {
+                                uploaderUid = String((await ctx.ntUserApi.getUidByUin(String(uin))) || '').trim()
+                            } catch {
+                                // 忽略 UID 兜底查询失败
+                            }
+                        }
+                        const data = await createFlashFileSetV2(
+                            pb,
+                            { uin, nick: uploaderNick, uid: uploaderUid },
+                            request.name,
+                            request.options,
+                        )
+                        return { ok: true, data }
+                    }
+                    case 'add_files': {
+                        const data = await addFlashFilesV2(requireSendPB(), request.task, request.metadata)
+                        return { ok: true, data }
+                    }
+                    case 'apply_upload': {
+                        const data = await applyFlashUploadV2(
+                            requireSendPB(),
+                            request.task,
+                            request.file,
+                            request.source,
+                        )
+                        return { ok: true, data }
+                    }
+                    case 'complete_file': {
+                        await completeFlashFileV2(requireSendPB(), request.ticket)
+                        return { ok: true }
+                    }
+                    case 'submit': {
+                        await submitFlashUploadV2(requireSendPB(), request.task_id)
+                        return { ok: true }
+                    }
+                    case 'release_upload':
+                        return { ok: true }
                     case 'send': {
                         const id = fileset()
                         if (typeof request.group !== 'boolean') throw new Error('请选择好友或群聊')
-                        const targetNum = Number(request.target)
-                        if (!Number.isSafeInteger(targetNum) || targetNum <= 0) throw new Error('接收方无效')
-                        const info = await ntFileApi.getFlashFileInfo(id, true)
+                        const rawTarget = String(request.target || '').trim()
+                        if (!rawTarget || !/^(?:[1-9]\d*|u_[\w-]+)$/.test(rawTarget)) {
+                            throw new Error('接收方无效')
+                        }
+                        if (sendPB) {
+                            if (request.group) {
+                                const data = await sendFlashTransferNativeV2(sendPB, id, {
+                                    type: 'group',
+                                    target: rawTarget,
+                                })
+                                return { ok: true, data }
+                            }
+                            let peerUid = rawTarget.startsWith('u_') ? rawTarget : ''
+                            if (!peerUid) {
+                                if (Number(rawTarget) === uin && selfUid) {
+                                    peerUid = selfUid
+                                } else if (typeof ctx.ntUserApi?.getUidByUin === 'function') {
+                                    try {
+                                        peerUid = String((await ctx.ntUserApi.getUidByUin(rawTarget)) || '').trim()
+                                    } catch {
+                                        peerUid = ''
+                                    }
+                                }
+                            }
+                            if (peerUid && peerUid.startsWith('u_')) {
+                                const data = await sendFlashTransferNativeV2(sendPB, id, {
+                                    type: 'private',
+                                    target: peerUid,
+                                })
+                                return { ok: true, data }
+                            }
+                            if (!ntFileApi || typeof ntFileApi.getFlashFileInfo !== 'function') {
+                                throw new Error('无法解析接收方 UID，发送闪传卡片失败')
+                            }
+                        }
+                        const fileApi = requireNtFileApi()
+                        const info = await fileApi.getFlashFileInfo(id, true)
                         const shareLink = info?.shareInfo?.shareLink
                         if (!shareLink) throw new Error('未能获取闪传分享链接')
+                        const targetNum = Number(rawTarget)
+                        if (!Number.isSafeInteger(targetNum) || targetNum <= 0) throw new Error('接收方无效')
                         const roomId = request.group ? -targetNum : targetNum
                         const peer = await getPeerForRoom(roomId)
                         await ctx.app.sendMessage(ctx, peer, [builders.text(shareLink)])
                         return { ok: true, data: { fileset_id: id, share_link: shareLink } }
                     }
-                    case 'create':
-                    case 'add_files':
-                    case 'apply_upload':
-                    case 'complete_file':
-                    case 'submit':
-                    case 'release_upload':
-                        return {
-                            ok: false,
-                            error: '当前 LLBot 插件采用服务端上传模式，暂不支持客户端直传 v2 分步操作',
-                        }
                     default:
                         return { ok: false, error: '无效的闪传操作' }
                 }
@@ -3535,6 +3647,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 return {
                     ok: false,
                     error: err instanceof Error ? err.message : String(err),
+                    code: (err as any)?.code,
                 }
             }
         },

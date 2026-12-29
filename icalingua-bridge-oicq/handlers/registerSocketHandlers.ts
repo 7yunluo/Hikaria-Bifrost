@@ -606,10 +606,7 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
     }
     const stickerSync = getStickerSyncManager(config.stickerSyncDir)
     const draftSync = getDraftSyncManager(config.draftSyncFile)
-    const scheduledMessages = getScheduledMessageManager(
-        config.scheduledMessagesFile,
-        config.scheduledMediaDir,
-    )
+    const scheduledMessages = getScheduledMessageManager(config.scheduledMessagesFile, config.scheduledMediaDir)
     socket.on('disconnect', () => {
         flashUploadsClosed = true
         flashUploadTasks.clear()
@@ -678,24 +675,21 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
             resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
         }
     })
-    socket.on(
-        'draftSync:set',
-        async (payload: DraftSyncSetInput | undefined, resolve?: (res: any) => void) => {
-            try {
-                if (!payload || typeof payload !== 'object') {
-                    throw new Error('草稿同步参数无效')
-                }
-                const result = await draftSync.setDraft(payload, socket.id)
-                if (typeof resolve === 'function') {
-                    resolve({ ok: true, ...result })
-                }
-            } catch (error) {
-                if (typeof resolve === 'function') {
-                    resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
-                }
+    socket.on('draftSync:set', async (payload: DraftSyncSetInput | undefined, resolve?: (res: any) => void) => {
+        try {
+            if (!payload || typeof payload !== 'object') {
+                throw new Error('草稿同步参数无效')
             }
-        },
-    )
+            const result = await draftSync.setDraft(payload, socket.id)
+            if (typeof resolve === 'function') {
+                resolve({ ok: true, ...result })
+            }
+        } catch (error) {
+            if (typeof resolve === 'function') {
+                resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        }
+    })
     socket.on('draftSync:clearAll', async (resolve?: (res: any) => void) => {
         try {
             const result = await draftSync.clearAll(socket.id)
@@ -710,10 +704,7 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
     })
     socket.on(
         'scheduledMessages:list',
-        async (
-            roomIdOrResolve?: number | null | ((res: any) => void),
-            maybeResolve?: (res: any) => void,
-        ) => {
+        async (roomIdOrResolve?: number | null | ((res: any) => void), maybeResolve?: (res: any) => void) => {
             const resolve = typeof roomIdOrResolve === 'function' ? roomIdOrResolve : maybeResolve
             if (typeof resolve !== 'function') return
             const roomId = typeof roomIdOrResolve === 'number' ? roomIdOrResolve : null
@@ -841,7 +832,13 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
                 if (result.ok && request.action === 'capabilities')
                     result.data = {
                         ...result.data,
-                        client_upload_version: typeof FlashTransfer?.upload === 'function' ? 2 : 0,
+                        // 优先保留适配器主动声明的版本号，避免无 oicq 实现的插件模式被覆盖为 0
+                        client_upload_version:
+                            typeof result.data?.client_upload_version === 'number'
+                                ? result.data.client_upload_version
+                                : typeof FlashTransfer?.upload === 'function'
+                                  ? 2
+                                  : 0,
                     }
                 if (result.ok && request.action === 'add_files') {
                     state.registered = true

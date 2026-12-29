@@ -20,7 +20,14 @@ import {
 } from '../utils/ntSegmentConverter'
 import { createLlbotNtAdapter, LlbotNtContext } from '../adapters/llbotNtAdapter'
 import { encodeGroupMessageId, encodePrivateMessageId } from '../utils/milkyMessageId'
-import { encodeBytesField, encodeMessageField, encodeOidbBase, encodeVarintField } from '../utils/oidbPbMini'
+import {
+    decodeOidbBase,
+    decodeRawPbFields,
+    encodeBytesField,
+    encodeMessageField,
+    encodeOidbBase,
+    encodeVarintField,
+} from '../utils/oidbPbMini'
 import { QQ_FRIEND_DND_SNS_FLAG_KEY } from '../utils/qqNotificationSync'
 import { requestUpload, resetUploadCacheForTest, setTempDir, uploadFile } from '../utils/uploadFileManager'
 import { configureBridge, emptyLoginForm, resetBridgeConfig } from '../providers/configManager'
@@ -214,7 +221,7 @@ test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, delete
     const ctx: LlbotNtContext = {
         qqProtocol: {
             selfInfo: { uin: 10000, uid: 'u_self', nick: 'SelfBot' },
-            sendPB: async (cmd: string) => {
+            sendPB: async (cmd: string, pb?: Buffer | Uint8Array) => {
                 if (cmd === 'OidbSvcTrpcTcp.0xfd4_1') {
                     const friendDnd = encodeMessageField(101, [
                         encodeVarintField(3, 30001),
@@ -225,6 +232,14 @@ test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, delete
                     ])
                     const body = Buffer.concat([encodeVarintField(3, 1), friendDnd])
                     return { cmd, pb: encodeOidbBase(0xfd4, 1, body).toString('hex') }
+                }
+                if (cmd === 'OidbSvcTrpcTcp.0x93d7_1') {
+                    const reqBase = decodeOidbBase(Buffer.from(pb))
+                    const peer = decodeRawPbFields(reqBase.body).find((f) => f.fieldNo === 1 && f.bytes)?.bytes
+                    const body = peer
+                        ? encodeMessageField(1, [encodeVarintField(1, 0), encodeBytesField(3, peer)])
+                        : Buffer.alloc(0)
+                    return { cmd, pb: encodeOidbBase(0x93d7, 1, body).toString('hex') }
                 }
                 return { cmd, pb: Buffer.alloc(0) }
             },

@@ -91,3 +91,14 @@ test('decodeFriendNudgePush parses 0x210_290 friend poke push and ignores non-ta
     assert.equal(decodeFriendNudgePush(encodeMessageField(1, [otherMsg])), null)
     assert.equal(decodeFriendNudgePush(Buffer.from([0xff, 0xff])), null)
 })
+
+test('encodeOidbBase includes field 12 only when isReserved is true', async () => {
+    const { decodeRawPbFields } = await import('../utils/oidbPbMini')
+    const normal = decodeRawPbFields(encodeOidbBase(0x12a9, 100, Buffer.from([1, 2])))
+    assert.equal(
+        normal.find((f) => f.fieldNo === 12),
+        undefined,
+    )
+    const reserved = decodeRawPbFields(encodeOidbBase(0x93cf, 1, Buffer.from([3, 4]), true))
+    assert.equal(reserved.find((f) => f.fieldNo === 12)?.varint, 1n)
+})

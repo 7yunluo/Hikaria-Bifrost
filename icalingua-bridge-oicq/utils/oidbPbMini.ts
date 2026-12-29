@@ -1,5 +1,5 @@
 /**
- * 零依赖轻量 Protobuf 线格式工具，仅用于 OidbSvcTrpcTcp.0xfd4_1 好友私聊免打扰同步
+ * 零依赖轻量 Protobuf 线格式工具，用于 llbotNtAdapter 的 OIDB 协议编解码
  */
 
 import type { RoomNotifyMode } from '@icalingua/types/Room'
@@ -34,6 +34,9 @@ export const encodeBytesField = (fieldNo: number, value: Buffer | Uint8Array): B
     const buf = Buffer.isBuffer(value) ? value : Buffer.from(value)
     return Buffer.concat([encodeTag(fieldNo, 2), encodeVarint(buf.length), buf])
 }
+
+export const encodeStringField = (fieldNo: number, value: string): Buffer =>
+    encodeBytesField(fieldNo, Buffer.from(value, 'utf8'))
 
 export const encodeMessageField = (fieldNo: number, parts: Buffer[]): Buffer =>
     encodeBytesField(fieldNo, Buffer.concat(parts))
@@ -101,8 +104,11 @@ export const pbResponseToBuffer = (raw: unknown): Buffer => {
     return Buffer.alloc(0)
 }
 
-export const encodeOidbBase = (command: number, subCommand: number, body: Buffer): Buffer =>
-    Buffer.concat([encodeVarintField(1, command), encodeVarintField(2, subCommand), encodeBytesField(4, body)])
+export const encodeOidbBase = (command: number, subCommand: number, body: Buffer, isReserved = false): Buffer => {
+    const parts = [encodeVarintField(1, command), encodeVarintField(2, subCommand), encodeBytesField(4, body)]
+    if (isReserved) parts.push(encodeVarintField(12, 1))
+    return Buffer.concat(parts)
+}
 
 export const decodeOidbBase = (
     raw: unknown,
