@@ -22,6 +22,7 @@ import {
     sortCalendarDaysAscending,
 } from './MessageCalendar'
 import { escapeSearchLikePattern, normalizeSearchText } from './MessageSearchIndex'
+import { resolveKnexSQLiteClient } from './SQLiteCompat'
 import {
     legacyAtMetadataName,
     legacyAtMigrationVersion,
@@ -201,7 +202,7 @@ export default class SQLStorageProvider implements StorageProvider {
                     })
                 }
                 this.db = knex({
-                    client: 'better-sqlite3',
+                    client: resolveKnexSQLiteClient(),
                     connection: {
                         filename: `${path.join(dbPath, this.qid)}.db`,
                         charset: 'utf8mb4',

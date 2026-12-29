@@ -2,7 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import { randomUUID } from 'crypto'
 import knex, { Knex } from 'knex'
-import BetterSqlite3 from 'better-sqlite3'
+import { openSyncSQLite, resolveKnexSQLiteClient } from './SQLiteCompat'
 import DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
 import { normalizeSearchText } from './MessageSearchIndex'
 
@@ -294,17 +294,16 @@ const existingFiles = async (filePaths: string[]): Promise<{ files: string[]; er
 }
 
 const inspectExistingSearchDatabase = (filePath: string): ExistingSearchDatabaseInspection => {
-    const db = new BetterSqlite3(filePath, { fileMustExist: true })
+    const db = openSyncSQLite(filePath, { fileMustExist: true })
     try {
         const tableRows = db
-            .prepare<[], SQLiteTableNameRow>("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .all()
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .all() as SQLiteTableNameRow[]
         const tables = new Set(tableRows.map((row) => row.name))
         let format: string | undefined
         if (tables.has('search_state')) {
-            const row = db
-                .prepare<[string], SQLiteStateValueRow>('SELECT value FROM search_state WHERE key = ?')
-                .get('format')
+            const row = db.prepare('SELECT value FROM search_state WHERE key = ?').get('format') as
+                SQLiteStateValueRow | undefined
             if (row?.value !== undefined && row?.value !== null) format = String(row.value)
         }
         return {
@@ -460,7 +459,7 @@ export default class SQLiteMessageSearchIndex {
 
     private createDatabase(): Knex {
         return knex({
-            client: 'better-sqlite3',
+            client: resolveKnexSQLiteClient(),
             connection: { filename: this.filePath, charset: 'utf8mb4' },
             useNullAsDefault: true,
             pool: { min: 1, max: 1, afterCreate: sqliteAfterCreate },
