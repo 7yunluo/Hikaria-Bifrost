@@ -3178,6 +3178,19 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     random = decoded?.random || 0
                 }
                 if (!seq) throw new Error('缺少有效的消息 seq')
+                // Milky 编码的 messageId 不含 msgRandom，设为精华时需从本地缓存或服务器回查真实 random
+                if (!random) {
+                    const cached = ctx.store.getMsgBySeq(String(gin), seq)
+                    if (cached?.msgRandom) {
+                        random = Number(cached.msgRandom)
+                    } else if (typeof ctx.ntMsgApi?.getSingleMsg === 'function') {
+                        const res = await ctx.ntMsgApi
+                            .getSingleMsg({ chatType: NT_CHAT_TYPE.Group, peerUid: String(gin) }, seq)
+                            .catch(() => null)
+                        const found = res?.msgList?.[0]
+                        if (found?.msgRandom) random = Number(found.msgRandom)
+                    }
+                }
                 if (isSet) {
                     await ctx.ntGroupApi.addGroupEssence(gin, seq, random)
                 } else {
@@ -3192,50 +3205,111 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         async getGroupEssenceMessages(gin: number, pageIndex = 0, pageSize = 20): Promise<GroupEssenceListResult> {
             try {
                 if (typeof ctx.ntWebApi?.getGroupEssenceList !== 'function') {
-                    return { ok: false, items: [], isEnd: true, error: '当前协议不支持群精华查询' }
+                    return { ok: false, messages: [], isEnd: true, error: '当前协议不支持群精华查询' }
                 }
                 const res = await ctx.ntWebApi.getGroupEssenceList(gin, pageIndex, pageSize)
                 const list = Array.isArray(res?.data?.msg_list) ? res.data.msg_list : []
                 return {
                     ok: true,
-                    items: list.map((item: any) => ({
-                        senderId: Number(item.sender_uin || 0),
-                        senderNick: item.sender_nick || '',
-                        operatorId: Number(item.operator_uin || 0),
-                        operatorNick: item.operator_nick || '',
-                        operationTime: Number(item.operator_time || 0),
-                        msgSeq: Number(item.msg_seq || 0),
-                        msgRandom: Number(item.msg_random || 0),
-                        messageId: encodeGroupMessageId(
-                            gin,
-                            Number(item.sender_uin || 0),
-                            Number(item.msg_seq || 0),
-                            0,
-                        ),
-                        content: item.content || [],
-                    })),
+                    messages: list.map((item: any) => {
+                        const senderId = Number(item.sender_uin || 0)
+                        const operatorId = Number(item.add_digest_uin ?? item.operator_uin ?? 0)
+                        const operatorNick = item.add_digest_nick ?? item.operator_nick ?? ''
+                        const operationTime = Number(item.add_digest_time ?? item.operator_time ?? 0)
+                        const msgSeq = Number(item.msg_seq || 0)
+                        const msgRandom = Number(item.msg_random || 0)
+                        const senderTime = Number(item.sender_time || 0)
+                        const messageId = encodeGroupMessageId(gin, senderId, msgSeq, 0)
+                        return {
+                            sender_id: senderId,
+                            senderId,
+                            sender_nick: item.sender_nick || '',
+                            senderNick: item.sender_nick || '',
+                            sender_time: senderTime,
+                            senderTime,
+                            operator_id: operatorId,
+                            operatorId,
+                            operator_nick: operatorNick,
+                            operatorNick,
+                            operator_time: operationTime,
+                            operationTime,
+                            msg_seq: msgSeq,
+                            msgSeq,
+                            msg_random: msgRandom,
+                            msgRandom,
+                            message_id: messageId,
+                            messageId,
+                            content: item.msg_content ?? item.content ?? [],
+                        }
+                    }),
                     isEnd: Boolean(res?.data?.is_end ?? true),
                 }
             } catch (err) {
-                return { ok: false, items: [], isEnd: true, error: err instanceof Error ? err.message : String(err) }
+                return { ok: false, messages: [], isEnd: true, error: err instanceof Error ? err.message : String(err) }
             }
         },
 
         async getGroupHonorInfo(gin: number, type = 'all') {
             try {
-                const pSkey = await ctx.ntUserApi.getPSkey(['qun.qq.com']).then((m: any) => m?.['qun.qq.com'] || '')
+                const psKeys = await ctx.ntUserApi.getPSkey(['qun.qq.com'])
+                const pSkey =
+                    psKeys instanceof Map
+                        ? psKeys.get('qun.qq.com') || ''
+                        : psKeys && typeof psKeys === 'object'
+                          ? psKeys['qun.qq.com'] || ''
+                          : ''
                 const result: Record<string, any> = { group_id: gin }
                 if (type === 'all' || type === 'talkative') {
-                    result.talkative_list = await ctx.ntWebApi.getGroupHonorTalkative(gin, pSkey)
+                    const resp = await ctx.ntWebApi.getGroupHonorTalkative(gin, pSkey)
+                    if (resp?.retcode && resp.retcode !== 0) throw new Error(resp.msg || '获取龙王荣誉失败')
+                    const data = resp?.data || {}
+                    if (data.current_talkative) {
+                        result.current_talkative = {
+                            user_id: data.current_talkative.uin,
+                            nickname: data.current_talkative.nick,
+                            avatar: data.current_talkative.avatar,
+                            day_count: data.current_talkative.day_count,
+                        }
+                    }
+                    result.talkative_list = (data.talkative_list || []).map((t: any) => ({
+                        user_id: t.uin,
+                        nickname: t.nick,
+                        avatar: t.avatar,
+                        description: `${t.day_count_history}天，最长蝉联${t.day_count_max}天`,
+                    }))
                 }
                 if (type === 'all' || type === 'performer') {
-                    result.performer_list = await ctx.ntWebApi.getGroupHonorContinuous(gin, 2, pSkey)
+                    const resp = await ctx.ntWebApi.getGroupHonorContinuous(gin, 2, pSkey)
+                    if (resp?.retcode && resp.retcode !== 0) throw new Error(resp.msg || '获取群聊之火荣誉失败')
+                    result.performer_list = (resp?.data?.continuous_list || []).map((c: any) => ({
+                        user_id: c.uin,
+                        nickname: c.nick,
+                        avatar: c.avatar,
+                        description: `连续发消息${c.day_count}天`,
+                    }))
                 }
                 if (type === 'all' || type === 'legend') {
-                    result.legend_list = await ctx.ntWebApi.getGroupHonorContinuous(gin, 3, pSkey)
+                    const resp = await ctx.ntWebApi.getGroupHonorContinuous(gin, 3, pSkey)
+                    if (resp?.retcode && resp.retcode !== 0) throw new Error(resp.msg || '获取群聊炽焰荣誉失败')
+                    result.legend_list = (resp?.data?.continuous_list || []).map((c: any) => ({
+                        user_id: c.uin,
+                        nickname: c.nick,
+                        avatar: c.avatar,
+                        description: `连续发消息${c.day_count}天`,
+                    }))
+                }
+                if (type === 'all' || type === 'strong_newbie') {
+                    result.strong_newbie_list = []
                 }
                 if (type === 'all' || type === 'emotion') {
-                    result.emotion_list = await ctx.ntWebApi.getGroupHonorEmotion(gin, pSkey)
+                    const resp = await ctx.ntWebApi.getGroupHonorEmotion(gin, pSkey)
+                    if (resp?.retcode && resp.retcode !== 0) throw new Error(resp.msg || '获取快乐源泉荣誉失败')
+                    result.emotion_list = (resp?.data?.emotion_list || []).map((e: any) => ({
+                        user_id: e.uin,
+                        nickname: e.nick,
+                        avatar: e.avatar,
+                        description: `已连续发送表情包${e.day_count}天`,
+                    }))
                 }
                 return { ok: true, data: result }
             } catch (err) {
@@ -3360,33 +3434,67 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         async getSystemMsg(cb: (map: Record<string, any>) => void) {
             const ret: Record<string, any> = {}
             try {
-                const friendReqs = await ctx.ntFriendApi.getFriendRequests(50).catch(() => [])
-                for (const req of friendReqs || []) {
-                    const flag = `llbot_friend:${req.friendUid}:${req.isFiltered ? 1 : 0}`
-                    ret[flag] = {
-                        request_type: 'friend',
-                        sub_type: 'add',
-                        user_id: Number(req.uin || 0),
-                        nickname: String(req.nick || req.uin || ''),
-                        comment: req.extWords || req.comment || '',
-                        source: req.source || '',
-                        flag,
+                const resolveUin = async (rawUin: unknown, uid?: string): Promise<number> => {
+                    const num = Number(rawUin || 0)
+                    if (num > 0) return num
+                    if (!uid || typeof ctx.ntUserApi?.getUinByUid !== 'function') return 0
+                    return Number((await ctx.ntUserApi.getUinByUid(uid).catch(() => 0)) || 0)
+                }
+
+                const appendFriendReqs = async (list: any[], isDoubt: boolean) => {
+                    for (const req of list || []) {
+                        if (!isDoubt) {
+                            if (req.isInitiator === true) continue
+                            // FriendReqType.PeerInitiator === 1
+                            if (typeof req.state === 'number' && req.state !== 1) continue
+                        }
+                        const friendUid = req.friendUid || req.requestUid || ''
+                        const userId = await resolveUin(req.uin, friendUid)
+                        let nickname = String(req.nick || '')
+                        if (!nickname && userId > 0 && typeof ctx.ntUserApi?.getUserByUin === 'function') {
+                            const userInfo = await ctx.ntUserApi.getUserByUin(userId).catch(() => null)
+                            nickname = String(userInfo?.nick || '')
+                        }
+                        if (!nickname) nickname = String(userId || '')
+                        const flag = `llbot_friend:${friendUid}:${isDoubt ? 1 : 0}`
+                        ret[flag] = {
+                            request_type: 'friend',
+                            sub_type: 'add',
+                            user_id: userId,
+                            nickname,
+                            comment: req.comment || req.extWords || '',
+                            source: req.source || '',
+                            flag,
+                        }
                     }
                 }
+
+                const friendReqs = await ctx.ntFriendApi.getFriendRequests(50).catch(() => [])
+                await appendFriendReqs(friendReqs, false)
+                if (typeof ctx.ntFriendApi.getDoubtFriendRequests === 'function') {
+                    const doubtReqs = await ctx.ntFriendApi.getDoubtFriendRequests(50).catch(() => [])
+                    await appendFriendReqs(doubtReqs, true)
+                }
+
                 for (const doubt of [false, true]) {
                     const groupRes = await ctx.ntGroupApi
                         .getGroupNotifications(doubt, 50)
                         .catch(() => ({ notifications: [] }))
                     for (const n of groupRes?.notifications || []) {
+                        // RequestState.Unhandle === 1
+                        if (typeof n.requestState === 'number' && n.requestState !== 1) continue
+                        // 仅保留待审批的入群申请/邀请类型：1=JoinRequest, 2=Invitation, 22=InvitedJoinRequest
+                        if (typeof n.type === 'number' && n.type !== 1 && n.type !== 2 && n.type !== 22) continue
+                        const userId = await resolveUin(n.user1?.uin || n.initiatorUin, n.user1?.uid)
                         const flag = `llbot_group:${n.group?.groupCode || n.groupCode}:${n.sequence}:${n.type}:${doubt ? 1 : 0}`
                         ret[flag] = {
                             request_type: 'group',
                             sub_type: n.type === 2 ? 'invite' : 'add',
                             group_id: Number(n.group?.groupCode || n.groupCode || 0),
                             group_name: n.group?.groupName || String(n.groupCode || ''),
-                            user_id: Number(n.user1?.uin || n.initiatorUin || 0),
-                            nickname: n.user1?.nickName || '',
-                            comment: n.postscript || '',
+                            user_id: userId,
+                            nickname: n.user1?.nickName || String(userId || ''),
+                            comment: n.comment || n.postscript || '',
                             flag,
                         }
                     }

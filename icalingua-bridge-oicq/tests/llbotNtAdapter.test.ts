@@ -3048,3 +3048,168 @@ test('llbotNtAdapter: 群文件 items 解析与 / 开头 fileId 删改移、收�
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
+
+test('llbotNtAdapter: 群荣誉 Map pSkey 拆包、群精华 msgRandom 回查与字段映射、验证消息解析', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-nt-honor-'))
+    const essenceCalls: Array<{ fn: string; args: any[] }> = []
+
+    const ctx: LlbotNtContext = {
+        app: { sendMessage: async () => null },
+        qqProtocol: { selfInfo: { uin: '10001', uid: 'u_self', nick: '自己' } },
+        store: { getMsgBySeq: () => undefined },
+        ntUserApi: {
+            getUidByUin: async (u: number) => `u_${u}`,
+            getUinByUid: async (uid: string) => ({ u_f1: 50001, u_d1: 50002, u_g1: 60001 })[uid] || 0,
+            getUserByUin: async (u: number) => ({ uin: u, nick: `用户${u}` }),
+            getPSkey: async () => new Map([['qun.qq.com', 'mock-pskey']]),
+        },
+        ntFriendApi: {
+            getFriendRequests: async () => [
+                { friendUid: 'u_self_out', state: 1, isInitiator: true, comment: '我发起的' },
+                { friendUid: 'u_done', state: 2, isInitiator: false, comment: '已同意' },
+                { friendUid: 'u_f1', state: 1, isInitiator: false, comment: '你好加好友', source: 'QQ群' },
+            ],
+            getDoubtFriendRequests: async () => [{ requestUid: 'u_d1', comment: '可疑申请', source: '搜索' }],
+        },
+        ntGroupApi: {
+            addGroupEssence: async (...args: any[]) => essenceCalls.push({ fn: 'addGroupEssence', args }),
+            removeGroupEssence: async (...args: any[]) => essenceCalls.push({ fn: 'removeGroupEssence', args }),
+            getGroupNotifications: async (doubt: boolean) => ({
+                notifications: doubt
+                    ? []
+                    : [
+                          {
+                              group: { groupCode: 77777, groupName: '测试群' },
+                              sequence: 1001,
+                              type: 1,
+                              requestState: 1,
+                              user1: { uid: 'u_g1', nickName: '申请人' },
+                              comment: '求过',
+                          },
+                          {
+                              group: { groupCode: 77777, groupName: '测试群' },
+                              sequence: 1002,
+                              type: 1,
+                              requestState: 2,
+                              user1: { uid: 'u_g2', nickName: '已处理' },
+                              comment: '忽略',
+                          },
+                      ],
+            }),
+        },
+        ntMsgApi: {
+            getSingleMsg: async (_peer: any, seq: number) => ({
+                msgList: [{ msgSeq: seq, msgRandom: 987654 }],
+            }),
+        },
+        ntWebApi: {
+            getGroupEssenceList: async () => ({
+                retcode: 0,
+                data: {
+                    is_end: false,
+                    msg_list: [
+                        {
+                            sender_uin: '20001',
+                            sender_nick: '发言者',
+                            sender_time: 1700000000,
+                            add_digest_uin: '10001',
+                            add_digest_nick: '管理员',
+                            add_digest_time: 1700000100,
+                            msg_seq: 42,
+                            msg_random: 555,
+                            msg_content: [{ msg_type: 1, text: '精华内容' }],
+                        },
+                    ],
+                },
+            }),
+            getGroupHonorTalkative: async (_gin: number, pSkey: string) => {
+                assert.equal(pSkey, 'mock-pskey')
+                return {
+                    retcode: 0,
+                    data: {
+                        current_talkative: { uin: 111, nick: '龙王', avatar: 'a1', day_count: 5 },
+                        talkative_list: [
+                            { uin: 111, nick: '龙王', avatar: 'a1', day_count_history: 10, day_count_max: 5 },
+                        ],
+                    },
+                }
+            },
+            getGroupHonorContinuous: async (_gin: number, type: number, pSkey: string) => {
+                assert.equal(pSkey, 'mock-pskey')
+                return {
+                    retcode: 0,
+                    data: {
+                        continuous_list: [
+                            { uin: type === 2 ? 222 : 333, nick: `连续${type}`, avatar: `a${type}`, day_count: 7 },
+                        ],
+                    },
+                }
+            },
+            getGroupHonorEmotion: async (_gin: number, pSkey: string) => {
+                assert.equal(pSkey, 'mock-pskey')
+                return {
+                    retcode: 0,
+                    data: {
+                        emotion_list: [{ uin: 444, nick: '表情王', avatar: 'a4', day_count: 3 }],
+                    },
+                }
+            },
+        },
+        ntFileApi: {},
+        on: () => () => {},
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        dataDir: tmpDir,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+    })
+
+    try {
+        await adapter.start()
+
+        const milkyMsgId = encodeGroupMessageId(77777, 20001, 42, 0)
+        const setRes = await adapter.setGroupEssence(77777, milkyMsgId, true)
+        assert.equal(setRes.ok, true)
+        assert.deepEqual(essenceCalls, [{ fn: 'addGroupEssence', args: [77777, 42, 987654] }])
+
+        const essRes = await adapter.getGroupEssenceMessages(77777, 0, 20)
+        assert.equal(essRes.ok, true)
+        assert.equal(essRes.isEnd, false)
+        assert.equal(essRes.messages?.length, 1)
+        assert.equal(essRes.messages?.[0].operator_id, 10001)
+        assert.equal(essRes.messages?.[0].operator_nick, '管理员')
+        assert.equal(essRes.messages?.[0].operator_time, 1700000100)
+        assert.deepEqual(essRes.messages?.[0].content, [{ msg_type: 1, text: '精华内容' }])
+
+        const honorRes = await adapter.getGroupHonorInfo(77777, 'all')
+        assert.equal(honorRes.ok, true)
+        assert.deepEqual(honorRes.data.current_talkative, {
+            user_id: 111,
+            nickname: '龙王',
+            avatar: 'a1',
+            day_count: 5,
+        })
+        assert.equal(honorRes.data.talkative_list[0].description, '10天，最长蝉联5天')
+        assert.equal(honorRes.data.performer_list[0].description, '连续发消息7天')
+        assert.equal(honorRes.data.legend_list[0].description, '连续发消息7天')
+        assert.deepEqual(honorRes.data.strong_newbie_list, [])
+        assert.equal(honorRes.data.emotion_list[0].description, '已连续发送表情包3天')
+
+        const sysMsgs = await new Promise<Record<string, any>>((resolve) => adapter.getSystemMsg(resolve))
+        assert.deepEqual(Object.keys(sysMsgs).sort(), [
+            'llbot_friend:u_d1:1',
+            'llbot_friend:u_f1:0',
+            'llbot_group:77777:1001:1:0',
+        ])
+        assert.equal(sysMsgs['llbot_friend:u_f1:0'].user_id, 50001)
+        assert.equal(sysMsgs['llbot_friend:u_f1:0'].nickname, '用户50001')
+        assert.equal(sysMsgs['llbot_friend:u_f1:0'].comment, '你好加好友')
+        assert.equal(sysMsgs['llbot_friend:u_d1:1'].user_id, 50002)
+        assert.equal(sysMsgs['llbot_group:77777:1001:1:0'].user_id, 60001)
+        assert.equal(sysMsgs['llbot_group:77777:1001:1:0'].comment, '求过')
+    } finally {
+        await adapter.stop().catch(() => {})
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})
