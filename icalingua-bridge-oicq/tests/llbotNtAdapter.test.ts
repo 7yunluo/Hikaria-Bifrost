@@ -1,0 +1,388 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import {
+    NT_AT_TYPE,
+    NT_CHAT_TYPE,
+    NT_ELEMENT_TYPE,
+    applyPcmVolumeGain,
+    groupMsgMaskToNotifyMode,
+    notifyModeToGroupMsgMask,
+    ntElementsToOicqSegments,
+} from '../utils/ntSegmentConverter'
+import { createLlbotNtAdapter, LlbotNtContext } from '../adapters/llbotNtAdapter'
+import { encodeGroupMessageId, encodePrivateMessageId } from '../utils/milkyMessageId'
+import { emptyLoginForm } from '../providers/configManager'
+
+test('ntElementsToOicqSegments converts text, mention, image summary, reply, markdown, forward, and dice', async () => {
+    const msg = {
+        msgId: '1',
+        msgTime: 1700000000,
+        msgSeq: 42,
+        msgRandom: 999,
+        senderUid: 'u_sender',
+        senderUin: 123456,
+        peerUid: '10001',
+        peerUin: 10001,
+        sendNickName: 'Alice',
+        chatType: NT_CHAT_TYPE.Group,
+        elements: [
+            {
+                elementType: NT_ELEMENT_TYPE.Reply,
+                replyElement: { replyMsgSeq: 41, senderUin: 654321, replyMsgTime: 1699999999 },
+            },
+            {
+                elementType: NT_ELEMENT_TYPE.Text,
+                textElement: { content: '@Bob', atType: NT_AT_TYPE.One, atUin: 654321 },
+            },
+            {
+                elementType: NT_ELEMENT_TYPE.Text,
+                textElement: { content: ' hello', atType: NT_AT_TYPE.Unknown, atUin: 0 },
+            },
+            {
+                elementType: NT_ELEMENT_TYPE.Pic,
+                picElement: {
+                    fileUuid: 'pic-uuid',
+                    originImageUrl: '/orig',
+                    md5HexStr: 'abcd',
+                    picWidth: 800,
+                    picHeight: 600,
+                    picSubType: 1,
+                    summary: '[自定义外显]',
+                },
+            },
+            { elementType: NT_ELEMENT_TYPE.Face, faceElement: { faceIndex: 358, faceType: 3, resultId: '5' } },
+        ],
+    }
+
+    const result = await ntElementsToOicqSegments(msg, {
+        getImageUrl: async () => 'https://example.com/pic.png',
+        getPttUrl: async () => '',
+        getVideoUrl: async () => '',
+        getReplySourceMessage: async () => ({
+            msgId: '0',
+            msgTime: 1699999999,
+            msgSeq: 41,
+            msgRandom: 888,
+            senderUid: 'u_bob',
+            senderUin: 654321,
+            peerUid: '10001',
+            peerUin: 10001,
+            sendNickName: 'Bob',
+            chatType: NT_CHAT_TYPE.Group,
+            elements: [
+                { elementType: NT_ELEMENT_TYPE.Text, textElement: { content: 'orig text', atType: 0, atUin: 0 } },
+            ],
+        }),
+    })
+
+    assert.equal(result[0].type, 'reply')
+    assert.equal((result[0] as any).data.id, '41')
+    assert.equal((result[0] as any).data._milkyReply.senderName, 'Bob')
+    assert.equal(result[1].type, 'at')
+    assert.equal((result[1] as any).data.qq, 654321)
+    assert.equal(result[2].type, 'text')
+    assert.equal((result[2] as any).data.text, ' hello')
+    assert.equal(result[3].type, 'image')
+    assert.equal((result[3] as any).data.prompt, '[自定义外显]')
+    assert.equal((result[3] as any).data.type, 'face')
+    assert.equal((result[3] as any).data.url, 'https://example.com/pic.png')
+    assert.equal(result[4].type, 'dice')
+    assert.equal((result[4] as any).data.id, 5)
+})
+
+test('applyPcmVolumeGain scales and clamps 16-bit PCM samples', () => {
+    const pcm = Buffer.alloc(6)
+    pcm.writeInt16LE(1000, 0)
+    pcm.writeInt16LE(20000, 2)
+    pcm.writeInt16LE(-20000, 4)
+    const gained = applyPcmVolumeGain(pcm, 3)
+    assert.equal(gained.readInt16LE(0), 3000)
+    assert.equal(gained.readInt16LE(2), 32767)
+    assert.equal(gained.readInt16LE(4), -32768)
+})
+
+test('groupMsgMask maps bidirectionally to RoomNotifyMode', () => {
+    assert.equal(groupMsgMaskToNotifyMode(1), 1)
+    assert.equal(groupMsgMaskToNotifyMode(2), 2)
+    assert.equal(groupMsgMaskToNotifyMode(3), 3)
+    assert.equal(groupMsgMaskToNotifyMode(4), 4)
+    assert.equal(notifyModeToGroupMsgMask(1), 1)
+    assert.equal(notifyModeToGroupMsgMask(2), 2)
+    assert.equal(notifyModeToGroupMsgMask(3), 3)
+    assert.equal(notifyModeToGroupMsgMask(4), 4)
+})
+
+test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, deleteFriend block, and cleans up on stop', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-nt-test-'))
+    const listeners = new Map<string, Set<(...args: any[]) => any>>()
+    const calls: string[] = []
+    let groupMsgMask = 1
+
+    const ctx: LlbotNtContext = {
+        qqProtocol: {
+            selfInfo: { uin: 10000, uid: 'u_self', nick: 'SelfBot' },
+        },
+        app: {
+            async sendMessage(_ctx, _peer, elements) {
+                calls.push(`send:${elements.length}`)
+                return {
+                    msgId: '999',
+                    msgTime: 1700000100,
+                    msgSeq: 77,
+                    msgRandom: 555,
+                    senderUid: 'u_self',
+                    senderUin: 10000,
+                    peerUid: '20001',
+                    peerUin: 20001,
+                    sendNickName: 'SelfBot',
+                    chatType: NT_CHAT_TYPE.Group,
+                    elements: [],
+                }
+            },
+        },
+        store: {
+            getMsgBySeq: () => undefined,
+        },
+        ntUserApi: {
+            getUidByUin: async (uin: number) => `u_${uin}`,
+            getUserByUin: async (uin: number) => ({
+                uin,
+                nick: `User${uin}`,
+                longNick: 'hi',
+                birthdayYear: 2000,
+                birthdayMonth: 1,
+                birthdayDay: 2,
+            }),
+            modifySelfProfile: async () => {},
+            setSelfAvatar: async () => {},
+            setSelfStatus: async (s: number) => {
+                calls.push(`status:${s}`)
+            },
+            sendProfileLike: async () => {},
+            getPSkey: async () => ({ 'qun.qq.com': 'abc' }),
+        },
+        ntFriendApi: {
+            getFriends: async () => [{ uin: 30001, nick: 'Friend1', remark: 'F1', sex: 1, categoryId: 0 }],
+            getFriendByUin: async (uin: number) => ({ uin, nick: `Friend${uin}`, remark: '' }),
+            isFriend: async () => true,
+            setFriendRemark: async (_uid: string, r: string) => {
+                calls.push(`fremark:${r}`)
+            },
+            deleteFriend: async (uid: string, block: boolean) => {
+                calls.push(`delfriend:${uid}:${block}`)
+            },
+            getFriendRequests: async () => [],
+            approvalFriendRequest: async () => {},
+            approvalDoubtFriendRequest: async () => {},
+            sendFriendNudge: async () => {},
+        },
+        ntGroupApi: {
+            getGroups: async () => [
+                {
+                    groupCode: 20001,
+                    groupName: 'TestGroup',
+                    memberCount: 10,
+                    maxMemberCount: 100,
+                    msgMask: groupMsgMask,
+                    memberRole: 2,
+                },
+            ],
+            getGroup: async () => ({
+                groupCode: 20001,
+                groupName: 'TestGroup',
+                memberCount: 10,
+                maxMemberCount: 100,
+                msgMask: groupMsgMask,
+                memberRole: 2,
+            }),
+            getGroupMembers: async () => [{ uin: 12345, nick: 'Alice', cardName: 'AliceCard', role: 2, sex: 2 }],
+            getGroupMemberByUin: async (_g: number, uin: number) => ({
+                uin,
+                nick: 'Alice',
+                cardName: 'AliceCard',
+                role: 2,
+                sex: 2,
+            }),
+            getGroupNotifications: async () => ({ notifications: [] }),
+            setGroupMsgMask: async (_g: number, mask: number) => {
+                groupMsgMask = mask
+                calls.push(`mask:${mask}`)
+            },
+            setGroupRemark: async (_g: string, r: string) => {
+                calls.push(`gremark:${r}`)
+            },
+            getGroupFileList: async () => ({
+                folderList: [],
+                fileList: [{ fileId: 'f1', fileName: 'a.txt', fileSize: 12 }],
+            }),
+            createGroupFolder: async (_g: number, n: string) => ({ folderId: `/${n}` }),
+            deleteGroupFile: async (_g: number, fid: string) => {
+                calls.push(`rm:${fid}`)
+            },
+            deleteGroupFolder: async (_g: number, fid: string) => {
+                calls.push(`rmdir:${fid}`)
+            },
+            moveGroupFile: async (_g: number, fid: string, _cur: string, dst: string) => {
+                calls.push(`mv:${fid}:${dst}`)
+            },
+            renameGroupFile: async (_g: number, fid: string, _pid: string, name: string) => {
+                calls.push(`rename:${fid}:${name}`)
+            },
+            groupClockIn: async () => {
+                calls.push('clockin')
+            },
+        },
+        ntMsgApi: {
+            setGroupMsgReaction: async (_g: number, seq: number, id: string, set: boolean) => {
+                calls.push(`react:${seq}:${id}:${set}`)
+                return { errorCode: 0 }
+            },
+            getMsgReactionList: async () => ({ users: [{ uin: 12345 }], cookie: '', isLastPage: true }),
+            getSingleMsg: async () => ({ msgList: [] }),
+            getMsgsBySeqAndCount: async () => ({ msgList: [] }),
+            getLatestMsgSeq: async () => 0,
+            setMsgRead: async () => {},
+            recallMsg: async () => {},
+            getRecommendFace: async () => ({ url: ['https://example.com/e1.png'] }),
+            getForwardedMsgs: async () => ({ messages: [] }),
+            getCustomFaceList: async () => [],
+        },
+        ntFileApi: {
+            getImageUrl: async () => 'https://example.com/img.png',
+            getPttUrl: async () => '',
+            getVideoUrl: async () => '',
+            getFileUrl: async (_fid: string, _isGroup: boolean, uid: string) => ({
+                url: `https://example.com/dl?uid=${uid}`,
+            }),
+            uploadGroupFile: async () => ({ fileId: 'f_up', busId: 102 }),
+        },
+        ntWebApi: {
+            getCookies: async () => 'skey=@TEST12345',
+            getGroupEssenceList: async () => ({ data: { msg_list: [], is_end: true } }),
+        },
+        on(event, listener) {
+            let set = listeners.get(event)
+            if (!set) {
+                set = new Set()
+                listeners.set(event, set)
+            }
+            set.add(listener)
+            return () => set!.delete(listener)
+        },
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+        dataDir: tmpDir,
+    })
+
+    try {
+        process.env.ICALINGUA_SQLITE_DRIVER = 'node:sqlite'
+        await adapter.start()
+        assert.equal(adapter.loggedIn, true)
+        assert.deepEqual(adapter.disabledFeatures, ['IdLogin'])
+        assert.equal(adapter.supportsNotificationSync, true)
+
+        // 验证接收群消息的 ID 与 Milky 编码字节级一致
+        for (const fn of listeners.get('nt/message-created') || []) {
+            await fn({
+                message: {
+                    msgId: 'srv-1',
+                    msgTime: 1700000001,
+                    msgSeq: 123,
+                    msgRandom: 77777, // 必须被忽略（固定 0）
+                    senderUid: 'u_12345',
+                    senderUin: 12345,
+                    peerUid: '20001',
+                    peerUin: 20001,
+                    sendNickName: 'Alice',
+                    chatType: NT_CHAT_TYPE.Group,
+                    elements: [
+                        {
+                            elementType: NT_ELEMENT_TYPE.Text,
+                            textElement: { content: 'hi group', atType: 0, atUin: 0 },
+                        },
+                    ],
+                },
+            })
+            await fn({
+                message: {
+                    msgId: 'srv-2',
+                    msgTime: 1700000002,
+                    msgSeq: 88,
+                    msgRandom: 66666, // 必须被忽略（固定 0）
+                    senderUid: 'u_30001',
+                    senderUin: 30001,
+                    peerUid: 'u_30001',
+                    peerUin: 30001,
+                    sendNickName: 'Friend1',
+                    chatType: NT_CHAT_TYPE.C2C,
+                    elements: [
+                        { elementType: NT_ELEMENT_TYPE.Text, textElement: { content: 'hi dm', atType: 0, atUin: 0 } },
+                    ],
+                },
+            })
+        }
+
+        const expectedGroupId = encodeGroupMessageId(20001, 12345, 123, 0)
+        const expectedDmId = encodePrivateMessageId(30001, 88, 0, false)
+        const storedGroup = await adapter.getMessageFromStorage(-20001, expectedGroupId)
+        const storedDm = await adapter.getMessageFromStorage(30001, expectedDmId)
+        assert.equal(storedGroup?._id, expectedGroupId)
+        assert.equal(storedDm?._id, expectedDmId)
+
+        // 群表情回应 + 查询成员
+        await adapter.setMessageReaction!({ roomId: -20001, messageId: expectedGroupId, id: '178', type: 1, set: true })
+        const reactUsers = await adapter.getMessageReactionUsers!({
+            roomId: -20001,
+            messageId: expectedGroupId,
+            id: '178',
+            type: 1,
+        })
+        assert.equal(reactUsers.users.length, 1)
+        assert.equal(reactUsers.users[0].card, 'AliceCard')
+        assert.equal(reactUsers.isComplete, true)
+
+        // 免打扰读写同步（3 = 屏蔽）
+        await adapter.setRoomNotifyMode!(-20001, 3)
+        assert.equal(groupMsgMask, 3)
+        const syncRes = await (adapter as any).syncNotificationSettings()
+        assert.equal(syncRes.ok, true)
+
+        // GFS rm/mv/rename
+        const gfs = adapter.acquireGfs(20001)
+        await gfs.rm('f1')
+        await gfs.mv('f1', '/docs')
+        await gfs.rename('f1', 'b.txt')
+        assert.ok(calls.includes('rm:f1'))
+        assert.ok(calls.includes('mv:f1:/docs'))
+        assert.ok(calls.includes('rename:f1:b.txt'))
+
+        // 删除好友透传 block
+        const delRes = await (adapter as any).deleteFriend(30001, true)
+        assert.equal(delRes.ok, true)
+        assert.ok(calls.includes('delfriend:u_30001:true'))
+
+        // 在线状态 & 群打卡 & 表情搜索
+        await adapter.setOnlineStatus(11)
+        await (adapter as any).sendGroupSign(20001)
+        const emotes = await adapter.searchEmoticons('cat', '')
+        assert.equal(emotes.items.length, 1)
+        assert.ok(calls.includes('status:11'))
+        assert.ok(calls.includes('clockin'))
+
+        // stop() 彻底卸载所有监听
+        await adapter.stop()
+        assert.equal(adapter.isRunning, false)
+        for (const set of listeners.values()) {
+            assert.equal(set.size, 0)
+        }
+    } finally {
+        await adapter.stop().catch(() => {})
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})

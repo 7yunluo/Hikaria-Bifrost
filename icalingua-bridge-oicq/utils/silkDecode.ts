@@ -7,6 +7,22 @@ import runSilkChild from './silkChildProcess'
 const CONVERSION_RESULT_GRACE_MS = 5000
 const CONVERSION_RESULT_POLL_MS = 50
 
+let customRecordsDir: string | null = null
+let externalDecoder: ((rawFilePath: string, outputFilePath: string) => Promise<void>) | null = null
+
+export const setSilkRecordsDir = (dir: string | null): void => {
+    customRecordsDir = dir?.trim() ? path.resolve(dir.trim()) : null
+}
+
+export const getSilkRecordsDir = (): string =>
+    customRecordsDir || path.join(require.main ? require.main.path : process.cwd(), 'data', 'records')
+
+export const setSilkExternalDecoder = (
+    decoder: ((rawFilePath: string, outputFilePath: string) => Promise<void>) | null,
+): void => {
+    externalDecoder = decoder
+}
+
 const waitForConvertedFile = async (filePath: string, timeoutMs: number) => {
     if (fs.existsSync(filePath)) return true
 
@@ -32,7 +48,7 @@ const getSilkChildPath = (): string => {
 
 export const silkDecodeBuffer = async (rawBuffer: Buffer): Promise<string> => {
     const md5 = crypto.createHash('md5').update(rawBuffer).digest('hex')
-    const recordsDir = path.join(require.main ? require.main.path : process.cwd(), 'data', 'records')
+    const recordsDir = getSilkRecordsDir()
     const filePath = path.join(recordsDir, md5 + '.ogg')
     const rawFilePath = path.join(recordsDir, md5)
     if (!fs.existsSync(recordsDir)) {
@@ -69,6 +85,9 @@ export default async (url: string) => {
 }
 
 const conventSilk = (rawFilePath: string, filePath: string): Promise<void> => {
+    if (externalDecoder) {
+        return externalDecoder(rawFilePath, filePath)
+    }
     return runSilkChild(getSilkChildPath(), {
         rawFilePath,
         filePath,

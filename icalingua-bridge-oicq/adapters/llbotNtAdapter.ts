@@ -1,0 +1,2600 @@
+/**
+ * LuckyLilliaBot NTQQ 协议直连适配器
+ *
+ * - 直接复用 ctx.nt*Api / ctx.qqProtocol / ctx.store / ctx.app 与可选 ctx.ffmpeg，绕过 OneBot shortId 与 Milky spec 限制
+ * - 消息 _id 严格沿用 milkyMessageId.ts 编码（random=0, time=0），与既有 Milky PostgreSQL 数据字节级兼容
+ * - 无模块级死单例，支持 Cordis 热重载与完整 dispose() 释放
+ */
+
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
+import crypto from 'crypto'
+import type { Socket } from 'socket.io'
+import type oicqAdapter from './oicqAdapter'
+import StorageProvider from '@icalingua/types/StorageProvider'
+import SQLStorageProvider from '@icalingua/storage-providers/SQLStorageProvider'
+import MongoStorageProvider from '@icalingua/storage-providers/MongoStorageProvider'
+import RedisStorageProvider from '@icalingua/storage-providers/RedisStorageProvider'
+import Room, { RoomNotifyMode } from '@icalingua/types/Room'
+import Message, { MessageReaction } from '@icalingua/types/Message'
+import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
+import LoginForm from '@icalingua/types/LoginForm'
+import SendMessageParams from '@icalingua/types/SendMessageParams'
+import type {
+    GroupEssenceActionResult,
+    GroupEssenceListResult,
+    GroupManagementResult,
+    SelfProfileActionResult,
+    SelfProfileResponse,
+} from '@icalingua/types/Adapter'
+import type {
+    MessageReactionRequest,
+    MessageReactionUsersRequest,
+    MessageReactionUsersResponse,
+} from '@icalingua/types/Message'
+import type {
+    MessageCursor,
+    MessagePageOptions,
+    MessagePagination,
+    MessageSearchPagination,
+} from '@icalingua/types/MessagePage'
+import type { MessageCalendarDay } from '@icalingua/types/MessageCalendar'
+import { applyReactionUserIdChange, normalizeReactionUserIds } from '@icalingua/storage-providers/MessageReactions'
+import {
+    normalizeCalendarTzOffsetMinutes,
+    sortCalendarDaysAscending,
+} from '@icalingua/storage-providers/MessageCalendar'
+import type { Fetch7DaysHistoryOptions, FetchRoomHistoryResult } from '../utils/historySync'
+import { buildRoomLastMessageFromMessage, shouldUpdateRoomLastMessage } from '../utils/historySync'
+import createProcessMessage from '../utils/processMessage'
+import createRoom from '../utils/createRoom'
+import formatDate from '../utils/formatDate'
+import clients from '../utils/clients'
+import getSysInfo from '../utils/getSysInfo'
+import { createGroupMembersFetcher } from '../utils/groupMembersFetch'
+import { createSelfRecallTracker, handleSelfRecalledMessage, isRecalledBySelf } from '../utils/selfRecallHelper'
+import { encodeGroupMessageId, encodePrivateMessageId, decodeMessageId } from '../utils/milkyMessageId'
+import { removeMessagesFromStorage } from '../utils/removeMessagesHelper'
+import { normalizeNotifyMode, notifyModeToPriority, priorityToNotifyMode } from '../utils/notifyMode'
+import { resolveMentionTokenName } from '../utils/mentionDisplay'
+import { acquireUploadedFile, isValidUploadHash, releaseUploadedFile } from '../utils/uploadFileManager'
+import { setSilkRecordsDir, setSilkExternalDecoder } from '../utils/silkDecode'
+import { encodeAudioBufferToSilk, setSilkExternalEncoder } from '../utils/silkEncode'
+import { config } from '../providers/configManager'
+import { broadcast, broadcastDatabaseUpgradeProgress } from '../providers/socketIoProvider'
+import {
+    NT_AT_TYPE,
+    NT_CHAT_TYPE,
+    NT_ELEMENT_TYPE,
+    NtMessageLike,
+    NtSendElementBuilders,
+    applyPcmVolumeGain,
+    defaultNtSendElementBuilders,
+    groupMsgMaskToNotifyMode,
+    normalizeNtImageSummary,
+    notifyModeToGroupMsgMask,
+    ntElementsToOicqSegments,
+} from '../utils/ntSegmentConverter'
+
+export interface LlbotFFmpegApi {
+    version(): string
+    silkVersion?(): string
+    probe(inputPath: string): Promise<{ width: number; height: number; duration: number; format: string; size: number }>
+    decodeAudio(inputPath: string, options: { sampleRate: number; channels: number }): Promise<Buffer>
+    encodeAudio(
+        pcm: Buffer,
+        outputPath: string,
+        options: { sampleRate: number; channels: number; format: string },
+    ): Promise<void>
+    transcodeAudio(inputPath: string, outputPath: string, options: { format: string }): Promise<void>
+    thumbnail(inputPath: string, options?: { maxWidth?: number; maxHeight?: number; time?: number }): Promise<Buffer>
+}
+
+export interface LlbotNtContext {
+    qqProtocol: {
+        selfInfo: { uin: number | string; uid: string; nick?: string }
+        sendPB?(cmd: string, pb: Buffer | Uint8Array): Promise<{ cmd: string; pb: Buffer | Uint8Array }>
+    }
+    app: {
+        sendMessage(
+            ctx: any,
+            peer: { chatType: number; peerUid: string; guildId?: string },
+            elements: any[],
+            deleteAfterSentFiles?: string[],
+        ): Promise<NtMessageLike>
+    }
+    store: {
+        getMsgBySeq(peerUid: string, msgSeq: number): NtMessageLike | undefined
+        getMsgByRandom?(peerUid: string, msgRandom: number): NtMessageLike | undefined
+    }
+    ntUserApi: any
+    ntFriendApi: any
+    ntGroupApi: any
+    ntMsgApi: any
+    ntFileApi: any
+    ntSystemApi?: any
+    ntWebApi?: any
+    on(event: string, listener: (...args: any[]) => any): () => void
+    get?(service: string): any
+}
+
+export interface LlbotNtAdapterOptions {
+    ctx: LlbotNtContext
+    loginForm: LoginForm
+    dataDir: string
+    audioGain?: number
+    getFFmpeg?: () => LlbotFFmpegApi | undefined
+    sendElementBuilders?: Partial<NtSendElementBuilders>
+    /** 协议层构建图片/视频/语音元素的可选回调（在插件中可注入 plugin-nt-protocol 的 SendElement） */
+    createPicElement?: (filePath: string, subType: number, summary: string) => Promise<any>
+    createVideoElement?: (filePath: string, thumbPath?: string) => Promise<any>
+    createPttElement?: (filePath: string) => Promise<any>
+    logger?: {
+        log?: (...args: unknown[]) => void
+        warn?: (...args: unknown[]) => void
+        error?: (...args: unknown[]) => void
+    }
+}
+
+export type LlbotNtAdapterInstance = typeof oicqAdapter & {
+    start(): Promise<void>
+    stop(): Promise<void>
+    readonly isRunning: boolean
+}
+
+const MEMBER_CACHE_TTL = 5 * 60 * 1000
+const GROUP_LIST_CACHE_TTL = 60 * 1000
+
+const mapGroupRole = (role: number | undefined): 'owner' | 'admin' | 'member' => {
+    // NTQQ GroupMemberRole: 4=Owner, 3=Admin, 2=Normal
+    if (role === 4) return 'owner'
+    if (role === 3) return 'admin'
+    return 'member'
+}
+
+const mapSex = (sex: number | string | undefined): 'male' | 'female' | 'unknown' => {
+    if (sex === 1 || sex === 'male') return 'male'
+    if (sex === 2 || sex === 'female') return 'female'
+    return 'unknown'
+}
+
+const parseBknFromSkey = (skey: string): number => {
+    if (!skey) return 0
+    let hash = 5381
+    for (let i = 0; i < skey.length; i++) {
+        hash += (hash << 5) + skey.charCodeAt(i)
+    }
+    return hash & 0x7fffffff
+}
+
+const encodeNtMessageId = (msg: NtMessageLike, selfUin: number): string => {
+    const isGroup = msg.chatType === NT_CHAT_TYPE.Group
+    if (isGroup) {
+        return encodeGroupMessageId(Number(msg.peerUin), Number(msg.senderUin), Number(msg.msgSeq), 0)
+    }
+    const isSelf = Number(msg.senderUin) === selfUin
+    return encodePrivateMessageId(Number(msg.peerUin), Number(msg.msgSeq), 0, isSelf)
+}
+
+const normalizeDataDir = (dir: string): string => {
+    const resolved = path.resolve(dir)
+    if (!fs.existsSync(resolved)) fs.mkdirSync(resolved, { recursive: true })
+    return resolved
+}
+
+const decodeBase64Data = (raw: string): Buffer => {
+    const cleaned = raw.replace(/^data:[^;]+;base64,/i, '').replace(/^base64:\/\//i, '')
+    return Buffer.from(cleaned, 'base64')
+}
+
+const inferImageExtension = (buf: Buffer): string => {
+    if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return '.png'
+    if (buf.length >= 6 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return '.gif'
+    if (
+        buf.length >= 12 &&
+        buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    )
+        return '.webp'
+    if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return '.jpg'
+    return '.bin'
+}
+
+const parseImageDimensions = (buf: Buffer): { width: number; height: number } => {
+    // PNG
+    if (buf.length >= 24 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+        return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) }
+    }
+    // GIF
+    if (buf.length >= 10 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) {
+        return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) }
+    }
+    // JPEG SOF0/SOF2
+    if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+        let offset = 2
+        while (offset + 9 < buf.length) {
+            if (buf[offset] !== 0xff) break
+            const marker = buf[offset + 1]
+            if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+                return { height: buf.readUInt16BE(offset + 5), width: buf.readUInt16BE(offset + 7) }
+            }
+            const len = buf.readUInt16BE(offset + 2)
+            if (len < 2) break
+            offset += 2 + len
+        }
+    }
+    return { width: 0, height: 0 }
+}
+
+const createStorageInstance = (uin: number, loginForm: LoginForm, dataDir: string): StorageProvider => {
+    const type = loginForm.storageType || 'sqlite'
+    if (type === 'mongodb') {
+        return new MongoStorageProvider(loginForm.mdbConnStr || 'mongodb://localhost', String(uin), console.error)
+    }
+    if (type === 'redis') {
+        return new RedisStorageProvider(
+            String(uin),
+            {
+                host: loginForm.rdsHost || '127.0.0.1',
+                port: loginForm.rdsPort || 6379,
+                password: loginForm.rdsPassword,
+                db: loginForm.rdsDb,
+            },
+            console.error,
+        )
+    }
+    if (type === 'pg' || type === 'mysql') {
+        const sqlProvider = new SQLStorageProvider(
+            String(uin),
+            type,
+            {
+                host: loginForm.sqlHost || '127.0.0.1',
+                user: loginForm.sqlUsername || '',
+                password: loginForm.sqlPassword || '',
+                database: loginForm.sqlDatabase || '',
+                searchDataPath: dataDir,
+            },
+            console.error,
+        )
+        sqlProvider.onUpgradeProgress = (progress) => broadcastDatabaseUpgradeProgress(progress)
+        return sqlProvider
+    }
+    const sqlProvider = new SQLStorageProvider(
+        String(uin),
+        'sqlite3',
+        {
+            dataPath: dataDir,
+            searchDataPath: dataDir,
+        },
+        console.error,
+    )
+    sqlProvider.onUpgradeProgress = (progress) => broadcastDatabaseUpgradeProgress(progress)
+    return sqlProvider
+}
+
+const isUsablePttBuffer = (buf: Buffer): boolean => {
+    const head = buf.subarray(0, 10).toString('latin1')
+    return head.startsWith('#!SILK_V3') || head.startsWith('\x02#!SILK_V3') || head.startsWith('#!AMR')
+}
+
+export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAdapterInstance {
+    const { ctx, loginForm } = options
+    const dataDir = normalizeDataDir(options.dataDir)
+    const audioGain =
+        Number.isFinite(Number(options.audioGain)) && Number(options.audioGain) > 0 ? Number(options.audioGain) : 1
+    const logger = options.logger || console
+    const builders: NtSendElementBuilders = {
+        ...defaultNtSendElementBuilders,
+        ...(options.sendElementBuilders || {}),
+    }
+
+    const uin = Number(ctx.qqProtocol.selfInfo.uin)
+    const selfUid = ctx.qqProtocol.selfInfo.uid
+    let nickname = ctx.qqProtocol.selfInfo.nick || String(uin)
+    let bkn = 0
+    let running = false
+    let storage: StorageProvider | null = null
+    let sendOnlineDataInterval: ReturnType<typeof setInterval> | null = null
+    let bknInterval: ReturnType<typeof setInterval> | null = null
+    let backendInfo = '\nBackend: LuckyLilliaBot NTQQ (direct plugin)'
+    let historySyncStopRequested = false
+    let historySyncRunning = false
+    const disposers: Array<() => void> = []
+    const activeRoomFetches = new Map<number, { promise: Promise<FetchRoomHistoryResult>; stopRequested: boolean }>()
+    const selfRecallTracker = createSelfRecallTracker()
+    const memberInfoCache = new Map<string, { info: any; timestamp: number }>()
+    const groupMaskCache = new Map<number, { mode: RoomNotifyMode; timestamp: number }>()
+    let groupListCache: { groups: any[]; timestamp: number } | null = null
+
+    const getFFmpeg = (): LlbotFFmpegApi | undefined => options.getFFmpeg?.() ?? ctx.get?.('ffmpeg')
+
+    const registerListener = (event: string, listener: (...args: any[]) => any) => {
+        const dispose = ctx.on(event, (...args: any[]) => {
+            if (!running) return
+            try {
+                const res = listener(...args)
+                if (res && typeof res.then === 'function') {
+                    return res.catch((err: unknown) => logger.error?.(`[llbot-nt] event ${event} failed:`, err))
+                }
+                return res
+            } catch (err) {
+                logger.error?.(`[llbot-nt] event ${event} error:`, err)
+            }
+        })
+        if (typeof dispose === 'function') {
+            disposers.push(dispose)
+        }
+    }
+
+    const sendOnlineState = (target?: Socket) => {
+        clients.sendOnlineData(
+            {
+                online: true,
+                canSearchEmoticons: typeof ctx.ntMsgApi?.getRecommendFace === 'function',
+                canSetMessageReaction: true,
+                nick: nickname,
+                uin,
+                sysInfo: getSysInfo() + backendInfo,
+                bkn,
+            },
+            target,
+        )
+    }
+
+    const refreshBkn = async () => {
+        try {
+            if (typeof ctx.ntWebApi?.getCookies === 'function') {
+                const cookies = await ctx.ntWebApi.getCookies('qun.qq.com')
+                const match = typeof cookies === 'string' ? cookies.match(/(?:^|;\s*)(?:skey|p_skey)=([^;]+)/) : null
+                if (match?.[1]) {
+                    bkn = parseBknFromSkey(match[1])
+                }
+            }
+        } catch {
+            // bkn 非关键信息，失败保持原值
+        }
+    }
+
+    const mapNtGroup = (g: any) => ({
+        group_id: Number(g.groupCode),
+        group_name: g.groupName || String(g.groupCode),
+        group_remark: g.remark || '',
+        member_count: Number(g.memberCount || 0),
+        max_member_count: Number(g.maxMemberCount || 0),
+        owner_id: Number(g.ownerUin || 0),
+        admin_flag: g.memberRole === 3 || g.memberRole === 4,
+        last_join_time: 0,
+        last_sent_time: 0,
+        shutup_time_whole: Number(g.groupShutupExpireTime || 0),
+        shutup_time_me: Number(g.personShutupExpireTime || 0),
+        create_time: Number(g.createdAt || 0),
+        grade: 0,
+        active_member_count: 0,
+        avatar_flag: 0,
+        msgMask: g.msgMask,
+    })
+
+    const mapNtMember = (m: any, groupId: number) => ({
+        group_id: groupId,
+        user_id: Number(m.uin),
+        nickname: m.nick || String(m.uin),
+        card: m.cardName || '',
+        sex: mapSex(m.sex),
+        age: Number(m.age || 0),
+        area: '',
+        level: Number(m.memberLevel || 0),
+        qq_level: 0,
+        join_time: Number(m.joinTime || 0),
+        last_sent_time: Number(m.lastSpeakTime || 0),
+        title_expire_time: 0,
+        shutup_time: Number(m.shutUpTime || 0),
+        update_time: 0,
+        role: mapGroupRole(m.role),
+        title: m.memberSpecialTitle || '',
+    })
+
+    const resolveGroupNotifyMode = async (groupId: number, forceUpdate = false): Promise<RoomNotifyMode | null> => {
+        const cached = groupMaskCache.get(groupId)
+        if (!forceUpdate && cached && Date.now() - cached.timestamp < GROUP_LIST_CACHE_TTL) {
+            return cached.mode
+        }
+        try {
+            const groups = await ctx.ntGroupApi.getGroups(forceUpdate)
+            if (Array.isArray(groups)) {
+                groupListCache = { groups, timestamp: Date.now() }
+                for (const g of groups) {
+                    if (g?.msgMask !== undefined) {
+                        groupMaskCache.set(Number(g.groupCode), {
+                            mode: groupMsgMaskToNotifyMode(g.msgMask),
+                            timestamp: Date.now(),
+                        })
+                    }
+                }
+            }
+            return groupMaskCache.get(groupId)?.mode ?? null
+        } catch {
+            return cached?.mode ?? null
+        }
+    }
+
+    const ensureRoomWithNotifyMode = async (roomId: number, fallbackName: string): Promise<Room> => {
+        if (!storage) return createRoom(roomId, fallbackName)
+        let room = await storage.getRoom(roomId)
+        if (!room) {
+            room = createRoom(roomId, fallbackName)
+            if (roomId < 0) {
+                const mode = await resolveGroupNotifyMode(-roomId)
+                if (mode !== null) {
+                    room.notifyMode = mode
+                    room.priority = notifyModeToPriority(mode, true)
+                }
+            }
+            await storage.addRoom(room)
+        } else if (!room.roomName && fallbackName) {
+            room.roomName = fallbackName
+        }
+        return room
+    }
+
+    const getPeerForRoom = async (roomId: number): Promise<{ chatType: number; peerUid: string; guildId: string }> => {
+        if (roomId < 0) {
+            return { chatType: NT_CHAT_TYPE.Group, peerUid: String(-roomId), guildId: '' }
+        }
+        const uid = await ctx.ntUserApi.getUidByUin(roomId)
+        if (!uid) throw new Error(`无法获取用户 ${roomId} 的 UID`)
+        const isBuddy = await ctx.ntFriendApi.isFriend(uid)
+        return {
+            chatType: isBuddy ? NT_CHAT_TYPE.C2C : NT_CHAT_TYPE.TempC2CFromGroup,
+            peerUid: uid,
+            guildId: '',
+        }
+    }
+
+    const getPrivateRoomName = async (peerUin: number): Promise<string> => {
+        try {
+            const friend = await ctx.ntFriendApi.getFriendByUin(peerUin, false)
+            if (friend) return friend.remark || friend.nick || String(peerUin)
+            const user = await ctx.ntUserApi.getUserByUin(peerUin)
+            return user?.nick || String(peerUin)
+        } catch {
+            return String(peerUin)
+        }
+    }
+
+    const segmentDeps = {
+        getImageUrl: async (picElement: any, message: NtMessageLike) => {
+            return await ctx.ntFileApi.getImageUrl(picElement.originImageUrl || '', picElement.md5HexStr || '', {
+                fileUuid: picElement.fileUuid,
+                isGroup: message.chatType === NT_CHAT_TYPE.Group,
+                peerUid: message.peerUid,
+            })
+        },
+        getPttUrl: async (pttElement: any, message: NtMessageLike) => {
+            return await ctx.ntFileApi.getPttUrl(pttElement.fileUuid, message.chatType === NT_CHAT_TYPE.Group)
+        },
+        getVideoUrl: async (videoElement: any, message: NtMessageLike) => {
+            return await ctx.ntFileApi.getVideoUrl(videoElement.fileUuid, message.chatType === NT_CHAT_TYPE.Group)
+        },
+        getReplySourceMessage: async (replyElement: any, message: NtMessageLike) => {
+            const replySeq = Number(replyElement.replyMsgSeq)
+            if (!Number.isFinite(replySeq) || replySeq <= 0) return null
+            const cached = ctx.store.getMsgBySeq(message.peerUid, replySeq)
+            if (cached) return cached
+            try {
+                const { msgList } = await ctx.ntMsgApi.getSingleMsg(
+                    { chatType: message.chatType, peerUid: message.peerUid },
+                    replySeq,
+                )
+                return msgList?.[0] || null
+            } catch {
+                return null
+            }
+        },
+    }
+
+    const groupMembersFetcher = createGroupMembersFetcher<any>({
+        fetchOnce: async (groupId) => {
+            const members = await ctx.ntGroupApi.getGroupMembers(groupId, false)
+            return (members || []).map((m: any) => mapNtMember(m, groupId))
+        },
+        getCached: (groupId, memberUin) => {
+            const cached = memberInfoCache.get(`${groupId}:${memberUin}`)
+            if (cached && Date.now() - cached.timestamp < MEMBER_CACHE_TTL) return cached.info
+            return undefined
+        },
+        setCached: (groupId, memberUin, info) => {
+            memberInfoCache.set(`${groupId}:${memberUin}`, { info, timestamp: Date.now() })
+        },
+    })
+
+    const convertNtMessageToIca = async (
+        ntMsg: NtMessageLike,
+        roomId: number,
+        isHistory = false,
+    ): Promise<{ message: Message; lastMessage: { content?: string } }> => {
+        const isGroup = ntMsg.chatType === NT_CHAT_TYPE.Group
+        const senderId = Number(ntMsg.senderUin)
+        const msgTimeMs = Number(ntMsg.msgTime || Math.floor(Date.now() / 1000)) * 1000
+        const dateObj = new Date(msgTimeMs)
+        const messageId = encodeNtMessageId(ntMsg, uin)
+
+        let username = ntMsg.sendMemberName || ntMsg.sendNickName || String(senderId)
+        if (!isGroup && senderId !== uin) {
+            username = ntMsg.sendNickName || (await getPrivateRoomName(senderId))
+        }
+
+        const message: Message = {
+            senderId,
+            username,
+            content: '',
+            timestamp: formatDate('hh:mm:ss', dateObj),
+            date: formatDate('yyyy/MM/dd', dateObj),
+            _id: messageId,
+            time: msgTimeMs,
+            role: isGroup ? mapGroupRole(ntMsg.memberRole) : undefined,
+            title: '',
+            files: [],
+            bubble_id: ntMsg.msgStyle?.bubbleId || 0,
+        }
+
+        const oicqElems = await ntElementsToOicqSegments(ntMsg, segmentDeps)
+        const lastMessage: { content?: string } = { content: '' }
+        await processMessage(oicqElems, message, lastMessage, roomId, isHistory)
+        if (storage && (await storage.isChatIgnored(senderId))) {
+            message.hide = true
+        }
+        return { message, lastMessage }
+    }
+
+    const emitSystemGrayTip = async (roomId: number, content: string, id: string, roomName?: string) => {
+        if (!storage) return
+        const now = new Date()
+        const room = await ensureRoomWithNotifyMode(
+            roomId,
+            roomName || (roomId < 0 ? String(-roomId) : await getPrivateRoomName(roomId)),
+        )
+        const msg: Message = {
+            _id: id,
+            senderId: 0,
+            username: '系统消息',
+            content,
+            timestamp: formatDate('hh:mm:ss', now),
+            date: formatDate('yyyy/MM/dd', now),
+            time: now.getTime(),
+            system: true,
+        }
+        await storage.addMessage(roomId, msg)
+        clients.addMessage(roomId, msg)
+        clients.updateRoom(room)
+    }
+
+    const handleIncomingMessage = async (ntMsg: NtMessageLike) => {
+        if (!storage) return
+        const isGroup = ntMsg.chatType === NT_CHAT_TYPE.Group
+        const roomId = isGroup ? -Number(ntMsg.peerUin) : Number(ntMsg.peerUin)
+        const isSelf = Number(ntMsg.senderUin) === uin
+        let roomName = ntMsg.peerName || ''
+        if (isGroup && !roomName) {
+            try {
+                const g = await ctx.ntGroupApi.getGroup(Number(ntMsg.peerUin), false)
+                roomName = g?.groupName || String(ntMsg.peerUin)
+            } catch {
+                roomName = String(ntMsg.peerUin)
+            }
+        } else if (!isGroup && !roomName) {
+            roomName = await getPrivateRoomName(Number(ntMsg.peerUin))
+        }
+
+        const room = await ensureRoomWithNotifyMode(roomId, roomName)
+        const { message, lastMessage } = await convertNtMessageToIca(ntMsg, roomId, false)
+
+        const msgTimeMs = Number(message.time || Date.now())
+        if (shouldUpdateRoomLastMessage(room, msgTimeMs, lastMessage.content)) {
+            room.utime = Math.max(Number(room.utime || 0), msgTimeMs)
+            room.lastMessage = buildRoomLastMessageFromMessage(message, lastMessage.content || '', uin)
+        }
+        if (!isSelf && !message.hide) {
+            room.unreadCount = (room.unreadCount || 0) + 1
+            if (message.at) room.atMessageId = String(message._id)
+        } else if (isSelf) {
+            room.unreadCount = 0
+        }
+
+        await storage.addMessage(roomId, message)
+        await storage.updateRoom(roomId, room)
+        clients.addMessage(roomId, message)
+        clients.updateRoom(room)
+    }
+
+    const encodeAudioToTempSilk = async (audioBuf: Buffer): Promise<{ filePath: string; duration: number }> => {
+        const tmpDir = path.join(os.tmpdir(), 'hikaria-llbot-audio')
+        await fs.promises.mkdir(tmpDir, { recursive: true })
+        const id = crypto.randomUUID()
+        const inputPath = path.join(tmpDir, `in-${id}.bin`)
+        const outputPath = path.join(tmpDir, `out-${id}.slk`)
+
+        if (isUsablePttBuffer(audioBuf)) {
+            await fs.promises.writeFile(outputPath, audioBuf)
+            let duration = 1
+            const ffmpeg = getFFmpeg()
+            if (ffmpeg) {
+                try {
+                    const info = await ffmpeg.probe(outputPath)
+                    if (info.duration > 0) duration = Math.max(1, Math.round(info.duration))
+                } catch {}
+            }
+            await fs.promises.rm(inputPath, { force: true }).catch(() => {})
+            return { filePath: outputPath, duration }
+        }
+
+        const ffmpeg = getFFmpeg()
+        if (ffmpeg && typeof ffmpeg.silkVersion === 'function') {
+            try {
+                await fs.promises.writeFile(inputPath, audioBuf)
+                const pcm = await ffmpeg.decodeAudio(inputPath, { sampleRate: 24000, channels: 1 })
+                const gained = applyPcmVolumeGain(pcm, audioGain)
+                await ffmpeg.encodeAudio(gained, outputPath, { sampleRate: 24000, channels: 1, format: 'silk' })
+                const info = await ffmpeg.probe(outputPath).catch(() => ({ duration: 1 }))
+                return { filePath: outputPath, duration: Math.max(1, Math.round(info.duration || 1)) }
+            } finally {
+                await fs.promises.rm(inputPath, { force: true }).catch(() => {})
+            }
+        }
+
+        const silkBuf = await encodeAudioBufferToSilk(audioBuf)
+        await fs.promises.writeFile(outputPath, silkBuf)
+        return { filePath: outputPath, duration: 1 }
+    }
+
+    const createVideoSendElement = async (
+        filePath: string,
+        meta?: { width?: number; height?: number; duration?: number },
+    ): Promise<{ element: any; cleanupFiles: string[] }> => {
+        const cleanupFiles: string[] = []
+        if (options.createVideoElement) {
+            const elem = await options.createVideoElement(filePath)
+            return { element: elem, cleanupFiles }
+        }
+        const ffmpeg = getFFmpeg()
+        let width = meta?.width || 0
+        let height = meta?.height || 0
+        let duration = meta?.duration || 1
+        let thumbPath = ''
+        if (ffmpeg) {
+            try {
+                const info = await ffmpeg.probe(filePath)
+                if (info.width > 0) width = info.width
+                if (info.height > 0) height = info.height
+                if (info.duration > 0) duration = Math.max(1, Math.trunc(info.duration))
+                const thumbBuf = await ffmpeg.thumbnail(filePath, { maxWidth: 640, maxHeight: 640, time: 0 })
+                const tmpDir = path.join(os.tmpdir(), 'hikaria-llbot-video')
+                await fs.promises.mkdir(tmpDir, { recursive: true })
+                thumbPath = path.join(tmpDir, `thumb-${crypto.randomUUID()}.png`)
+                await fs.promises.writeFile(thumbPath, thumbBuf)
+                cleanupFiles.push(thumbPath)
+            } catch (err) {
+                logger.warn?.('[llbot-nt] ffmpeg probe/thumbnail failed:', err)
+            }
+        }
+        return {
+            element: builders.video(filePath, thumbPath, duration, width, height),
+            cleanupFiles,
+        }
+    }
+
+    const configureSilkHooks = () => {
+        setSilkRecordsDir(path.join(dataDir, 'records'))
+        setSilkExternalDecoder(async (rawFilePath, outputFilePath) => {
+            const ffmpeg = getFFmpeg()
+            if (!ffmpeg || typeof ffmpeg.silkVersion !== 'function') {
+                throw new Error('未安装或未启用 @luckylillia-dev/plugin-ffmpeg（1.1+），无法解码语音消息')
+            }
+            await ffmpeg.transcodeAudio(rawFilePath, outputFilePath, { format: 'ogg' })
+        })
+        setSilkExternalEncoder(async (audioBuf) => {
+            const ffmpeg = getFFmpeg()
+            if (!ffmpeg || typeof ffmpeg.silkVersion !== 'function') {
+                // 交回 silk-ilpp 内置纯 JS 路径
+                throw new Error('FFmpeg 插件未启用')
+            }
+            const tmpDir = path.join(os.tmpdir(), 'hikaria-llbot-audio')
+            await fs.promises.mkdir(tmpDir, { recursive: true })
+            const id = crypto.randomUUID()
+            const inputPath = path.join(tmpDir, `enc-in-${id}.bin`)
+            const outputPath = path.join(tmpDir, `enc-out-${id}.slk`)
+            try {
+                await fs.promises.writeFile(inputPath, audioBuf)
+                const pcm = await ffmpeg.decodeAudio(inputPath, { sampleRate: 24000, channels: 1 })
+                const gained = applyPcmVolumeGain(pcm, audioGain)
+                await ffmpeg.encodeAudio(gained, outputPath, { sampleRate: 24000, channels: 1, format: 'silk' })
+                return await fs.promises.readFile(outputPath)
+            } finally {
+                await Promise.all([
+                    fs.promises.rm(inputPath, { force: true }).catch(() => {}),
+                    fs.promises.rm(outputPath, { force: true }).catch(() => {}),
+                ])
+            }
+        })
+    }
+
+    const attachEventHandlers = () => {
+        registerListener('nt/message-created', async ({ message }: { message: NtMessageLike }) => {
+            await handleIncomingMessage(message)
+        })
+
+        registerListener('nt/message-sent', async ({ message }: { message: NtMessageLike }) => {
+            await handleIncomingMessage(message)
+        })
+
+        registerListener('nt/message-deleted', async (data: any) => {
+            if (!storage) return
+            const isGroup = data.chatType === NT_CHAT_TYPE.Group
+            const peerUin = Number(data.peerUin || data.groupCode || data.userUin || 0)
+            const roomId = isGroup ? -peerUin : peerUin
+            const senderId = Number(data.senderUin || 0)
+            const msgSeq = Number(data.msgSeq || 0)
+            const messageId = isGroup
+                ? encodeGroupMessageId(peerUin, senderId, msgSeq, 0)
+                : encodePrivateMessageId(peerUin, msgSeq, 0, senderId === uin)
+
+            if (isRecalledBySelf({ selfUin: uin, operatorId: data.operatorUin })) {
+                await handleSelfRecalledMessage(storage, roomId, messageId, selfRecallTracker, {
+                    fallbackSenderId: senderId,
+                })
+                return
+            }
+            clients.deleteMessage(messageId)
+            await storage.updateMessage(roomId, messageId, { deleted: true, reveal: false })
+        })
+
+        registerListener('nt/group-message-reaction', async (data: any) => {
+            if (!storage) return
+            const groupId = Number(data.groupCode)
+            const roomId = -groupId
+            const msgSeq = Number(data.msgSeq)
+            const operatorUin = Number(data.operatorUin || 0)
+            const emojiId = String(data.faceId)
+            const isAdd = Boolean(data.isAdd)
+
+            const cached = ctx.store.getMsgBySeq(String(groupId), msgSeq)
+            const candidateId = cached
+                ? encodeGroupMessageId(groupId, Number(cached.senderUin), msgSeq, 0)
+                : encodeGroupMessageId(groupId, 0, msgSeq, 0)
+
+            const existing = await storage.getMessage(roomId, candidateId)
+            if (!existing) return
+            const emojiType = Number(data.faceType || 1)
+            const list: MessageReaction[] = Array.isArray(existing.emoji_reactions) ? [...existing.emoji_reactions] : []
+            const idx = list.findIndex((r) => String(r.id) === emojiId && Number(r.type) === emojiType)
+            const prev = idx >= 0 ? list[idx] : undefined
+            const nextCount = Number.isFinite(Number(data.count))
+                ? Math.max(0, Number(data.count))
+                : Math.max(0, (prev?.count || 0) + (isAdd ? 1 : -1))
+            const nextUserIds = applyReactionUserIdChange(prev?.user_ids, operatorUin, isAdd)
+            const nextClicked = operatorUin === uin ? isAdd : Boolean(prev?.is_clicked)
+            if (nextCount <= 0 && nextUserIds.length === 0) {
+                if (idx >= 0) list.splice(idx, 1)
+            } else {
+                const updated: MessageReaction = {
+                    id: emojiId,
+                    type: emojiType,
+                    count: Math.max(nextCount, nextUserIds.length),
+                    is_clicked: nextClicked,
+                    ...(nextUserIds.length > 0 ? { user_ids: nextUserIds } : {}),
+                }
+                if (idx >= 0) list[idx] = updated
+                else list.push(updated)
+            }
+            await storage.updateMessage(roomId, String(existing._id), { emoji_reactions: list })
+            clients.renewMessage(roomId, String(existing._id), { ...existing, emoji_reactions: list })
+        })
+
+        registerListener('nt/group-essence-message-changed', async (data: any) => {
+            const groupId = Number(data.groupCode)
+            const msgText = data.isSet ? `一条消息被设为精华` : `一条精华消息被移出`
+            await emitSystemGrayTip(-groupId, msgText, `essence-${Date.now()}-${groupId}-${data.msgSeq}`)
+        })
+
+        registerListener('nt/group-mute', async (data: any) => {
+            const groupId = Number(data.groupCode)
+            const action = Number(data.duration) > 0 ? `被禁言 ${data.duration} 秒` : '已解除禁言'
+            await emitSystemGrayTip(
+                -groupId,
+                `${data.memberUin} ${action}`,
+                `mute-${Date.now()}-${groupId}-${data.memberUin}`,
+            )
+        })
+
+        registerListener('nt/group-whole-mute', async (data: any) => {
+            const groupId = Number(data.groupCode)
+            await emitSystemGrayTip(
+                -groupId,
+                data.isMute ? '已开启全员禁言' : '已关闭全员禁言',
+                `wholemute-${Date.now()}-${groupId}`,
+            )
+        })
+
+        registerListener('nt/group-name-changed', async (data: any) => {
+            if (!storage) return
+            const groupId = Number(data.groupCode)
+            const roomId = -groupId
+            const room = await storage.getRoom(roomId)
+            if (room && data.newGroupName) {
+                room.roomName = data.newGroupName
+                await storage.updateRoom(roomId, { roomName: data.newGroupName })
+                clients.updateRoom(room)
+            }
+            groupListCache = null
+        })
+
+        registerListener('nt/group-admin-changed', async (data: any) => {
+            const groupId = Number(data.groupCode)
+            memberInfoCache.delete(`${groupId}:${data.memberUin}`)
+            await emitSystemGrayTip(
+                -groupId,
+                `${data.memberUin} ${data.isAdmin ? '成为管理员' : '被取消管理员'}`,
+                `admin-${Date.now()}-${groupId}-${data.memberUin}`,
+            )
+        })
+
+        registerListener('nt/group-member-added', async (data: any) => {
+            const groupId = Number(data.groupCode)
+            await emitSystemGrayTip(
+                -groupId,
+                `${data.memberUin} 加入了群聊`,
+                `join-${Date.now()}-${groupId}-${data.memberUin}`,
+            )
+        })
+
+        registerListener('nt/group-member-removed', async (data: any) => {
+            const groupId = Number(data.groupCode)
+            if (Number(data.memberUin) === uin) {
+                await adapter.removeChat(-groupId).catch(() => {})
+                return
+            }
+            memberInfoCache.delete(`${groupId}:${data.memberUin}`)
+            await emitSystemGrayTip(
+                -groupId,
+                `${data.memberUin} 离开了群聊`,
+                `leave-${Date.now()}-${groupId}-${data.memberUin}`,
+            )
+        })
+
+        registerListener('nt/group-disband', async (data: any) => {
+            const groupId = Number(data.groupCode)
+            await adapter.removeChat(-groupId).catch(() => {})
+        })
+
+        registerListener('nt/group-member-card-name-changed', async (data: any) => {
+            memberInfoCache.delete(`${data.groupCode}:${data.memberUin}`)
+        })
+
+        registerListener('nt/group-member-special-title-changed', async (data: any) => {
+            memberInfoCache.delete(`${data.groupCode}:${data.memberUin}`)
+        })
+
+        registerListener('nt/friend-added', async (data: any) => {
+            const peerUin = Number(data.uin || 0)
+            if (peerUin > 0) {
+                const name = await getPrivateRoomName(peerUin)
+                await emitSystemGrayTip(peerUin, '你们已经成为好友', `friend-add-${Date.now()}-${peerUin}`, name)
+            }
+        })
+
+        registerListener('nt/friend-removed', async (data: any) => {
+            const peerUin = Number(data.uin || 0)
+            if (peerUin > 0) {
+                await adapter.removeChat(peerUin).catch(() => {})
+            }
+        })
+
+        registerListener('nt/friend-nudge', async (data: any) => {
+            const action = typeof data.action === 'string' ? data.action.trim() : ''
+            if (!action) return
+            const peerUin = Number(data.friendUin || data.userUin || 0)
+            if (peerUin <= 0) return
+            const text =
+                `${data.isSelfSend ? '你' : peerUin} ${action} ${data.isSelfReceive ? '你' : peerUin} ${data.suffix || ''}`.trim()
+            await emitSystemGrayTip(peerUin, text, `nudge-${Date.now()}-${peerUin}`)
+        })
+
+        registerListener('nt/group-nudge', async (data: any) => {
+            const action = typeof data.action === 'string' ? data.action.trim() : ''
+            if (!action) return
+            const groupId = Number(data.groupCode || 0)
+            if (groupId <= 0) return
+            const text = `${data.senderUin} ${action} ${data.receiverUin} ${data.suffix || ''}`.trim()
+            await emitSystemGrayTip(-groupId, text, `gnudge-${Date.now()}-${groupId}-${data.senderUin}`)
+        })
+
+        registerListener('nt/friend-request', async (data: any) => {
+            clients.notify({
+                title: '好友申请',
+                message: `${data.initiatorUin || data.uin || ''} 请求添加你为好友`,
+            })
+        })
+
+        registerListener('nt/group-join-request', async (data: any) => {
+            clients.notify({
+                title: '入群申请',
+                message: `${data.initiatorUin || ''} 申请加入群 ${data.groupCode || ''}`,
+            })
+        })
+
+        registerListener('nt/group-invited-join-request', async (data: any) => {
+            clients.notify({
+                title: '入群邀请审核',
+                message: `群 ${data.groupCode || ''} 收到邀请入群申请`,
+            })
+        })
+
+        registerListener('nt/group-invitation', async (data: any) => {
+            clients.notify({
+                title: '群邀请',
+                message: `你被邀请加入群 ${data.groupCode || ''}`,
+            })
+        })
+
+        registerListener('nt/kicked-offline', async (data: any) => {
+            adapter.loggedIn = false
+            clients.notifyError({
+                title: '账号已下线',
+                message: data?.tipsDesc || data?.reason || '账号在别处登录或被踢下线',
+            })
+        })
+
+        registerListener('qq/session-expired', async (reason: any) => {
+            adapter.loggedIn = false
+            clients.notifyError({
+                title: '登录已过期',
+                message: typeof reason === 'string' ? reason : '请重新登录宿主 LLBot',
+            })
+        })
+    }
+
+    const adapterImpl: Record<string, any> = {
+        loggedIn: false,
+        uin,
+        storage: null as StorageProvider | null,
+        supportsNotificationSync: true,
+        // 保留 OnlineStatus 可用，仅禁用 ICA 登录界面
+        disabledFeatures: ['IdLogin'],
+
+        async start() {
+            if (running) return
+            running = true
+            configureSilkHooks()
+
+            storage = createStorageInstance(uin, loginForm, dataDir)
+            adapterImpl.storage = storage
+            await storage.connect()
+            adapterImpl.loggedIn = true
+            nickname = ctx.qqProtocol.selfInfo.nick || nickname
+
+            await refreshBkn()
+            attachEventHandlers()
+
+            sendOnlineDataInterval = setInterval(() => sendOnlineState(), 60 * 1000)
+            sendOnlineDataInterval.unref?.()
+            bknInterval = setInterval(() => void refreshBkn(), 30 * 60 * 1000)
+            bknInterval.unref?.()
+
+            broadcast('login', { uin, nick: nickname, sysInfo: getSysInfo() + backendInfo })
+            sendOnlineState()
+
+            if (config.autoSyncNotificationSettings) {
+                void adapterImpl.syncNotificationSettings().catch((err: unknown) => {
+                    logger.warn?.('[llbot-nt] autoSyncNotificationSettings failed:', err)
+                })
+            }
+        },
+
+        async stop() {
+            running = false
+            adapterImpl.loggedIn = false
+            historySyncStopRequested = true
+            for (const entry of activeRoomFetches.values()) {
+                entry.stopRequested = true
+            }
+            activeRoomFetches.clear()
+
+            if (sendOnlineDataInterval) {
+                clearInterval(sendOnlineDataInterval)
+                sendOnlineDataInterval = null
+            }
+            if (bknInterval) {
+                clearInterval(bknInterval)
+                bknInterval = null
+            }
+            while (disposers.length > 0) {
+                const dispose = disposers.pop()
+                try {
+                    dispose?.()
+                } catch {}
+            }
+            setSilkExternalDecoder(null)
+            setSilkExternalEncoder(null)
+
+            const activeStorage = storage
+            storage = null
+            adapterImpl.storage = null
+            if (activeStorage) {
+                await activeStorage.close().catch(() => {})
+            }
+        },
+
+        get isRunning() {
+            return running
+        },
+
+        // 托管登录模式下这些账密/扫码方法为空操作
+        createBot() {},
+        logOut() {
+            return adapterImpl.stop()
+        },
+        randomDevice() {},
+        reLogin() {},
+        sliderLogin() {},
+        submitSmsCode() {},
+
+        async sendOnlineData(target?: Socket) {
+            sendOnlineState(target)
+            if (storage) {
+                await clients.sendRoomSnapshot(storage, target)
+            }
+        },
+
+        getUin: () => uin,
+        getMessageFromStorage: (roomId: number, msgId: string) => storage?.getMessage(roomId, msgId),
+        async getMsg(messageId: string) {
+            try {
+                const decoded = decodeMessageId(String(messageId))
+                if (!decoded || decoded.messageSeq <= 0) return { error: { message: 'msg not exists' } }
+                const peer =
+                    decoded.type === 'group'
+                        ? { chatType: NT_CHAT_TYPE.Group, peerUid: String(decoded.groupId) }
+                        : { chatType: NT_CHAT_TYPE.C2C, peerUid: await ctx.ntUserApi.getUidByUin(decoded.peerId) }
+                const { msgList } = await ctx.ntMsgApi.getSingleMsg(peer, decoded.messageSeq)
+                const ntMsg = msgList?.[0]
+                if (!ntMsg) return { error: { message: 'msg not exists' } }
+                const oicqElems = await ntElementsToOicqSegments(ntMsg, segmentDeps)
+                return {
+                    data: {
+                        message_id: messageId,
+                        user_id: Number(ntMsg.senderUin),
+                        sender: {
+                            user_id: Number(ntMsg.senderUin),
+                            nickname: ntMsg.sendNickName || String(ntMsg.senderUin),
+                            card: ntMsg.sendMemberName || '',
+                        },
+                        message: oicqElems,
+                        time: Number(ntMsg.msgTime),
+                    },
+                }
+            } catch (err) {
+                return { error: { message: err instanceof Error ? err.message : String(err) } }
+            }
+        },
+        async getRoom(roomId: number) {
+            return await storage?.getRoom(roomId)
+        },
+        async getGroups(resolve: (list: any[]) => void) {
+            return adapterImpl.getGroupList(resolve)
+        },
+        async getFriend(targetUin: number, resolve: (info: any) => void) {
+            try {
+                const f = await ctx.ntFriendApi.getFriendByUin(targetUin, false)
+                if (f) {
+                    return resolve({
+                        user_id: Number(f.uin),
+                        nickname: f.nick || String(targetUin),
+                        remark: f.remark || '',
+                        sex: mapSex(f.sex),
+                        class_id: Number(f.categoryId || 0),
+                    })
+                }
+                const u = await ctx.ntUserApi.getUserByUin(targetUin)
+                resolve(
+                    u
+                        ? {
+                              user_id: Number(u.uin || targetUin),
+                              nickname: u.nick || String(targetUin),
+                              remark: '',
+                              sex: mapSex(u.sex),
+                              class_id: 0,
+                          }
+                        : null,
+                )
+            } catch {
+                resolve(null)
+            }
+        },
+        async getFriendsFallback(cb: (list: any[]) => void) {
+            return adapterImpl.getFriendsList(cb)
+        },
+        async getUnreadCount(priority: any, resolve: (count: number) => void) {
+            resolve((await storage?.getUnreadCount(priority)) || 0)
+        },
+        async getFirstUnreadRoom(priority: any, resolve: (room: Room | null) => void) {
+            resolve((await storage?.getFirstUnreadRoom(priority)) || null)
+        },
+        async addChatGroup(chatGroup: any) {
+            if (!storage) return
+            await storage.addChatGroup(chatGroup)
+            await clients.refreshChatGroups(storage)
+        },
+        async updateChatGroup(name: string, chatGroup: any) {
+            if (!storage) return
+            await storage.updateChatGroup(name, chatGroup)
+            await clients.refreshChatGroups(storage)
+        },
+        async removeChatGroup(name: string) {
+            if (!storage) return
+            await storage.removeChatGroup(name)
+            await clients.refreshChatGroups(storage)
+        },
+        async setRoomPriority(roomId: number, priority: 1 | 2 | 3 | 4 | 5) {
+            if (!storage) return
+            const room = await storage.getRoom(roomId)
+            const notifyMode = priorityToNotifyMode(priority, room?.notifyMode)
+            await clients.updateRoomSettings(storage, roomId, { priority, notifyMode })
+        },
+        async setRoomAutoDownload(roomId: number, autoDownload: boolean) {
+            await storage?.updateRoom(roomId, { autoDownload })
+        },
+        async setRoomAutoDownloadPath(roomId: number, downloadPath: string) {
+            await storage?.updateRoom(roomId, { downloadPath })
+        },
+        async pinRoom(roomId: number, pin: boolean) {
+            if (!storage) return
+            await clients.updateRoomSettings(storage, roomId, { index: pin ? 1 : 0 })
+        },
+        async ignoreChat(data: IgnoreChatInfo) {
+            await storage?.addIgnoredChat(data)
+            await adapterImpl.removeChat(data.id)
+        },
+        async removeMessages(roomId: number, messageIds: (string | number)[]) {
+            if (!storage) return { ok: false, deletedIds: [] }
+            return removeMessagesFromStorage(storage, roomId, messageIds)
+        },
+        async hideMessage(roomId: number, messageId: string) {
+            await storage?.updateMessage(roomId, messageId, { hide: true, reveal: false })
+        },
+        async revealMessage(roomId: number, messageId: string | number) {
+            await storage?.updateMessage(roomId, messageId, { hide: false, reveal: true })
+        },
+        async markMessageUnread(roomId: number, messageId: string, callback: (unreadCount: number) => void) {
+            try {
+                const room = await storage?.getRoom(roomId)
+                if (!room || !storage) return callback(0)
+                const unreadCount = await storage.countUnreadMessagesFrom(roomId, messageId)
+                await storage.updateRoom(roomId, { unreadCount })
+                clients.updateRoom({ ...room, unreadCount })
+                callback(unreadCount)
+            } catch {
+                callback(0)
+            }
+        },
+        async renewMessageURL(_roomId: number, messageId: string | number, url: string) {
+            clients.renewMessageURL(messageId, url)
+        },
+        async sendGroupPoke(gin: number, targetUin: number) {
+            if (gin === targetUin) {
+                await ctx.ntFriendApi.sendFriendNudge(targetUin, targetUin === uin)
+            } else {
+                await ctx.ntGroupApi.sendGroupNudge(gin, targetUin)
+            }
+        },
+        async getNTPicURLbyFileid(fileId: string, appid: string, resolve: (url: string) => void) {
+            try {
+                const isGroup = String(appid) === '1407'
+                const url = await ctx.ntFileApi.getImageUrl('', '', {
+                    fileUuid: fileId,
+                    isGroup,
+                    peerUid: '',
+                })
+                resolve(url || '')
+                return url || ''
+            } catch {
+                resolve('')
+                return ''
+            }
+        },
+        async validateMessageSearchIndex() {
+            return await storage?.validateMessageSearchIndex?.()
+        },
+        async migrateLegacyAtMessages() {
+            return await storage?.migrateLegacyAtMessages?.()
+        },
+        async makeForward() {
+            clients.messageError('当前版本 LLBot 插件暂未实现创建合并转发')
+        },
+
+        async getGroupList(resolve: (list: any[]) => void) {
+            try {
+                const groups = await ctx.ntGroupApi.getGroups(false)
+                groupListCache = { groups: groups || [], timestamp: Date.now() }
+                resolve((groups || []).map(mapNtGroup))
+            } catch (err) {
+                logger.error?.('[llbot-nt] getGroupList error:', err)
+                resolve([])
+            }
+        },
+
+        getGroup(gin: number, cb: (group: any) => void) {
+            ctx.ntGroupApi
+                .getGroup(gin, false)
+                .then((g: any) => cb(g ? mapNtGroup(g) : null))
+                .catch(() => cb(null))
+        },
+
+        async getGroupMembers(groupId: number, resolve: (members: any[]) => void) {
+            try {
+                resolve(await groupMembersFetcher.getAll(groupId))
+            } catch {
+                resolve([])
+            }
+        },
+
+        async _getGroupMemberInfo(groupId: number, memberUin: number, noCache = false) {
+            const cacheKey = `${groupId}:${memberUin}`
+            const cached = memberInfoCache.get(cacheKey)
+            if (!noCache && cached && Date.now() - cached.timestamp < MEMBER_CACHE_TTL) return cached.info
+            try {
+                const m = await ctx.ntGroupApi.getGroupMemberByUin(groupId, memberUin, noCache)
+                if (!m) return null
+                const mapped = mapNtMember(m, groupId)
+                memberInfoCache.set(cacheKey, { info: mapped, timestamp: Date.now() })
+                return mapped
+            } catch {
+                return null
+            }
+        },
+
+        async getGroupMemberInfo(groupId: number, memberUin: number, resolve: (info: any) => void, noCache = false) {
+            resolve(await adapterImpl._getGroupMemberInfo(groupId, memberUin, noCache))
+        },
+
+        async getFriendsList(resolve: (friends: any[]) => void) {
+            try {
+                const friends = await ctx.ntFriendApi.getFriends(false)
+                resolve(
+                    (friends || []).map((f: any) => ({
+                        user_id: Number(f.uin),
+                        nickname: f.nick || String(f.uin),
+                        remark: f.remark || '',
+                        sex: mapSex(f.sex),
+                        class_id: Number(f.categoryId || 0),
+                    })),
+                )
+            } catch {
+                resolve([])
+            }
+        },
+
+        async getUserProfile(targetUin: number, resolve: (profile: any) => void) {
+            try {
+                const u = await ctx.ntUserApi.getUserByUin(targetUin)
+                if (!u) return resolve(null)
+                const birthday =
+                    u.birthdayYear && u.birthdayMonth && u.birthdayDay
+                        ? `${u.birthdayYear}-${u.birthdayMonth}-${u.birthdayDay}`
+                        : ''
+                resolve({
+                    user_id: Number(u.uin || targetUin),
+                    nickname: u.nick || String(targetUin),
+                    sex: mapSex(u.sex),
+                    age: Number(u.age || 0),
+                    area: [u.country, u.city].filter(Boolean).join(' '),
+                    birthday,
+                    sign: u.longNick || '',
+                    qq_level: Number(u.qqLevel || 0),
+                })
+            } catch {
+                resolve(null)
+            }
+        },
+
+        async sendMessage(params: SendMessageParams) {
+            const {
+                content = '',
+                roomId,
+                files = [],
+                file,
+                replyMessage,
+                at = [],
+                sticker,
+                imageSummary,
+                media = [],
+                b64img,
+            } = params as any
+
+            const peer = await getPeerForRoom(roomId)
+            const isGroup = peer.chatType === NT_CHAT_TYPE.Group
+            const sendElements: any[] = []
+            const cleanupFiles: string[] = []
+            const topLevelSummary = normalizeNtImageSummary(imageSummary)
+
+            try {
+                if (replyMessage?._id) {
+                    const decoded = decodeMessageId(String(replyMessage._id))
+                    if (decoded && decoded.messageSeq > 0) {
+                        const cached = ctx.store.getMsgBySeq(peer.peerUid, decoded.messageSeq)
+                        let srcMsg = cached
+                        if (!srcMsg) {
+                            const { msgList } = await ctx.ntMsgApi
+                                .getSingleMsg(peer, decoded.messageSeq)
+                                .catch(() => ({ msgList: [] }))
+                            srcMsg = msgList?.[0]
+                        }
+                        if (srcMsg) {
+                            sendElements.push(
+                                builders.reply(
+                                    Number(srcMsg.msgSeq),
+                                    Number(srcMsg.senderUin),
+                                    srcMsg.senderUid,
+                                    Number(srcMsg.msgTime),
+                                    Number(srcMsg.clientSeq || 0),
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                // 单文件（含原生视频 / 分片上传文件）
+                if (file) {
+                    let acquired: { filePath: string; fileName: string; size: number } | null = null
+                    let localPath = ''
+                    if (isValidUploadHash(file.hash)) {
+                        acquired = await acquireUploadedFile(file.hash)
+                        localPath = acquired.filePath
+                    } else if (typeof file.path === 'string' && fs.existsSync(file.path)) {
+                        localPath = file.path
+                    }
+                    if (!localPath) throw new Error('上传文件已失效或不存在')
+                    try {
+                        const fileName = file.name || acquired?.fileName || path.basename(localPath)
+                        const isVideo = Boolean(
+                            file.asVideo && typeof file.type === 'string' && file.type.startsWith('video/'),
+                        )
+                        if (isVideo) {
+                            const { element, cleanupFiles: videoTmp } = await createVideoSendElement(localPath, {
+                                width: file.width,
+                                height: file.height,
+                                duration: file.duration,
+                            })
+                            cleanupFiles.push(...videoTmp)
+                            await ctx.app.sendMessage(ctx, peer, [element], videoTmp)
+                        } else if (isGroup) {
+                            const res = await ctx.ntFileApi.uploadGroupFile(Number(-roomId), localPath, fileName, '/')
+                            if (!res?.fileId) throw new Error('群文件上传失败')
+                            await ctx.ntMsgApi.sendGroupFileMessage(Number(-roomId), res.fileId, res.busId || 102)
+                        } else {
+                            const info = await ctx.ntFileApi.uploadPrivateFile(
+                                peer.chatType,
+                                peer.peerUid,
+                                localPath,
+                                fileName,
+                            )
+                            await ctx.ntMsgApi.sendPrivateFileMessage({
+                                chatType: peer.chatType,
+                                peerUid: peer.peerUid,
+                                fileId: info.fileId,
+                                fileName,
+                                fileSize: info.fileSize || acquired?.size || 0,
+                            })
+                        }
+                    } finally {
+                        if (acquired) releaseUploadedFile(file.hash)
+                    }
+                    return
+                }
+
+                // 处理语音 / 图片附件
+                const tmpPicDir = path.join(os.tmpdir(), 'hikaria-llbot-pic')
+                const pushImageBuf = async (buf: Buffer, subType: number, summary?: string) => {
+                    await fs.promises.mkdir(tmpPicDir, { recursive: true })
+                    const ext = inferImageExtension(buf)
+                    const filePath = path.join(tmpPicDir, `pic-${crypto.randomUUID()}${ext}`)
+                    await fs.promises.writeFile(filePath, buf)
+                    cleanupFiles.push(filePath)
+                    if (options.createPicElement) {
+                        sendElements.push(await options.createPicElement(filePath, subType, summary || ''))
+                    } else {
+                        const dims = parseImageDimensions(buf)
+                        sendElements.push(builders.pic(filePath, subType, summary || '', dims.width, dims.height))
+                    }
+                }
+
+                if (b64img) {
+                    const buf = decodeBase64Data(b64img)
+                    await pushImageBuf(buf, sticker ? 1 : 0, topLevelSummary)
+                }
+
+                for (const item of media) {
+                    if (!item?.b64) continue
+                    const buf = decodeBase64Data(item.b64)
+                    if (typeof item.type === 'string' && item.type.startsWith('audio/')) {
+                        const { filePath, duration } = await encodeAudioToTempSilk(buf)
+                        cleanupFiles.push(filePath)
+                        const stat = await fs.promises.stat(filePath)
+                        if (options.createPttElement) {
+                            sendElements.push(await options.createPttElement(filePath))
+                        } else {
+                            sendElements.push(builders.ptt(filePath, duration, path.basename(filePath), stat.size))
+                        }
+                    } else {
+                        const summary = normalizeNtImageSummary(item.summary) || topLevelSummary
+                        await pushImageBuf(buf, sticker || item.sticker ? 1 : 0, summary)
+                    }
+                }
+
+                for (const f of files) {
+                    if (!f?.blob) continue
+                    const buf = Buffer.isBuffer(f.blob) ? f.blob : Buffer.from(f.blob)
+                    if (typeof f.type === 'string' && f.type.startsWith('audio/')) {
+                        const { filePath, duration } = await encodeAudioToTempSilk(buf)
+                        cleanupFiles.push(filePath)
+                        const stat = await fs.promises.stat(filePath)
+                        sendElements.push(builders.ptt(filePath, duration, path.basename(filePath), stat.size))
+                    } else if (typeof f.type === 'string' && f.type.startsWith('image/')) {
+                        await pushImageBuf(buf, sticker ? 1 : 0, topLevelSummary)
+                    }
+                }
+
+                // 文本与 @ 解析
+                if (typeof content === 'string' && content.length > 0) {
+                    const qlottieMatch = content.match(/^\[QLottie:\s*([^\],]+),\s*(\d+)\]$/i)
+                    if (qlottieMatch && sendElements.length === 0) {
+                        sendElements.push(builders.face(Number(qlottieMatch[2]), 3))
+                    } else if (isGroup && Array.isArray(at) && at.length > 0) {
+                        let cursor = 0
+                        for (const token of at) {
+                            const rawText = typeof token?.text === 'string' ? token.text : ''
+                            const idx = rawText ? content.indexOf(rawText, cursor) : -1
+                            if (idx > cursor) {
+                                sendElements.push(builders.text(content.slice(cursor, idx)))
+                            }
+                            if (token.id === 'all' || token.qq === 'all') {
+                                sendElements.push(builders.at(0, NT_AT_TYPE.All, '@全体成员'))
+                            } else {
+                                const targetUin = Number(token.id ?? token.qq)
+                                const displayName = resolveMentionTokenName(rawText, targetUin) || String(targetUin)
+                                sendElements.push(builders.at(targetUin, NT_AT_TYPE.One, `@${displayName}`))
+                            }
+                            cursor = idx >= 0 ? idx + rawText.length : cursor
+                        }
+                        if (cursor < content.length) {
+                            sendElements.push(builders.text(content.slice(cursor)))
+                        }
+                    } else {
+                        sendElements.push(builders.text(content))
+                    }
+                }
+
+                if (sendElements.length === 0) {
+                    throw new Error('消息内容为空')
+                }
+
+                await ctx.app.sendMessage(ctx, peer, sendElements, cleanupFiles)
+            } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err)
+                clients.sendMessageFailed?.({
+                    roomId,
+                    error: msg,
+                })
+                clients.notifyError({ title: 'Failed to send', message: msg })
+                if (content) clients.addMessageText(content)
+                for (const p of cleanupFiles) {
+                    await fs.promises.rm(p, { force: true }).catch(() => {})
+                }
+            } finally {
+                clients.closeLoading()
+            }
+        },
+
+        async deleteMessage(roomId: number, messageId: string) {
+            const decoded = decodeMessageId(messageId)
+            if (!decoded) return
+            const peer = await getPeerForRoom(roomId)
+            selfRecallTracker.mark(roomId, messageId)
+            if (roomId < 0) {
+                await ctx.ntMsgApi.recallMsg(peer, decoded.messageSeq)
+            } else {
+                let msg = ctx.store.getMsgBySeq(peer.peerUid, decoded.messageSeq)
+                if (!msg) {
+                    const { msgList } = await ctx.ntMsgApi.getSingleMsg(peer, decoded.messageSeq)
+                    msg = msgList?.[0]
+                }
+                if (!msg) return
+                await ctx.ntMsgApi.recallMsg(peer, msg.msgSeq, msg.clientSeq, msg.msgRandom, msg.msgTime)
+            }
+            if (storage) {
+                await handleSelfRecalledMessage(storage, roomId, messageId, selfRecallTracker, {
+                    fallbackSenderId: uin,
+                })
+            }
+        },
+
+        async renewMessage(roomId: number, messageId: string, message: Message) {
+            if (!storage) return
+            const decoded = decodeMessageId(messageId)
+            if (!decoded) return
+            const peer = await getPeerForRoom(roomId)
+            const { msgList } = await ctx.ntMsgApi.getSingleMsg(peer, decoded.messageSeq)
+            const ntMsg = msgList?.[0]
+            if (!ntMsg) return
+            const { message: refreshed } = await convertNtMessageToIca(ntMsg, roomId, true)
+            refreshed._id = messageId
+            refreshed.emoji_reactions = message.emoji_reactions
+            await storage.replaceMessage(roomId, messageId, refreshed)
+            clients.renewMessage(roomId, messageId, refreshed)
+        },
+
+        async getMsgNewURL(id: string, resolve: (url: string) => void) {
+            try {
+                const decoded = decodeMessageId(id)
+                if (!decoded) return resolve('')
+                const peer =
+                    decoded.type === 'group'
+                        ? { chatType: NT_CHAT_TYPE.Group, peerUid: String(decoded.groupId) }
+                        : { chatType: NT_CHAT_TYPE.C2C, peerUid: await ctx.ntUserApi.getUidByUin(decoded.peerId) }
+                const { msgList } = await ctx.ntMsgApi.getSingleMsg(peer, decoded.messageSeq)
+                const ntMsg = msgList?.[0]
+                if (!ntMsg) return resolve('')
+                const pic = ntMsg.elements?.find((e: any) => e.elementType === NT_ELEMENT_TYPE.Pic)?.picElement
+                if (pic) {
+                    return resolve(await segmentDeps.getImageUrl(pic, ntMsg))
+                }
+                const video = ntMsg.elements?.find((e: any) => e.elementType === NT_ELEMENT_TYPE.Video)?.videoElement
+                if (video) {
+                    return resolve(await segmentDeps.getVideoUrl(video, ntMsg))
+                }
+                resolve('')
+            } catch {
+                resolve('')
+            }
+        },
+
+        async reportRead(messageId: string) {
+            try {
+                const decoded = decodeMessageId(messageId)
+                if (!decoded || decoded.messageSeq <= 0) return
+                const roomId = decoded.type === 'group' ? -decoded.groupId : decoded.peerId
+                const peer = await getPeerForRoom(roomId)
+                await ctx.ntMsgApi.setMsgRead(peer, decoded.messageSeq)
+            } catch {}
+        },
+
+        // === 表情回应（含查询成员） ===
+        async setMessageReaction(request: MessageReactionRequest): Promise<void> {
+            const roomId = Number(request.roomId)
+            if (roomId >= 0) throw new Error('仅支持对群消息添加表情回应')
+            const decoded = decodeMessageId(String(request.messageId))
+            if (!decoded || decoded.messageSeq <= 0) throw new Error('无效的群消息 ID')
+            const res = await ctx.ntMsgApi.setGroupMsgReaction(
+                -roomId,
+                decoded.messageSeq,
+                String(request.id),
+                Boolean(request.set),
+                request.type,
+            )
+            if (res && res.errorCode && res.errorCode !== 0) {
+                throw new Error(res.errorMsg || `表情回应失败 (${res.errorCode})`)
+            }
+        },
+
+        async getMessageReactionUsers(request: MessageReactionUsersRequest): Promise<MessageReactionUsersResponse> {
+            const roomId = Number(request.roomId)
+            if (roomId >= 0) {
+                return {
+                    users: [],
+                    totalCount: 0,
+                    isComplete: true,
+                    source: 'server',
+                    error: '仅支持查询群消息的表情回应成员',
+                }
+            }
+            const decoded = decodeMessageId(String(request.messageId))
+            if (!decoded || decoded.messageSeq <= 0) {
+                return {
+                    users: [],
+                    totalCount: 0,
+                    isComplete: false,
+                    source: 'cache',
+                    error: '无效的群消息 ID',
+                }
+            }
+            const groupId = -roomId
+            const peer = { chatType: NT_CHAT_TYPE.Group, peerUid: String(groupId) }
+            const collected: Array<{
+                userId: number
+                nickname: string
+                card?: string
+                role?: string
+                title?: string
+                isSelf?: boolean
+            }> = []
+            const seen = new Set<number>()
+            let cookie = ''
+            let isLastPage = false
+
+            try {
+                for (let page = 0; page < 10; page++) {
+                    const res = await ctx.ntMsgApi.getMsgReactionList(
+                        peer,
+                        decoded.messageSeq,
+                        String(request.id),
+                        50,
+                        cookie,
+                    )
+                    for (const u of res?.users || []) {
+                        const memberUin = Number(u.uin)
+                        if (!Number.isFinite(memberUin) || memberUin <= 0 || seen.has(memberUin)) continue
+                        seen.add(memberUin)
+                        const memberInfo = await adapterImpl._getGroupMemberInfo(groupId, memberUin, false)
+                        collected.push({
+                            userId: memberUin,
+                            nickname: memberInfo?.nickname || u.nick || String(memberUin),
+                            card: memberInfo?.card || '',
+                            role: memberInfo?.role,
+                            title: memberInfo?.title,
+                            isSelf: memberUin === uin,
+                        })
+                    }
+                    cookie = res?.cookie || ''
+                    isLastPage = Boolean(res?.isLastPage) || !cookie
+                    if (isLastPage) break
+                }
+
+                // 同步本地缓存的 user_ids
+                if (storage && collected.length > 0) {
+                    const existing = await storage.getMessage(roomId, String(request.messageId))
+                    if (existing) {
+                        const nextList: MessageReaction[] = Array.isArray(existing.emoji_reactions)
+                            ? [...existing.emoji_reactions]
+                            : []
+                        const idx = nextList.findIndex(
+                            (r) => String(r.id) === String(request.id) && Number(r.type) === Number(request.type),
+                        )
+                        const userIds = normalizeReactionUserIds(collected.map((u) => u.userId))
+                        if (idx >= 0) {
+                            nextList[idx] = {
+                                ...nextList[idx],
+                                count: Math.max(nextList[idx].count, userIds.length),
+                                user_ids: userIds,
+                                is_clicked: userIds.includes(uin) || Boolean(nextList[idx].is_clicked),
+                            }
+                            await storage.updateMessage(roomId, String(existing._id), { emoji_reactions: nextList })
+                            clients.renewMessage(roomId, String(existing._id), {
+                                ...existing,
+                                emoji_reactions: nextList,
+                            })
+                        }
+                    }
+                }
+
+                return {
+                    users: collected,
+                    totalCount: collected.length,
+                    isComplete: isLastPage,
+                    source: isLastPage ? 'server' : 'partial',
+                }
+            } catch (err) {
+                return {
+                    users: [],
+                    totalCount: 0,
+                    isComplete: false,
+                    source: 'cache',
+                    error: err instanceof Error ? err.message : String(err),
+                }
+            }
+        },
+
+        // === 免打扰同步与写入 ===
+        async syncNotificationSettings() {
+            if (!storage) {
+                return { ok: false, syncedGroups: 0, syncedFriends: 0, syncedTotal: 0, error: '存储未初始化' }
+            }
+            try {
+                const groups = await ctx.ntGroupApi.getGroups(true)
+                const rooms = await storage.getAllRooms()
+                const roomMap = new Map<number, Room>(rooms.map((r) => [r.roomId, r]))
+                let syncedGroups = 0
+                for (const g of groups || []) {
+                    const groupId = Number(g.groupCode)
+                    const mode = groupMsgMaskToNotifyMode(g.msgMask)
+                    groupMaskCache.set(groupId, { mode, timestamp: Date.now() })
+                    const room = roomMap.get(-groupId)
+                    if (room && room.notifyMode !== mode) {
+                        const priority = notifyModeToPriority(mode, true)
+                        await storage.updateRoom(-groupId, { notifyMode: mode, priority })
+                        clients.updateRoom({ ...room, notifyMode: mode, priority })
+                        syncedGroups++
+                    }
+                }
+                return {
+                    ok: true,
+                    syncedGroups,
+                    syncedFriends: 0,
+                    syncedTotal: syncedGroups,
+                }
+            } catch (err) {
+                return {
+                    ok: false,
+                    syncedGroups: 0,
+                    syncedFriends: 0,
+                    syncedTotal: 0,
+                    error: err instanceof Error ? err.message : String(err),
+                }
+            }
+        },
+
+        async setRoomNotifyMode(roomId: number, mode: RoomNotifyMode) {
+            if (!storage) return
+            const isGroup = roomId < 0
+            const normalized = normalizeNotifyMode(mode, isGroup)
+            if (normalized === undefined) return
+            const priority = notifyModeToPriority(normalized, isGroup)
+            await storage.updateRoom(roomId, { notifyMode: normalized, priority })
+            const room = await storage.getRoom(roomId)
+            if (room) clients.updateRoom({ ...room, notifyMode: normalized, priority })
+            if (isGroup) {
+                const mask = notifyModeToGroupMsgMask(normalized)
+                await ctx.ntGroupApi.setGroupMsgMask(-roomId, mask).catch((err: unknown) => {
+                    logger.warn?.('[llbot-nt] setGroupMsgMask failed:', err)
+                })
+                groupMaskCache.set(-roomId, { mode: normalized, timestamp: Date.now() })
+            }
+        },
+
+        // === 历史记录（单房 + 7 天批量带 getLatestMsgSeq 快速跳过） ===
+        stopFetchingHistory(roomId?: number) {
+            if (roomId !== undefined) {
+                const entry = activeRoomFetches.get(roomId)
+                if (entry) entry.stopRequested = true
+                return
+            }
+            for (const entry of activeRoomFetches.values()) {
+                entry.stopRequested = true
+            }
+        },
+
+        stopHistorySync() {
+            historySyncStopRequested = true
+        },
+
+        async fetchHistory(
+            messageId: string,
+            roomId: number,
+            currentLoadedMessagesCount = 0,
+            ack?: (res: FetchRoomHistoryResult) => void,
+        ): Promise<FetchRoomHistoryResult> {
+            const existing = activeRoomFetches.get(roomId)
+            if (existing) {
+                const res = await existing.promise
+                ack?.(res)
+                return res
+            }
+
+            const state = { stopRequested: false, promise: null as unknown as Promise<FetchRoomHistoryResult> }
+            const run = async (): Promise<FetchRoomHistoryResult> => {
+                if (!storage) {
+                    return {
+                        ok: false,
+                        roomId,
+                        fetchedCount: 0,
+                        scannedCount: 0,
+                        pages: 0,
+                        stopped: false,
+                        error: '存储未初始化',
+                    }
+                }
+                const room = await storage.getRoom(roomId)
+                const roomName = room?.roomName || String(Math.abs(roomId))
+                const peer = await getPeerForRoom(roomId)
+                const minDate = config.fetchHistoryMinDate ? new Date(config.fetchHistoryMinDate).getTime() : null
+
+                let startSeq = 0
+                if (messageId) {
+                    const decoded = decodeMessageId(messageId)
+                    if (decoded && decoded.messageSeq > 0) startSeq = decoded.messageSeq - 1
+                }
+                if (startSeq <= 0) {
+                    startSeq = await ctx.ntMsgApi.getLatestMsgSeq(peer)
+                }
+
+                let fetchedCount = 0
+                let scannedCount = 0
+                let pages = 0
+                let fetchError: string | undefined
+
+                while (startSeq > 0 && !state.stopRequested) {
+                    try {
+                        const batchSize = Math.min(30, startSeq)
+                        const res = await ctx.ntMsgApi.getMsgsBySeqAndCount(peer, startSeq, batchSize, true)
+                        const msgList: NtMessageLike[] = res?.msgList || []
+                        pages++
+                        if (msgList.length === 0) break
+
+                        const batchMessages: Message[] = []
+                        let reachedMinDate = false
+                        let minSeqInBatch = startSeq
+
+                        for (const raw of msgList) {
+                            const seq = Number(raw.msgSeq)
+                            if (seq < minSeqInBatch) minSeqInBatch = seq
+                            if (minDate && Number(raw.msgTime) * 1000 < minDate) {
+                                reachedMinDate = true
+                                continue
+                            }
+                            const { message } = await convertNtMessageToIca(raw, roomId, true)
+                            batchMessages.push(message)
+                        }
+
+                        scannedCount += batchMessages.length
+                        if (batchMessages.length > 0) {
+                            const firstId = String(batchMessages[0]._id)
+                            const exists = await storage.getMessage(roomId, firstId)
+                            await storage.addMessages(roomId, batchMessages)
+                            fetchedCount += batchMessages.length
+                            if (exists || reachedMinDate) break
+                        }
+                        clients.roomHistoryProgress({
+                            roomId,
+                            roomName,
+                            active: true,
+                            phase: 'fetching',
+                            fetchedCount,
+                            scannedCount,
+                            pages,
+                        })
+                        startSeq = minSeqInBatch - 1
+                    } catch (err) {
+                        fetchError = err instanceof Error ? err.message : String(err)
+                        break
+                    }
+                }
+
+                const refreshed =
+                    (await storage.fetchMessages(roomId, {}, (Number(currentLoadedMessagesCount) || 0) + 20)) || []
+                clients.setMessages(roomId, refreshed)
+                const phase = state.stopRequested ? 'stopped' : fetchError ? 'error' : 'done'
+                clients.roomHistoryProgress({
+                    roomId,
+                    roomName,
+                    active: false,
+                    phase,
+                    fetchedCount,
+                    scannedCount,
+                    pages,
+                    error: fetchError,
+                })
+                return {
+                    ok: !fetchError,
+                    roomId,
+                    fetchedCount,
+                    scannedCount,
+                    pages,
+                    stopped: state.stopRequested,
+                    error: fetchError,
+                }
+            }
+
+            state.promise = run().finally(() => {
+                activeRoomFetches.delete(roomId)
+            })
+            activeRoomFetches.set(roomId, state)
+            const res = await state.promise
+            ack?.(res)
+            return res
+        },
+
+        async fetch7DaysHistory(options?: Fetch7DaysHistoryOptions, ack?: (res: any) => void) {
+            if (historySyncRunning || !storage) {
+                const res = {
+                    ok: false,
+                    totalRooms: 0,
+                    updatedRooms: 0,
+                    syncedMessages: 0,
+                    error: historySyncRunning ? '已有历史同步任务正在运行' : '存储未初始化',
+                }
+                ack?.(res)
+                return res
+            }
+            historySyncRunning = true
+            historySyncStopRequested = false
+            const reason = options?.reason || 'manual'
+            try {
+                const rooms = await storage.getAllRooms()
+                const totalRooms = rooms.length
+                let completedRooms = 0
+                let updatedRooms = 0
+                let syncedMessages = 0
+                for (const room of rooms) {
+                    if (historySyncStopRequested) break
+                    try {
+                        const peer = await getPeerForRoom(room.roomId)
+                        const latestSeq = await ctx.ntMsgApi.getLatestMsgSeq(peer)
+                        const latestLocal = await storage.fetchMessages(room.roomId, {}, 1)
+                        const localSeq = latestLocal?.[0]?._id
+                            ? decodeMessageId(String(latestLocal[0]._id))?.messageSeq || 0
+                            : 0
+                        if (latestSeq > 0 && latestSeq > localSeq) {
+                            const r = await adapterImpl.fetchHistory('', room.roomId, 0)
+                            if (r?.fetchedCount > 0) {
+                                updatedRooms++
+                                syncedMessages += r.fetchedCount
+                            }
+                        }
+                    } catch {}
+                    completedRooms++
+                    clients.historySyncProgress?.({
+                        active: !historySyncStopRequested && completedRooms < totalRooms,
+                        phase: historySyncStopRequested ? 'stopped' : completedRooms >= totalRooms ? 'done' : 'syncing',
+                        reason,
+                        completedRooms,
+                        totalRooms,
+                        syncedMessages,
+                        updatedRooms,
+                        currentRoomId: room.roomId,
+                        currentRoomName: room.roomName || String(room.roomId),
+                    })
+                }
+                const res = {
+                    ok: true,
+                    totalRooms,
+                    updatedRooms,
+                    syncedMessages,
+                    stopped: historySyncStopRequested,
+                }
+                ack?.(res)
+                return res
+            } finally {
+                historySyncRunning = false
+            }
+        },
+
+        // === 完整群文件系统 ===
+        acquireGfs(gid: number) {
+            const toStat = (f: any, isDir = false) => ({
+                fid: isDir ? f.folderId : f.fileId,
+                name: isDir ? f.folderName : f.fileName,
+                size: isDir ? 0 : Number(f.fileSize || 0),
+                is_dir: isDir,
+                create_time: Number(f.createTime || f.uploadTime || 0),
+                modify_time: Number(f.modifyTime || f.uploadTime || 0),
+                download_times: Number(f.downloadTimes || 0),
+                user_id: Number(f.uploaderUin || 0),
+                busid: Number(f.busId || 102),
+                pid: f.parentFolderId || '/',
+            })
+            return {
+                gid,
+                async ls(pid = '/', start = 0, limit = 100) {
+                    const res = await ctx.ntGroupApi.getGroupFileList(gid, pid || '/', start, limit)
+                    const folders = (res?.folderList || []).map((f: any) => toStat(f, true))
+                    const files = (res?.fileList || []).map((f: any) => toStat(f, false))
+                    return [...folders, ...files]
+                },
+                async dir(pid = '/', start = 0, limit = 100) {
+                    return this.ls(pid, start, limit)
+                },
+                async stat(fid: string) {
+                    const res = await ctx.ntFileApi.getFileUrl(fid, true, '')
+                    return { fid, url: res?.url || '' }
+                },
+                async mkdir(name: string) {
+                    return await ctx.ntGroupApi.createGroupFolder(gid, name)
+                },
+                async rm(fid: string) {
+                    if (fid.startsWith('/')) {
+                        return await ctx.ntGroupApi.deleteGroupFolder(gid, fid)
+                    }
+                    return await ctx.ntGroupApi.deleteGroupFile(gid, fid, 102)
+                },
+                async mv(fid: string, pid: string) {
+                    return await ctx.ntGroupApi.moveGroupFile(gid, fid, '/', pid || '/')
+                },
+                async rename(fid: string, name: string) {
+                    if (fid.startsWith('/')) {
+                        return await ctx.ntGroupApi.renameGroupFolder(gid, fid, name)
+                    }
+                    return await ctx.ntGroupApi.renameGroupFile(gid, fid, '/', name)
+                },
+                async upload(filePath: string, pid = '/', name?: string) {
+                    return await ctx.ntFileApi.uploadGroupFile(
+                        gid,
+                        filePath,
+                        name || path.basename(filePath),
+                        pid || '/',
+                    )
+                },
+                async download(fid: string) {
+                    const res = await ctx.ntFileApi.getFileUrl(fid, true, '')
+                    return { url: res?.url || '' }
+                },
+            }
+        },
+
+        async getPrivateFileUrl(fileId: string, cb: (url: string) => void) {
+            try {
+                // 兼容 user_id|file_id|file_hash 格式
+                const parts = String(fileId).split('|')
+                const hasUserPrefix = parts.length >= 2 && /^\d+$/.test(parts[0])
+                const peerUin = hasUserPrefix ? Number(parts[0]) : 0
+                const realFileId = hasUserPrefix ? parts[1] : parts[0]
+                const receiverUid = peerUin > 0 ? (await ctx.ntUserApi.getUidByUin(peerUin)) || selfUid : selfUid
+                const res = await ctx.ntFileApi.getFileUrl(realFileId, false, receiverUid)
+                cb(res?.url || '')
+            } catch {
+                cb('')
+            }
+        },
+
+        async getGroupFileMeta(gin: number, fid: string, resolve: (meta: { url: string }) => void) {
+            try {
+                const res = await ctx.ntFileApi.getFileUrl(fid, true, '')
+                resolve({ url: res?.url || '' })
+            } catch {
+                resolve({ url: '' })
+            }
+        },
+
+        // === 群管理 / 打卡 / 精华 / 荣誉 ===
+        async setGroupNick(
+            gin: number,
+            uinTarget: number,
+            card: string,
+            resolve?: (res: GroupManagementResult) => void,
+        ) {
+            try {
+                const uid = await ctx.ntUserApi.getUidByUin(uinTarget, gin)
+                if (!uid) throw new Error('无法获取成员 UID')
+                await ctx.ntGroupApi.setGroupMemberCard(gin, uid, card)
+                memberInfoCache.delete(`${gin}:${uinTarget}`)
+                resolve?.({ ok: true })
+            } catch (err) {
+                resolve?.({ ok: false, error: err instanceof Error ? err.message : String(err) })
+            }
+        },
+
+        async setGroupCard(gin: number, uinTarget: number, card: string): Promise<GroupManagementResult> {
+            return await new Promise((resolve) => adapterImpl.setGroupNick(gin, uinTarget, card, resolve))
+        },
+
+        async setGroupAdmin(gin: number, uinTarget: number, isSet: boolean): Promise<GroupManagementResult> {
+            try {
+                const uid = await ctx.ntUserApi.getUidByUin(uinTarget, gin)
+                if (!uid) throw new Error('无法获取成员 UID')
+                await ctx.ntGroupApi.setGroupMemberAdmin(gin, uid, Boolean(isSet))
+                memberInfoCache.delete(`${gin}:${uinTarget}`)
+                return { ok: true }
+            } catch (err) {
+                return { ok: false, error: err instanceof Error ? err.message : String(err) }
+            }
+        },
+
+        async setGroupSpecialTitle(gin: number, uinTarget: number, title: string): Promise<GroupManagementResult> {
+            try {
+                const uid = await ctx.ntUserApi.getUidByUin(uinTarget, gin)
+                if (!uid) throw new Error('无法获取成员 UID')
+                await ctx.ntGroupApi.setGroupMemberSpecialTitle(gin, uid, title)
+                memberInfoCache.delete(`${gin}:${uinTarget}`)
+                return { ok: true }
+            } catch (err) {
+                return { ok: false, error: err instanceof Error ? err.message : String(err) }
+            }
+        },
+
+        async setGroupName(gin: number, name: string, resolve?: (res: GroupManagementResult) => void) {
+            try {
+                await ctx.ntGroupApi.setGroupName(gin, name)
+                groupListCache = null
+                resolve?.({ ok: true })
+            } catch (err) {
+                resolve?.({ ok: false, error: err instanceof Error ? err.message : String(err) })
+            }
+        },
+
+        async setGroupBan(
+            gin: number,
+            uinTarget: number,
+            duration: number,
+            resolve?: (res: GroupManagementResult) => void,
+        ) {
+            try {
+                if (uinTarget === 0) {
+                    await ctx.ntGroupApi.muteGroup(gin, duration > 0)
+                } else {
+                    const uid = await ctx.ntUserApi.getUidByUin(uinTarget, gin)
+                    if (!uid) throw new Error('无法获取成员 UID')
+                    await ctx.ntGroupApi.muteGroupMember(gin, [{ uid, duration }])
+                }
+                resolve?.({ ok: true })
+            } catch (err) {
+                resolve?.({ ok: false, error: err instanceof Error ? err.message : String(err) })
+            }
+        },
+
+        async setGroupKick(
+            gin: number,
+            uinTarget: number,
+            rejectAddRequest = false,
+            resolve?: (res: GroupManagementResult) => void,
+        ) {
+            try {
+                const uid = await ctx.ntUserApi.getUidByUin(uinTarget, gin)
+                if (!uid) throw new Error('无法获取成员 UID')
+                await ctx.ntGroupApi.kickGroupMember(gin, [uid], Boolean(rejectAddRequest))
+                resolve?.({ ok: true })
+            } catch (err) {
+                resolve?.({ ok: false, error: err instanceof Error ? err.message : String(err) })
+            }
+        },
+
+        async setGroupLeave(gin: number, _isDismiss = false, resolve?: (res: GroupManagementResult) => void) {
+            try {
+                await ctx.ntGroupApi.quitGroup(gin)
+                await adapterImpl.removeChat(-gin).catch(() => {})
+                resolve?.({ ok: true })
+            } catch (err) {
+                resolve?.({ ok: false, error: err instanceof Error ? err.message : String(err) })
+            }
+        },
+
+        async setGroupRemark(gin: number, remark: string) {
+            await ctx.ntGroupApi.setGroupRemark(String(gin), remark)
+        },
+
+        async setFriendRemark(targetUin: number, remark: string) {
+            const uid = await ctx.ntUserApi.getUidByUin(targetUin)
+            if (uid) await ctx.ntFriendApi.setFriendRemark(uid, remark)
+        },
+
+        async sendGroupSign(gin: number) {
+            await ctx.ntGroupApi.groupClockIn(gin)
+        },
+
+        async setGroupEssence(
+            gin: number,
+            messageId: string,
+            isSet: boolean,
+            msgSeq?: number,
+            msgRandom?: number,
+        ): Promise<GroupEssenceActionResult> {
+            try {
+                let seq = msgSeq || 0
+                let random = msgRandom || 0
+                if (!seq && messageId) {
+                    const decoded = decodeMessageId(messageId)
+                    seq = decoded?.messageSeq || 0
+                    random = decoded?.random || 0
+                }
+                if (!seq) throw new Error('缺少有效的消息 seq')
+                if (isSet) {
+                    await ctx.ntGroupApi.addGroupEssence(gin, seq, random)
+                } else {
+                    await ctx.ntGroupApi.removeGroupEssence(gin, seq, random)
+                }
+                return { ok: true }
+            } catch (err) {
+                return { ok: false, error: err instanceof Error ? err.message : String(err) }
+            }
+        },
+
+        async getGroupEssenceMessages(gin: number, pageIndex = 0, pageSize = 20): Promise<GroupEssenceListResult> {
+            try {
+                if (typeof ctx.ntWebApi?.getGroupEssenceList !== 'function') {
+                    return { ok: false, items: [], isEnd: true, error: '当前协议不支持群精华查询' }
+                }
+                const res = await ctx.ntWebApi.getGroupEssenceList(gin, pageIndex, pageSize)
+                const list = Array.isArray(res?.data?.msg_list) ? res.data.msg_list : []
+                return {
+                    ok: true,
+                    items: list.map((item: any) => ({
+                        senderId: Number(item.sender_uin || 0),
+                        senderNick: item.sender_nick || '',
+                        operatorId: Number(item.operator_uin || 0),
+                        operatorNick: item.operator_nick || '',
+                        operationTime: Number(item.operator_time || 0),
+                        msgSeq: Number(item.msg_seq || 0),
+                        msgRandom: Number(item.msg_random || 0),
+                        messageId: encodeGroupMessageId(
+                            gin,
+                            Number(item.sender_uin || 0),
+                            Number(item.msg_seq || 0),
+                            0,
+                        ),
+                        content: item.content || [],
+                    })),
+                    isEnd: Boolean(res?.data?.is_end ?? true),
+                }
+            } catch (err) {
+                return { ok: false, items: [], isEnd: true, error: err instanceof Error ? err.message : String(err) }
+            }
+        },
+
+        async getGroupHonorInfo(gin: number, type = 'all') {
+            try {
+                const pSkey = await ctx.ntUserApi.getPSkey(['qun.qq.com']).then((m: any) => m?.['qun.qq.com'] || '')
+                const result: Record<string, any> = { group_id: gin }
+                if (type === 'all' || type === 'talkative') {
+                    result.talkative_list = await ctx.ntWebApi.getGroupHonorTalkative(gin, pSkey)
+                }
+                if (type === 'all' || type === 'performer') {
+                    result.performer_list = await ctx.ntWebApi.getGroupHonorContinuous(gin, 2, pSkey)
+                }
+                if (type === 'all' || type === 'legend') {
+                    result.legend_list = await ctx.ntWebApi.getGroupHonorContinuous(gin, 3, pSkey)
+                }
+                if (type === 'all' || type === 'emotion') {
+                    result.emotion_list = await ctx.ntWebApi.getGroupHonorEmotion(gin, pSkey)
+                }
+                return { ok: true, data: result }
+            } catch (err) {
+                return { ok: false, error: err instanceof Error ? err.message : String(err) }
+            }
+        },
+
+        async getGroupNotice(gin: number, resolve: (notices: any[]) => void) {
+            try {
+                const res = await ctx.ntWebApi?.getGroupBulletinList?.(gin)
+                resolve(res?.feeds || res?.inst || [])
+            } catch {
+                resolve([])
+            }
+        },
+
+        async sendPoke(roomId: number, targetUin: number) {
+            if (roomId < 0) {
+                await ctx.ntGroupApi.sendGroupNudge(-roomId, targetUin)
+            } else {
+                await ctx.ntFriendApi.sendFriendNudge(targetUin, targetUin === uin)
+            }
+        },
+
+        async sendLike(targetUin: number, times = 1) {
+            const uid = await ctx.ntUserApi.getUidByUin(targetUin)
+            if (uid) await ctx.ntUserApi.sendProfileLike(uid, times)
+        },
+
+        // === 好友操作 ===
+        async addFriend() {
+            return { ok: false, error: '当前 LLBot NTQQ 协议暂不支持主动发送好友申请' }
+        },
+
+        async deleteFriend(memberUin: number, block = false) {
+            const cleanUin = Number.isFinite(Number(memberUin)) ? Math.trunc(Number(memberUin)) : 0
+            if (cleanUin <= 0) return { ok: false, error: '无效的好友 QQ 号' }
+            try {
+                const uid = await ctx.ntUserApi.getUidByUin(cleanUin)
+                if (!uid) return { ok: false, error: '无法获取好友 UID' }
+                await ctx.ntFriendApi.deleteFriend(uid, Boolean(block), true)
+                await adapterImpl.removeChat(cleanUin).catch(() => {})
+                return { ok: true }
+            } catch (err) {
+                return { ok: false, error: err instanceof Error ? err.message : String(err) }
+            }
+        },
+
+        async inviteFriend() {
+            return { ok: false, error: '当前 LLBot NTQQ 协议暂不支持主动邀请好友进群' }
+        },
+
+        // === 个人资料与在线状态 ===
+        async getSelfProfile(): Promise<SelfProfileResponse> {
+            try {
+                const u = await ctx.ntUserApi.getUserByUin(uin)
+                return {
+                    ok: true,
+                    profile: {
+                        uin,
+                        nickname: u?.nick || nickname,
+                        signature: u?.longNick || '',
+                    },
+                }
+            } catch (err) {
+                return { ok: false, error: err instanceof Error ? err.message : String(err) }
+            }
+        },
+
+        async setSelfNickname(newNick: string): Promise<SelfProfileActionResult> {
+            const clean = typeof newNick === 'string' ? newNick.trim() : ''
+            if (!clean) return { ok: false, error: '昵称不能为空' }
+            try {
+                await ctx.ntUserApi.modifySelfProfile({ nick: clean })
+                nickname = clean
+                sendOnlineState()
+                return { ok: true }
+            } catch (err) {
+                return { ok: false, error: err instanceof Error ? err.message : String(err) }
+            }
+        },
+
+        async setSelfSignature(signature: string): Promise<SelfProfileActionResult> {
+            try {
+                await ctx.ntUserApi.modifySelfProfile({ longNick: typeof signature === 'string' ? signature : '' })
+                return { ok: true }
+            } catch (err) {
+                return { ok: false, error: err instanceof Error ? err.message : String(err) }
+            }
+        },
+
+        async setSelfAvatar(file: Buffer | string): Promise<SelfProfileActionResult> {
+            let tempPath = ''
+            try {
+                if (Buffer.isBuffer(file)) {
+                    const tmpDir = path.join(os.tmpdir(), 'hikaria-llbot-avatar')
+                    await fs.promises.mkdir(tmpDir, { recursive: true })
+                    tempPath = path.join(tmpDir, `avatar-${crypto.randomUUID()}${inferImageExtension(file)}`)
+                    await fs.promises.writeFile(tempPath, file)
+                    await ctx.ntUserApi.setSelfAvatar(tempPath)
+                } else {
+                    await ctx.ntUserApi.setSelfAvatar(file)
+                }
+                return { ok: true }
+            } catch (err) {
+                return { ok: false, error: err instanceof Error ? err.message : String(err) }
+            } finally {
+                if (tempPath) await fs.promises.rm(tempPath, { force: true }).catch(() => {})
+            }
+        },
+
+        async setOnlineStatus(status: number) {
+            try {
+                await ctx.ntUserApi.setSelfStatus(Number(status), 0, 0)
+            } catch (err) {
+                logger.warn?.('[llbot-nt] setOnlineStatus failed:', err)
+            }
+        },
+
+        // === 系统消息 / 请求处理 ===
+        async getSystemMsg(cb: (map: Record<string, any>) => void) {
+            const ret: Record<string, any> = {}
+            try {
+                const friendReqs = await ctx.ntFriendApi.getFriendRequests(50).catch(() => [])
+                for (const req of friendReqs || []) {
+                    const flag = `llbot_friend:${req.friendUid}:${req.isFiltered ? 1 : 0}`
+                    ret[flag] = {
+                        request_type: 'friend',
+                        sub_type: 'add',
+                        user_id: Number(req.uin || 0),
+                        nickname: String(req.nick || req.uin || ''),
+                        comment: req.extWords || req.comment || '',
+                        source: req.source || '',
+                        flag,
+                    }
+                }
+                for (const doubt of [false, true]) {
+                    const groupRes = await ctx.ntGroupApi
+                        .getGroupNotifications(doubt, 50)
+                        .catch(() => ({ notifications: [] }))
+                    for (const n of groupRes?.notifications || []) {
+                        const flag = `llbot_group:${n.group?.groupCode || n.groupCode}:${n.sequence}:${n.type}:${doubt ? 1 : 0}`
+                        ret[flag] = {
+                            request_type: 'group',
+                            sub_type: n.type === 2 ? 'invite' : 'add',
+                            group_id: Number(n.group?.groupCode || n.groupCode || 0),
+                            group_name: n.group?.groupName || String(n.groupCode || ''),
+                            user_id: Number(n.user1?.uin || n.initiatorUin || 0),
+                            nickname: n.user1?.nickName || '',
+                            comment: n.postscript || '',
+                            flag,
+                        }
+                    }
+                }
+            } catch (err) {
+                logger.error?.('[llbot-nt] getSystemMsg error:', err)
+            }
+            cb(ret)
+        },
+
+        async handleRequest(type: 'friend' | 'group', flag: string, approve = true, reason = '') {
+            if (type === 'friend' && flag.startsWith('llbot_friend:')) {
+                const [, uid, filtered] = flag.split(':')
+                if (filtered === '1') {
+                    if (approve) await ctx.ntFriendApi.approvalDoubtFriendRequest(uid)
+                } else {
+                    await ctx.ntFriendApi.approvalFriendRequest(uid, Boolean(approve))
+                }
+            } else if (type === 'group' && flag.startsWith('llbot_group:')) {
+                const [, groupCode, seq, reqType, doubt] = flag.split(':')
+                await ctx.ntGroupApi.setGroupRequest(
+                    doubt === '1',
+                    Number(groupCode),
+                    Number(seq),
+                    Number(reqType),
+                    Boolean(approve),
+                    reason,
+                )
+            }
+        },
+
+        // === QQ 表情搜索 ===
+        async searchEmoticons(keyword: string, _cursor = '') {
+            if (typeof ctx.ntMsgApi?.getRecommendFace !== 'function') {
+                throw new Error('当前协议不支持表情搜索')
+            }
+            const res = await ctx.ntMsgApi.getRecommendFace(keyword)
+            const urls: string[] = Array.isArray(res?.url) ? res.url : Array.isArray(res) ? res : []
+            return {
+                items: urls.map((url, idx) => ({
+                    id: `${keyword}-${idx}`,
+                    url,
+                    thumbUrl: url,
+                    description: keyword,
+                })),
+                nextCursor: '',
+                hasMore: false,
+            }
+        },
+
+        // === 原始 PB 发包 ===
+        async sendPacket(_type: string, cmd: string, body: Buffer | Uint8Array, cb?: (res?: Buffer) => void) {
+            try {
+                if (typeof ctx.qqProtocol.sendPB !== 'function') {
+                    cb?.()
+                    return
+                }
+                const res = await ctx.qqProtocol.sendPB(cmd, body)
+                cb?.(res?.pb ? Buffer.from(res.pb) : undefined)
+            } catch {
+                cb?.()
+            }
+        },
+
+        // === 存储代理方法 ===
+        async getAllRooms(cb: (rooms: Room[]) => void) {
+            cb((await storage?.getAllRooms()) || [])
+        },
+        addRoom(room: Room) {
+            return storage?.addRoom(room)
+        },
+        updateRoom(roomId: number, room: Partial<Room>) {
+            return storage?.updateRoom(roomId, room)
+        },
+        removeChat(roomId: number) {
+            return storage?.removeRoom(roomId)
+        },
+        async fetchMessages(roomId: number, options: MessagePageOptions, callback: (messages: Message[]) => void) {
+            callback((await storage?.fetchMessages(roomId, options)) || [])
+        },
+        async fetchMessagesAround(
+            roomId: number,
+            messageId: string,
+            limit: number,
+            callback: (messages: Message[]) => void,
+        ) {
+            callback((await storage?.fetchMessagesAround(roomId, messageId, limit)) || [])
+        },
+        async fetchImageMessages(roomId: number, callback: (messages: Message[]) => void, cursor?: MessageCursor) {
+            callback((await storage?.fetchImageMessages(roomId, cursor)) || [])
+        },
+        async fetchMessageCalendar(
+            roomId: number,
+            tzOffsetMinutes: number,
+            callback: (res: { roomId: number; tzOffsetMinutes: number; days: MessageCalendarDay[] }) => void,
+        ) {
+            const offset = normalizeCalendarTzOffsetMinutes(tzOffsetMinutes)
+            try {
+                const days = (await storage?.fetchMessageCalendar?.(roomId, offset)) || []
+                callback({ roomId, tzOffsetMinutes: offset, days: sortCalendarDaysAscending(days) })
+            } catch {
+                callback({ roomId, tzOffsetMinutes: offset, days: [] })
+            }
+        },
+        async clearUnread(roomId: number, callback: (unreadCount: number) => void) {
+            try {
+                await storage?.updateRoom(roomId, { unreadCount: 0, atMessageId: undefined })
+                const updated = await storage?.getRoom(roomId)
+                callback(updated?.unreadCount || 0)
+            } catch {
+                callback(0)
+            }
+        },
+        async resolveUnreadTargetMessageId(roomId: number, unreadCount: number, callback: (id: string | null) => void) {
+            callback((await storage?.resolveUnreadTargetMessageId(roomId, unreadCount)) || null)
+        },
+        async fetchMessagesBySender(
+            roomId: number,
+            senderId: number,
+            pagination: MessagePagination,
+            snapshotTime: number,
+            callback: (messages: Message[]) => void,
+        ) {
+            callback(
+                (await storage?.fetchMessagesBySender(roomId, String(senderId), pagination, 20, snapshotTime)) || [],
+            )
+        },
+        async searchMessages(
+            keyword: string,
+            roomId: number,
+            pagination: MessageSearchPagination,
+            callback: (messages: Message[]) => void,
+            senderId?: number,
+            minTime?: number,
+            maxTime?: number,
+        ) {
+            callback((await storage?.searchMessages(keyword, roomId, pagination, 20, senderId, minTime, maxTime)) || [])
+        },
+        updateMessage(roomId: number, messageId: string, message: object) {
+            return storage?.updateMessage(roomId, messageId, message)
+        },
+        async appendSystemMessage(roomId: number, message: Message) {
+            if (!storage) return
+            const room = await storage.getRoom(roomId)
+            if (!room) return
+            await storage.addMessage(roomId, message)
+        },
+        async getIgnoredChats(resolve: (chats: IgnoreChatInfo[]) => void) {
+            resolve((await storage?.getIgnoredChats()) || [])
+        },
+        addIgnoredChat(info: IgnoreChatInfo) {
+            return storage?.addIgnoredChat(info)
+        },
+        removeIgnoredChat(roomId: number) {
+            return storage?.removeIgnoredChat(roomId)
+        },
+        async getForwardMsg(resId: string, resolve: (msgs: any[]) => void) {
+            try {
+                const res = await ctx.ntMsgApi.getForwardedMsgs(resId)
+                const list: NtMessageLike[] = Array.isArray(res?.messages)
+                    ? res.messages
+                    : Array.isArray(res)
+                      ? res
+                      : []
+                const out: any[] = []
+                for (const m of list) {
+                    const { message } = await convertNtMessageToIca(m, 0, true)
+                    out.push(message)
+                }
+                resolve(out)
+            } catch {
+                resolve([])
+            }
+        },
+        async getCookies(domain: string, resolve: (cookies: string) => void) {
+            try {
+                resolve((await ctx.ntWebApi?.getCookies?.(domain)) || '')
+            } catch {
+                resolve('')
+            }
+        },
+        async getRoamingStamp(cb: (stamps: string[]) => void) {
+            try {
+                const res = await ctx.ntMsgApi.getCustomFaceList()
+                cb(Array.isArray(res) ? res.map((x: any) => x.url || String(x)) : [])
+            } catch {
+                cb([])
+            }
+        },
+        async preloadImages() {
+            return false
+        },
+        async flashTransferRequest() {
+            return { ok: false, error: '当前版本 LLBot 插件暂未接入 QQ 闪传' }
+        },
+        async favoritesRequest() {
+            return { ok: false, error: '当前上游协议不支持 QQ 收藏管理，请使用 oicq 模式' }
+        },
+        async getLoginDevices(cb: (list: any[]) => void) {
+            cb([])
+        },
+        async deleteLoginDevice() {
+            return null
+        },
+        setGroupAnonymousBan() {
+            clients.messageError('当前协议不支持匿名禁言')
+        },
+        sendButtonCallback() {},
+    }
+
+    const adapter = adapterImpl as LlbotNtAdapterInstance
+    const processMessage = createProcessMessage(adapter)
+
+    return adapter
+}
+
+export default createLlbotNtAdapter
