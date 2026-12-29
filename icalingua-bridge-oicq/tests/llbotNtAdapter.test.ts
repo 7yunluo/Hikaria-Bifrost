@@ -231,6 +231,15 @@ test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, delete
             renameGroupFile: async (_g: number, fid: string, _pid: string, name: string) => {
                 calls.push(`rename:${fid}:${name}`)
             },
+            setGroupMemberCard: async (_g: number, _uid: string, card: string) => {
+                calls.push(`card:${card}`)
+            },
+            muteGroupMember: async () => {
+                calls.push('mute')
+            },
+            setGroupRequest: async () => {
+                calls.push('greq')
+            },
             groupClockIn: async () => {
                 calls.push('clockin')
             },
@@ -382,6 +391,29 @@ test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, delete
             at: [{ text: '@Alice', id: 12345 }],
         } as any)
         assert.ok(calls.includes('send:2'))
+
+        // 验证各类 Socket.IO 回调签名与返回值
+        const stamps: any[] = await new Promise((r) => (adapter as any).getRoamingStamp(false, r))
+        assert.ok(Array.isArray(stamps))
+        const stamps1: any[] = await new Promise((r) => (adapter as any).getRoamingStamp(r))
+        assert.ok(Array.isArray(stamps1))
+        const roomViaCb: any = await new Promise((r) => (adapter as any).getRoom(-20001, r))
+        assert.equal(roomViaCb?.roomId, -20001)
+        const memberViaCb: any = await new Promise((r) => (adapter as any).getGroupMemberInfo(20001, 12345, false, r))
+        assert.equal(memberViaCb?.card, 'AliceCard')
+        const fwdViaCb: any[] = await new Promise((r) => (adapter as any).getForwardMsg('res-1', '', r))
+        assert.deepEqual(fwdViaCb, [])
+        const syncViaCb: any = await new Promise((r) => (adapter as any).syncNotificationSettings(r))
+        assert.equal(syncViaCb.ok, true)
+        const nickRes = await (adapter as any).setGroupNick(20001, 'MyCard')
+        assert.equal(nickRes.ok, true)
+        const banRes = await (adapter as any).setGroupBan(20001, 12345, 60)
+        assert.equal(banRes.ok, true)
+        const reqRes = await (adapter as any).handleRequest('group', 'llbot_group:20001:1:1:0', true)
+        assert.equal(reqRes.ok, true)
+        // 私聊回复查找应支持翻转 isSelf
+        const dmAltLookup = await adapter.getMessageFromStorage(30001, encodePrivateMessageId(30001, 88, 0, true))
+        assert.equal(dmAltLookup?._id, expectedDmId)
 
         // stop() 彻底卸载所有监听
         await adapter.stop()

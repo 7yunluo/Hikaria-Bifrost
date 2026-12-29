@@ -146,6 +146,12 @@ export type LlbotNtAdapterInstance = typeof oicqAdapter & {
 const MEMBER_CACHE_TTL = 5 * 60 * 1000
 const GROUP_LIST_CACHE_TTL = 60 * 1000
 
+const safeCall = (cb: unknown, ...args: any[]) => {
+    if (typeof cb === 'function') {
+        ;(cb as (...a: any[]) => any)(...args)
+    }
+}
+
 const mapGroupRole = (role: number | undefined): 'owner' | 'admin' | 'member' => {
     // NTQQ GroupMemberRole: 4=Owner, 3=Admin, 2=Normal
     if (role === 4) return 'owner'
@@ -1046,7 +1052,18 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         },
 
         getUin: () => uin,
-        getMessageFromStorage: (roomId: number, msgId: string) => storage?.getMessage(roomId, msgId),
+        getMessageFromStorage: async (roomId: number, msgId: string) => {
+            let msg = await storage?.getMessage(roomId, msgId)
+            if (!msg && roomId > 0) {
+                // 私聊回复构造的 ID isSelf 固定为 false，原消息可能是自己发的，翻转 isSelf 再查一次
+                const decoded = decodeMessageId(msgId)
+                if (decoded && decoded.type === 'private') {
+                    const altId = encodePrivateMessageId(decoded.peerId, decoded.messageSeq, 0, !decoded.isSelf)
+                    msg = await storage?.getMessage(roomId, altId)
+                }
+            }
+            return msg
+        },
         async getMsg(messageId: string) {
             try {
                 const decoded = decodeMessageId(String(messageId))
@@ -1076,8 +1093,10 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 return { error: { message: err instanceof Error ? err.message : String(err) } }
             }
         },
-        async getRoom(roomId: number) {
-            return await storage?.getRoom(roomId)
+        async getRoom(roomId: number, resolve?: (room: Room | null | undefined) => void) {
+            const room = await storage?.getRoom(roomId)
+            safeCall(resolve, room)
+            return room
         },
         async getGroups(resolve: (list: any[]) => void) {
             return adapterImpl.getGroupList(resolve)
@@ -1086,7 +1105,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             try {
                 const f = await ctx.ntFriendApi.getFriendByUin(targetUin, false)
                 if (f) {
-                    return resolve({
+                    return safeCall(resolve, {
                         user_id: Number(f.uin),
                         nickname: f.nick || String(targetUin),
                         remark: f.remark || '',
@@ -1095,7 +1114,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     })
                 }
                 const u = await ctx.ntUserApi.getUserByUin(targetUin)
-                resolve(
+                safeCall(
+                    resolve,
                     u
                         ? {
                               user_id: Number(u.uin || targetUin),
@@ -1107,17 +1127,17 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         : null,
                 )
             } catch {
-                resolve(null)
+                safeCall(resolve, null)
             }
         },
         async getFriendsFallback(cb: (list: any[]) => void) {
             return adapterImpl.getFriendsList(cb)
         },
         async getUnreadCount(priority: any, resolve: (count: number) => void) {
-            resolve((await storage?.getUnreadCount(priority)) || 0)
+            safeCall(resolve, (await storage?.getUnreadCount(priority)) || 0)
         },
         async getFirstUnreadRoom(priority: any, resolve: (room: Room | null) => void) {
-            resolve((await storage?.getFirstUnreadRoom(priority)) || null)
+            safeCall(resolve, (await storage?.getFirstUnreadRoom(priority)) || null)
         },
         async addChatGroup(chatGroup: any) {
             if (!storage) return
@@ -1167,13 +1187,13 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         async markMessageUnread(roomId: number, messageId: string, callback: (unreadCount: number) => void) {
             try {
                 const room = await storage?.getRoom(roomId)
-                if (!room || !storage) return callback(0)
+                if (!room || !storage) return safeCall(callback, 0)
                 const unreadCount = await storage.countUnreadMessagesFrom(roomId, messageId)
                 await storage.updateRoom(roomId, { unreadCount })
                 clients.updateRoom({ ...room, unreadCount })
-                callback(unreadCount)
+                safeCall(callback, unreadCount)
             } catch {
-                callback(0)
+                safeCall(callback, 0)
             }
         },
         async renewMessageURL(_roomId: number, messageId: string | number, url: string) {
@@ -1194,10 +1214,10 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     isGroup,
                     peerUid: '',
                 })
-                resolve(url || '')
+                safeCall(resolve, url || '')
                 return url || ''
             } catch {
-                resolve('')
+                safeCall(resolve, '')
                 return ''
             }
         },
@@ -1215,25 +1235,25 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             try {
                 const groups = await ctx.ntGroupApi.getGroups(false)
                 groupListCache = { groups: groups || [], timestamp: Date.now() }
-                resolve((groups || []).map(mapNtGroup))
+                safeCall(resolve, (groups || []).map(mapNtGroup))
             } catch (err) {
                 logger.error?.('[llbot-nt] getGroupList error:', err)
-                resolve([])
+                safeCall(resolve, [])
             }
         },
 
         getGroup(gin: number, cb: (group: any) => void) {
             ctx.ntGroupApi
                 .getGroup(gin, false)
-                .then((g: any) => cb(g ? mapNtGroup(g) : null))
-                .catch(() => cb(null))
+                .then((g: any) => safeCall(cb, g ? mapNtGroup(g) : null))
+                .catch(() => safeCall(cb, null))
         },
 
         async getGroupMembers(groupId: number, resolve: (members: any[]) => void) {
             try {
-                resolve(await groupMembersFetcher.getAll(groupId))
+                safeCall(resolve, await groupMembersFetcher.getAll(groupId))
             } catch {
-                resolve([])
+                safeCall(resolve, [])
             }
         },
 
@@ -1252,14 +1272,25 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             }
         },
 
-        async getGroupMemberInfo(groupId: number, memberUin: number, resolve: (info: any) => void, noCache = false) {
-            resolve(await adapterImpl._getGroupMemberInfo(groupId, memberUin, noCache))
+        async getGroupMemberInfo(
+            groupId: number,
+            memberUin: number,
+            noCacheOrResolve?: boolean | ((info: any) => void),
+            maybeResolve?: (info: any) => void,
+        ) {
+            // 对齐 milkyAdapter 的 (group, member, noCache, resolve) 并兼容 3 参数旧调用
+            const noCache = typeof noCacheOrResolve === 'boolean' ? noCacheOrResolve : false
+            const resolve = typeof noCacheOrResolve === 'function' ? noCacheOrResolve : maybeResolve
+            const info = await adapterImpl._getGroupMemberInfo(groupId, memberUin, noCache)
+            safeCall(resolve, info)
+            return info
         },
 
         async getFriendsList(resolve: (friends: any[]) => void) {
             try {
                 const friends = await ctx.ntFriendApi.getFriends(false)
-                resolve(
+                safeCall(
+                    resolve,
                     (friends || []).map((f: any) => ({
                         user_id: Number(f.uin),
                         nickname: f.nick || String(f.uin),
@@ -1269,19 +1300,19 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     })),
                 )
             } catch {
-                resolve([])
+                safeCall(resolve, [])
             }
         },
 
         async getUserProfile(targetUin: number, resolve: (profile: any) => void) {
             try {
                 const u = await ctx.ntUserApi.getUserByUin(targetUin)
-                if (!u) return resolve(null)
+                if (!u) return safeCall(resolve, null)
                 const birthday =
                     u.birthdayYear && u.birthdayMonth && u.birthdayDay
                         ? `${u.birthdayYear}-${u.birthdayMonth}-${u.birthdayDay}`
                         : ''
-                resolve({
+                safeCall(resolve, {
                     user_id: Number(u.uin || targetUin),
                     nickname: u.nick || String(targetUin),
                     sex: mapSex(u.sex),
@@ -1292,7 +1323,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     qq_level: Number(u.qqLevel || 0),
                 })
             } catch {
-                resolve(null)
+                safeCall(resolve, null)
             }
         },
 
@@ -1535,25 +1566,25 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         async getMsgNewURL(id: string, resolve: (url: string) => void) {
             try {
                 const decoded = decodeMessageId(id)
-                if (!decoded) return resolve('')
+                if (!decoded) return safeCall(resolve, '')
                 const peer =
                     decoded.type === 'group'
                         ? { chatType: NT_CHAT_TYPE.Group, peerUid: String(decoded.groupId) }
                         : { chatType: NT_CHAT_TYPE.C2C, peerUid: await ctx.ntUserApi.getUidByUin(decoded.peerId) }
                 const { msgList } = await ctx.ntMsgApi.getSingleMsg(peer, decoded.messageSeq)
                 const ntMsg = msgList?.[0]
-                if (!ntMsg) return resolve('')
+                if (!ntMsg) return safeCall(resolve, '')
                 const pic = ntMsg.elements?.find((e: any) => e.elementType === NT_ELEMENT_TYPE.Pic)?.picElement
                 if (pic) {
-                    return resolve(await segmentDeps.getImageUrl(pic, ntMsg))
+                    return safeCall(resolve, await segmentDeps.getImageUrl(pic, ntMsg))
                 }
                 const video = ntMsg.elements?.find((e: any) => e.elementType === NT_ELEMENT_TYPE.Video)?.videoElement
                 if (video) {
-                    return resolve(await segmentDeps.getVideoUrl(video, ntMsg))
+                    return safeCall(resolve, await segmentDeps.getVideoUrl(video, ntMsg))
                 }
-                resolve('')
+                safeCall(resolve, '')
             } catch {
-                resolve('')
+                safeCall(resolve, '')
             }
         },
 
@@ -1693,9 +1724,25 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         },
 
         // === 免打扰同步与写入 ===
-        async syncNotificationSettings() {
+        async syncNotificationSettings(
+            resolve?: (result: {
+                ok: boolean
+                syncedGroups: number
+                syncedFriends: number
+                syncedTotal: number
+                error?: string
+            }) => void,
+        ) {
             if (!storage) {
-                return { ok: false, syncedGroups: 0, syncedFriends: 0, syncedTotal: 0, error: '存储未初始化' }
+                const res = {
+                    ok: false,
+                    syncedGroups: 0,
+                    syncedFriends: 0,
+                    syncedTotal: 0,
+                    error: '存储未初始化',
+                }
+                safeCall(resolve, res)
+                return res
             }
             try {
                 const groups = await ctx.ntGroupApi.getGroups(true)
@@ -1714,20 +1761,24 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         syncedGroups++
                     }
                 }
-                return {
+                const res = {
                     ok: true,
                     syncedGroups,
                     syncedFriends: 0,
                     syncedTotal: syncedGroups,
                 }
+                safeCall(resolve, res)
+                return res
             } catch (err) {
-                return {
+                const res = {
                     ok: false,
                     syncedGroups: 0,
                     syncedFriends: 0,
                     syncedTotal: 0,
                     error: err instanceof Error ? err.message : String(err),
                 }
+                safeCall(resolve, res)
+                return res
             }
         },
 
@@ -2027,41 +2078,36 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 const realFileId = hasUserPrefix ? parts[1] : parts[0]
                 const receiverUid = peerUin > 0 ? (await ctx.ntUserApi.getUidByUin(peerUin)) || selfUid : selfUid
                 const res = await ctx.ntFileApi.getFileUrl(realFileId, false, receiverUid)
-                cb(res?.url || '')
+                safeCall(cb, res?.url || '')
             } catch {
-                cb('')
+                safeCall(cb, '')
             }
         },
 
         async getGroupFileMeta(gin: number, fid: string, resolve: (meta: { url: string }) => void) {
             try {
                 const res = await ctx.ntFileApi.getFileUrl(fid, true, '')
-                resolve({ url: res?.url || '' })
+                safeCall(resolve, { url: res?.url || '' })
             } catch {
-                resolve({ url: '' })
+                safeCall(resolve, { url: '' })
             }
         },
 
         // === 群管理 / 打卡 / 精华 / 荣誉 ===
-        async setGroupNick(
-            gin: number,
-            uinTarget: number,
-            card: string,
-            resolve?: (res: GroupManagementResult) => void,
-        ) {
+        async setGroupNick(gin: number, nick: string): Promise<GroupManagementResult> {
+            return adapterImpl.setGroupCard(gin, uin, nick)
+        },
+
+        async setGroupCard(gin: number, uinTarget: number, card: string): Promise<GroupManagementResult> {
             try {
                 const uid = await ctx.ntUserApi.getUidByUin(uinTarget, gin)
                 if (!uid) throw new Error('无法获取成员 UID')
                 await ctx.ntGroupApi.setGroupMemberCard(gin, uid, card)
                 memberInfoCache.delete(`${gin}:${uinTarget}`)
-                resolve?.({ ok: true })
+                return { ok: true }
             } catch (err) {
-                resolve?.({ ok: false, error: err instanceof Error ? err.message : String(err) })
+                return { ok: false, error: err instanceof Error ? err.message : String(err) }
             }
-        },
-
-        async setGroupCard(gin: number, uinTarget: number, card: string): Promise<GroupManagementResult> {
-            return await new Promise((resolve) => adapterImpl.setGroupNick(gin, uinTarget, card, resolve))
         },
 
         async setGroupAdmin(gin: number, uinTarget: number, isSet: boolean): Promise<GroupManagementResult> {
@@ -2088,13 +2134,21 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             }
         },
 
-        async setGroupName(gin: number, name: string, resolve?: (res: GroupManagementResult) => void) {
+        async setGroupName(
+            gin: number,
+            name: string,
+            resolve?: (res: GroupManagementResult) => void,
+        ): Promise<GroupManagementResult> {
             try {
                 await ctx.ntGroupApi.setGroupName(gin, name)
                 groupListCache = null
-                resolve?.({ ok: true })
+                const res = { ok: true }
+                safeCall(resolve, res)
+                return res
             } catch (err) {
-                resolve?.({ ok: false, error: err instanceof Error ? err.message : String(err) })
+                const res = { ok: false, error: err instanceof Error ? err.message : String(err) }
+                safeCall(resolve, res)
+                return res
             }
         },
 
@@ -2103,7 +2157,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             uinTarget: number,
             duration: number,
             resolve?: (res: GroupManagementResult) => void,
-        ) {
+        ): Promise<GroupManagementResult> {
             try {
                 if (uinTarget === 0) {
                     await ctx.ntGroupApi.muteGroup(gin, duration > 0)
@@ -2112,9 +2166,13 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     if (!uid) throw new Error('无法获取成员 UID')
                     await ctx.ntGroupApi.muteGroupMember(gin, [{ uid, duration }])
                 }
-                resolve?.({ ok: true })
+                const res = { ok: true }
+                safeCall(resolve, res)
+                return res
             } catch (err) {
-                resolve?.({ ok: false, error: err instanceof Error ? err.message : String(err) })
+                const res = { ok: false, error: err instanceof Error ? err.message : String(err) }
+                safeCall(resolve, res)
+                return res
             }
         },
 
@@ -2123,24 +2181,36 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             uinTarget: number,
             rejectAddRequest = false,
             resolve?: (res: GroupManagementResult) => void,
-        ) {
+        ): Promise<GroupManagementResult> {
             try {
                 const uid = await ctx.ntUserApi.getUidByUin(uinTarget, gin)
                 if (!uid) throw new Error('无法获取成员 UID')
                 await ctx.ntGroupApi.kickGroupMember(gin, [uid], Boolean(rejectAddRequest))
-                resolve?.({ ok: true })
+                const res = { ok: true }
+                safeCall(resolve, res)
+                return res
             } catch (err) {
-                resolve?.({ ok: false, error: err instanceof Error ? err.message : String(err) })
+                const res = { ok: false, error: err instanceof Error ? err.message : String(err) }
+                safeCall(resolve, res)
+                return res
             }
         },
 
-        async setGroupLeave(gin: number, _isDismiss = false, resolve?: (res: GroupManagementResult) => void) {
+        async setGroupLeave(
+            gin: number,
+            _isDismiss = false,
+            resolve?: (res: GroupManagementResult) => void,
+        ): Promise<GroupManagementResult> {
             try {
                 await ctx.ntGroupApi.quitGroup(gin)
                 await adapterImpl.removeChat(-gin).catch(() => {})
-                resolve?.({ ok: true })
+                const res = { ok: true }
+                safeCall(resolve, res)
+                return res
             } catch (err) {
-                resolve?.({ ok: false, error: err instanceof Error ? err.message : String(err) })
+                const res = { ok: false, error: err instanceof Error ? err.message : String(err) }
+                safeCall(resolve, res)
+                return res
             }
         },
 
@@ -2388,27 +2458,44 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             } catch (err) {
                 logger.error?.('[llbot-nt] getSystemMsg error:', err)
             }
-            cb(ret)
+            safeCall(cb, ret)
         },
 
-        async handleRequest(type: 'friend' | 'group', flag: string, approve = true, reason = '') {
-            if (type === 'friend' && flag.startsWith('llbot_friend:')) {
-                const [, uid, filtered] = flag.split(':')
-                if (filtered === '1') {
-                    if (approve) await ctx.ntFriendApi.approvalDoubtFriendRequest(uid)
-                } else {
-                    await ctx.ntFriendApi.approvalFriendRequest(uid, Boolean(approve))
+        async handleRequest(
+            type: 'friend' | 'group',
+            flag: string,
+            approve = true,
+            cbOrReason?: ((res: { ok: boolean; error?: string }) => void) | string,
+            maybeReason = '',
+        ) {
+            const cb = typeof cbOrReason === 'function' ? cbOrReason : undefined
+            const reason = typeof cbOrReason === 'string' ? cbOrReason : maybeReason
+            try {
+                if (type === 'friend' && flag.startsWith('llbot_friend:')) {
+                    const [, uid, filtered] = flag.split(':')
+                    if (filtered === '1') {
+                        if (approve) await ctx.ntFriendApi.approvalDoubtFriendRequest(uid)
+                    } else {
+                        await ctx.ntFriendApi.approvalFriendRequest(uid, Boolean(approve))
+                    }
+                } else if (type === 'group' && flag.startsWith('llbot_group:')) {
+                    const [, groupCode, seq, reqType, doubt] = flag.split(':')
+                    await ctx.ntGroupApi.setGroupRequest(
+                        doubt === '1',
+                        Number(groupCode),
+                        Number(seq),
+                        Number(reqType),
+                        Boolean(approve),
+                        reason,
+                    )
                 }
-            } else if (type === 'group' && flag.startsWith('llbot_group:')) {
-                const [, groupCode, seq, reqType, doubt] = flag.split(':')
-                await ctx.ntGroupApi.setGroupRequest(
-                    doubt === '1',
-                    Number(groupCode),
-                    Number(seq),
-                    Number(reqType),
-                    Boolean(approve),
-                    reason,
-                )
+                const res = { ok: true }
+                safeCall(cb, res)
+                return res
+            } catch (err) {
+                const res = { ok: false, error: err instanceof Error ? err.message : String(err) }
+                safeCall(cb, res)
+                return res
             }
         },
 
@@ -2435,19 +2522,24 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         async sendPacket(_type: string, cmd: string, body: Buffer | Uint8Array, cb?: (res?: Buffer) => void) {
             try {
                 if (typeof ctx.qqProtocol.sendPB !== 'function') {
-                    cb?.()
+                    safeCall(cb)
                     return
                 }
                 const res = await ctx.qqProtocol.sendPB(cmd, body)
-                cb?.(res?.pb ? Buffer.from(res.pb) : undefined)
+                const rawPb = res?.pb
+                if (typeof rawPb === 'string') {
+                    safeCall(cb, Buffer.from(rawPb, 'hex'))
+                } else {
+                    safeCall(cb, rawPb ? Buffer.from(rawPb) : undefined)
+                }
             } catch {
-                cb?.()
+                safeCall(cb)
             }
         },
 
         // === 存储代理方法 ===
         async getAllRooms(cb: (rooms: Room[]) => void) {
-            cb((await storage?.getAllRooms()) || [])
+            safeCall(cb, (await storage?.getAllRooms()) || [])
         },
         addRoom(room: Room) {
             return storage?.addRoom(room)
@@ -2472,7 +2564,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 }
             }
             const messages = (await storage?.fetchMessages(roomId, options || {}, options?.limit || 20)) || []
-            callback(messages)
+            safeCall(callback, messages)
         },
         async fetchMessagesAround(
             roomId: number,
@@ -2482,7 +2574,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             _client: Socket,
             callback: (messages: Message[]) => void,
         ) {
-            callback((await storage?.fetchMessagesAround(roomId, messageId, before, after)) || [])
+            safeCall(callback, (await storage?.fetchMessagesAround(roomId, messageId, before, after)) || [])
         },
         async fetchImageMessages(
             roomId: number,
@@ -2491,7 +2583,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             _client: Socket,
             callback: (messages: Message[]) => void,
         ) {
-            callback((await storage?.fetchImageMessages(roomId, pagination, 20, endTime)) || [])
+            safeCall(callback, (await storage?.fetchImageMessages(roomId, pagination, 20, endTime)) || [])
         },
         async fetchMessageCalendar(
             roomId: number,
@@ -2501,22 +2593,22 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             const offset = normalizeCalendarTzOffsetMinutes(tzOffsetMinutes)
             try {
                 const days = (await storage?.fetchMessageCalendar?.(roomId, offset)) || []
-                callback({ roomId, tzOffsetMinutes: offset, days: sortCalendarDaysAscending(days) })
+                safeCall(callback, { roomId, tzOffsetMinutes: offset, days: sortCalendarDaysAscending(days) })
             } catch {
-                callback({ roomId, tzOffsetMinutes: offset, days: [] })
+                safeCall(callback, { roomId, tzOffsetMinutes: offset, days: [] })
             }
         },
         async clearUnread(roomId: number, callback: (unreadCount: number) => void) {
             try {
                 await storage?.updateRoom(roomId, { unreadCount: 0, atMessageId: undefined })
                 const updated = await storage?.getRoom(roomId)
-                callback(updated?.unreadCount || 0)
+                safeCall(callback, updated?.unreadCount || 0)
             } catch {
-                callback(0)
+                safeCall(callback, 0)
             }
         },
         async resolveUnreadTargetMessageId(roomId: number, unreadCount: number, callback: (id: string | null) => void) {
-            callback((await storage?.resolveUnreadTargetMessageId(roomId, unreadCount)) || null)
+            safeCall(callback, (await storage?.resolveUnreadTargetMessageId(roomId, unreadCount)) || null)
         },
         async fetchMessagesBySender(
             roomId: number,
@@ -2526,7 +2618,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             _client: Socket,
             callback: (messages: Message[]) => void,
         ) {
-            callback(
+            safeCall(
+                callback,
                 (await storage?.fetchMessagesBySender(roomId, String(senderId), pagination, 20, snapshotTime)) || [],
             )
         },
@@ -2540,7 +2633,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             _client: Socket,
             callback: (messages: Message[]) => void,
         ) {
-            callback(
+            safeCall(
+                callback,
                 (await storage?.searchMessages(roomId, keyword, pagination, 20, senderId, startTime, endTime)) || [],
             )
         },
@@ -2554,7 +2648,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             await storage.addMessage(roomId, message)
         },
         async getIgnoredChats(resolve: (chats: IgnoreChatInfo[]) => void) {
-            resolve((await storage?.getIgnoredChats()) || [])
+            safeCall(resolve, (await storage?.getIgnoredChats()) || [])
         },
         addIgnoredChat(info: IgnoreChatInfo) {
             return storage?.addIgnoredChat(info)
@@ -2562,7 +2656,13 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         removeIgnoredChat(roomId: number) {
             return storage?.removeIgnoredChat(roomId)
         },
-        async getForwardMsg(resId: string, resolve: (msgs: any[]) => void) {
+        async getForwardMsg(
+            resId: string,
+            fileNameOrResolve?: string | ((msgs: any[]) => void),
+            maybeResolve?: (msgs: any[]) => void,
+        ) {
+            // 对齐 milkyAdapter 的 (resId, fileName, resolve) 并兼容 2 参数调用
+            const resolve = typeof fileNameOrResolve === 'function' ? fileNameOrResolve : maybeResolve
             try {
                 const res = await ctx.ntMsgApi.getForwardedMsgs(resId)
                 const list: NtMessageLike[] = Array.isArray(res?.messages)
@@ -2575,24 +2675,34 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     const { message } = await convertNtMessageToIca(m, 0, true)
                     out.push(message)
                 }
-                resolve(out)
+                safeCall(resolve, out)
             } catch {
-                resolve([])
+                safeCall(resolve, [])
             }
         },
         async getCookies(domain: string, resolve: (cookies: string) => void) {
             try {
-                resolve((await ctx.ntWebApi?.getCookies?.(domain)) || '')
+                safeCall(resolve, (await ctx.ntWebApi?.getCookies?.(domain)) || '')
             } catch {
-                resolve('')
+                safeCall(resolve, '')
             }
         },
-        async getRoamingStamp(cb: (stamps: string[]) => void) {
+        async getRoamingStamp(
+            noCacheOrCb?: boolean | ((stamps: Array<{ id: number; url: string }>) => void),
+            maybeCb?: (stamps: Array<{ id: number; url: string }>) => void,
+        ) {
+            // 兼容 Socket.IO 的 (no_cache, cb) 与单参数 (cb) 调用
+            const cb = typeof noCacheOrCb === 'function' ? noCacheOrCb : maybeCb
             try {
                 const res = await ctx.ntMsgApi.getCustomFaceList()
-                cb(Array.isArray(res) ? res.map((x: any) => x.url || String(x)) : [])
+                const rawList = Array.isArray(res) ? res : Array.isArray(res?.urls) ? res.urls : []
+                const stamps = rawList.map((item: any, index: number) => ({
+                    id: index,
+                    url: typeof item === 'string' ? item : item?.url || String(item),
+                }))
+                safeCall(cb, stamps)
             } catch {
-                cb([])
+                safeCall(cb, [])
             }
         },
         async preloadImages() {
@@ -2605,7 +2715,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             return { ok: false, error: '当前上游协议不支持 QQ 收藏管理，请使用 oicq 模式' }
         },
         async getLoginDevices(cb: (list: any[]) => void) {
-            cb([])
+            safeCall(cb, [])
         },
         async deleteLoginDevice() {
             return null
