@@ -404,3 +404,10 @@ export const getStickerSyncManager = (configuredDir?: string): StickerSyncManage
     }
     return defaultInstance
 }
+
+export const resetStickerSyncManager = (): void => {
+    if (defaultInstance) {
+        defaultInstance.setBroadcastHandler(null)
+    }
+    defaultInstance = null
+}

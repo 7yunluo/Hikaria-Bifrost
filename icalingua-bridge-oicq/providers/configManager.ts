@@ -5,7 +5,7 @@ import LoginForm from '@icalingua/types/LoginForm'
 import OnlineStatusType from '@icalingua/types/OnlineStatusType'
 import type { VoiceSidecarConfig } from '@icalingua/types/VoiceCall'
 
-type Config = {
+export type Config = {
     pubKey: string
     custom: boolean
     port: number
@@ -31,11 +31,11 @@ type Config = {
     voiceSidecar?: VoiceSidecarConfig
 }
 
-type UserConfig = {
+export type UserConfig = {
     account: LoginForm
 }
 
-const emptyLoginForm: LoginForm = {
+export const emptyLoginForm: LoginForm = {
     mdbConnStr: 'mongodb://localhost',
     rdsHost: '127.0.0.1',
     storageType: 'sqlite',
@@ -53,19 +53,81 @@ const emptyLoginForm: LoginForm = {
     apkInfo: '',
 }
 
-const CONFIG_PATH = argv.config || 'config.yaml'
-export const config: Config = YAML.parse(fs.readFileSync(CONFIG_PATH, 'utf8'))
+const defaultConfig: Config = {
+    pubKey: '',
+    custom: false,
+    port: 6789,
+    host: '0.0.0.0',
+}
 
-if (!fs.existsSync('data')) fs.mkdirSync('data')
+// 保持同一对象引用，使所有已 import { config, userConfig } 的模块在嵌入式重载后读取到最新配置
+export const config: Config = { ...defaultConfig }
+export const userConfig: UserConfig = { account: { ...emptyLoginForm } }
 
-const USER_CONFIG_PATH = argv.data || `data/${config.port}.json`
-export const userConfig: UserConfig = fs.existsSync(USER_CONFIG_PATH)
-    ? JSON.parse(fs.readFileSync(USER_CONFIG_PATH, 'utf8'))
-    : { account: emptyLoginForm }
-if (!userConfig.account) userConfig.account = Object.assign({}, emptyLoginForm)
-Object.keys(emptyLoginForm).forEach((key) => {
-    if (userConfig.account[key] === undefined) userConfig.account[key] = emptyLoginForm[key]
-})
+let userConfigPath: string | null = null
+let customSaveHandler: (() => void) | null = null
+
+const normalizeAccount = (account?: Partial<LoginForm>): LoginForm => {
+    const next = { ...emptyLoginForm, ...(account || {}) }
+    Object.keys(emptyLoginForm).forEach((key) => {
+        if (next[key] === undefined) next[key] = emptyLoginForm[key]
+    })
+    return next
+}
+
+const replaceConfig = (nextConfig: Partial<Config>) => {
+    for (const key of Object.keys(config)) {
+        delete (config as Record<string, unknown>)[key]
+    }
+    Object.assign(config, defaultConfig, nextConfig)
+}
+
+/**
+ * 嵌入式（如 LLBot 插件）运行时注入配置，避免在模块加载阶段读取 cwd/config.yaml
+ */
+export const configureBridge = (
+    nextConfig: Partial<Config>,
+    nextAccount?: Partial<LoginForm>,
+    options?: { userConfigPath?: string | null; onSaveUserConfig?: (() => void) | null },
+) => {
+    replaceConfig(nextConfig)
+    userConfig.account = normalizeAccount(nextAccount)
+    userConfigPath = options?.userConfigPath ?? null
+    customSaveHandler = options?.onSaveUserConfig ?? null
+}
+
+/**
+ * 独立进程入口显式读取 config.yaml 与 data/*.json
+ */
+export const loadStandaloneConfig = () => {
+    const configPath = argv.config || 'config.yaml'
+    const parsed = YAML.parse(fs.readFileSync(configPath, 'utf8')) as Partial<Config>
+    replaceConfig(parsed)
+
+    if (!fs.existsSync('data')) fs.mkdirSync('data')
+
+    const resolvedUserConfigPath = argv.data || `data/${config.port}.json`
+    const loadedUserConfig = fs.existsSync(resolvedUserConfigPath)
+        ? (JSON.parse(fs.readFileSync(resolvedUserConfigPath, 'utf8')) as Partial<UserConfig>)
+        : { account: emptyLoginForm }
+
+    userConfig.account = normalizeAccount(loadedUserConfig.account)
+    userConfigPath = resolvedUserConfigPath
+    customSaveHandler = null
+}
+
+export const resetBridgeConfig = () => {
+    replaceConfig(defaultConfig)
+    userConfig.account = { ...emptyLoginForm }
+    userConfigPath = null
+    customSaveHandler = null
+}
+
 export const saveUserConfig = () => {
-    fs.writeFileSync(USER_CONFIG_PATH, JSON.stringify(userConfig), 'utf-8')
+    if (customSaveHandler) {
+        customSaveHandler()
+        return
+    }
+    if (!userConfigPath) return
+    fs.writeFileSync(userConfigPath, JSON.stringify(userConfig), 'utf-8')
 }

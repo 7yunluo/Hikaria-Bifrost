@@ -1,18 +1,20 @@
-import { createServer } from 'http'
+import { createServer, Server as HttpServer } from 'http'
 import { Server } from 'socket.io'
 import { verify } from '@noble/ed25519'
 import { randomBytes } from 'crypto'
 import { config, userConfig } from './configManager'
 import registerSocketHandlers from '../handlers/registerSocketHandlers'
 import md5 from 'md5'
-import { app, initExpress } from './expressProvider'
-import { version, protocolVersion } from '../package.json'
+import { createExpressApp, ExpressAppOptions } from './expressProvider'
+import { protocolVersion } from '../package.json'
+import { getBridgeName, getBridgeVersion } from '../utils/getSysInfo'
 import registerFileMgrHandler from '../handlers/registerFileMgrHandler'
 import gfsTokenManager from '../utils/gfsTokenManager'
-import { getStickerSyncManager } from '../utils/stickerSyncManager'
-import { getDraftSyncManager } from '../utils/draftSyncManager'
-import { getScheduledMessageManager } from '../utils/scheduledMessageManager'
-import { initVoiceSidecarClient } from '../clients/VoiceSidecarClient'
+import { getStickerSyncManager, resetStickerSyncManager } from '../utils/stickerSyncManager'
+import { getDraftSyncManager, resetDraftSyncManager } from '../utils/draftSyncManager'
+import { getScheduledMessageManager, resetScheduledMessageManager } from '../utils/scheduledMessageManager'
+import { stopCleanupTimer } from '../utils/uploadFileManager'
+import { initVoiceSidecarClient, stopVoiceSidecarClient } from '../clients/VoiceSidecarClient'
 import fs from 'fs'
 import type oicqAdapter from '../adapters/oicqAdapter'
 import DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
@@ -20,19 +22,21 @@ import Room from '@icalingua/types/Room'
 
 type ClientRoles = 'main' | 'fileMgr'
 
-const httpServer = createServer(app)
-const io = new Server(httpServer, {
-    // 512 KiB 的上传分片以 JSON 字节数组发送时最多约 2 MiB，预留参数及封包余量。
-    maxHttpBufferSize: 4 * 1024 * 1024,
-    cors: {
-        allowedHeaders: ['GET', 'POST'],
-        origin: '*',
-    },
-})
+export interface BridgeServerOptions extends ExpressAppOptions {
+    /** 托管登录模式（如 LLBot 插件）：不向客户端下发 requestSetup 登录/数据库配置弹窗 */
+    managedLogin?: boolean
+}
 
-const port = config.port || 6789
-const host = config.host || '0.0.0.0'
+export interface BridgeServerHandle {
+    io: Server
+    httpServer: HttpServer
+    close: () => Promise<void>
+}
+
 const roomSettingsClients = 'room-settings'
+
+let currentIo: Server | null = null
+let currentHttpServer: HttpServer | null = null
 let latestDatabaseUpgradeProgress: DatabaseUpgradeProgress = {
     active: false,
     step: 0,
@@ -40,9 +44,58 @@ let latestDatabaseUpgradeProgress: DatabaseUpgradeProgress = {
     message: '',
 }
 
-export const init = (adapter: typeof oicqAdapter) => {
+const listenServer = (httpServer: HttpServer, listenHost: string, listenPort: number, unix?: string): Promise<void> =>
+    new Promise((resolve, reject) => {
+        const onError = (err: Error) => {
+            httpServer.off('listening', onListening)
+            reject(err)
+        }
+        const onListening = () => {
+            httpServer.off('error', onError)
+            resolve()
+        }
+        httpServer.once('error', onError)
+        httpServer.once('listening', onListening)
+        if (unix) {
+            if (fs.existsSync(unix)) fs.unlinkSync(unix)
+            httpServer.listen(unix, () => console.log(`listening on Unix socket: ${unix}`))
+        } else {
+            httpServer.listen(listenPort, listenHost, () =>
+                console.log(`listening on http://${listenHost}:${listenPort}`),
+            )
+        }
+    })
+
+export const startBridgeServer = async (
+    adapter: typeof oicqAdapter,
+    options?: BridgeServerOptions,
+): Promise<BridgeServerHandle> => {
+    if (currentIo || currentHttpServer) {
+        await stopBridgeServer()
+    }
+
+    const managedLogin = options?.managedLogin === true
+    const port = config.port || 6789
+    const host = config.host || '0.0.0.0'
+    const unix = config.unix
+
     console.log('initExpress')
-    initExpress(adapter)
+    const expressApp = createExpressApp(adapter, {
+        staticDir: options?.staticDir,
+        recordsDir: options?.recordsDir,
+    })
+    const httpServer = createServer(expressApp)
+    const io = new Server(httpServer, {
+        // 512 KiB 的上传分片以 JSON 字节数组发送时最多约 2 MiB，预留参数及封包余量。
+        maxHttpBufferSize: 4 * 1024 * 1024,
+        cors: {
+            allowedHeaders: ['GET', 'POST'],
+            origin: '*',
+        },
+    })
+    currentHttpServer = httpServer
+    currentIo = io
+
     getStickerSyncManager(config.stickerSyncDir).setBroadcastHandler((revision, sourceSocketId) => {
         const target = sourceSocketId ? io.to('authed').except(sourceSocketId) : io.to('authed')
         target.emit('stickerSyncUpdated', { revision })
@@ -51,10 +104,7 @@ export const init = (adapter: typeof oicqAdapter) => {
         const target = sourceSocketId ? io.to('authed').except(sourceSocketId) : io.to('authed')
         target.emit('draftSyncUpdated', event)
     })
-    const scheduledMessages = getScheduledMessageManager(
-        config.scheduledMessagesFile,
-        config.scheduledMediaDir,
-    )
+    const scheduledMessages = getScheduledMessageManager(config.scheduledMessagesFile, config.scheduledMediaDir)
     scheduledMessages.setHandlers({
         dispatch: async (params) => {
             await adapter.sendMessage(params)
@@ -86,13 +136,27 @@ export const init = (adapter: typeof oicqAdapter) => {
             })
         },
     })
+
+    const emitNotLoggedInState = (socket: any) => {
+        if (managedLogin) {
+            socket.emit('notify', {
+                title: getBridgeName(),
+                message: '等待宿主账号登录完成后自动上线',
+                type: 'info',
+            })
+            return
+        }
+        socket.emit('requestSetup', userConfig.account)
+        adapter.replayPendingLoginState?.(socket)
+    }
+
     io.on('connection', (socket) => {
         console.log('new client connected')
         // 客户端对每个连接的随机 challenge 用私钥签名
         const salt = md5(new Date().getTime().toString() + randomBytes(16).toString('hex'))
-        //socket.onAny(console.log)
         socket.emit('requireAuth', salt, {
-            version,
+            name: getBridgeName(),
+            version: getBridgeVersion(),
             protocolVersion,
         })
         const authTimeout = setTimeout(() => {
@@ -131,7 +195,7 @@ export const init = (adapter: typeof oicqAdapter) => {
                                 accountConfig: true,
                                 messageCalendar: true,
                                 messageReactionUsers: typeof adapter.getMessageReactionUsers === 'function',
-                                qrRefresh: true,
+                                qrRefresh: !managedLogin,
                                 voiceCall: config.voiceSidecar?.enabled === true,
                                 disabledFeatures: Array.isArray(adapter.disabledFeatures)
                                     ? adapter.disabledFeatures
@@ -142,13 +206,11 @@ export const init = (adapter: typeof oicqAdapter) => {
                                 void adapter.sendOnlineData(socket).catch((error) => {
                                     console.error('sendOnlineData:', error)
                                     if (!adapter.loggedIn && socket.connected) {
-                                        socket.emit('requestSetup', userConfig.account)
-                                        adapter.replayPendingLoginState?.(socket)
+                                        emitNotLoggedInState(socket)
                                     }
                                 })
                             } else {
-                                socket.emit('requestSetup', userConfig.account)
-                                adapter.replayPendingLoginState?.(socket)
+                                emitNotLoggedInState(socket)
                             }
                         } else {
                             console.log('客户端验证失败')
@@ -157,7 +219,7 @@ export const init = (adapter: typeof oicqAdapter) => {
                         }
                         break
                     }
-                    case 'fileMgr':
+                    case 'fileMgr': {
                         const gin = gfsTokenManager.verify(sign)
                         if (gin) {
                             registerFileMgrHandler(io, socket, gin, adapter)
@@ -169,6 +231,7 @@ export const init = (adapter: typeof oicqAdapter) => {
                             socket.disconnect()
                         }
                         break
+                    }
                     default:
                         console.log('客户端验证失败')
                         socket.emit('authFailed')
@@ -182,29 +245,92 @@ export const init = (adapter: typeof oicqAdapter) => {
             }
         })
     })
-    if (config.unix) {
-        if (fs.existsSync(config.unix)) fs.unlinkSync(config.unix)
-        httpServer.listen(config.unix, () => console.log(`listening on Unix socket: ${config.unix}`))
-    } else {
-        httpServer.listen(port, host, () => console.log(`listening on http://${host}:${port}`))
+
+    await listenServer(httpServer, host, port, unix)
+
+    const close = async () => {
+        if (currentIo !== io && currentHttpServer !== httpServer) return
+        currentIo = null
+        currentHttpServer = null
+
+        stopVoiceSidecarClient()
+        stopCleanupTimer()
+        resetScheduledMessageManager()
+        resetDraftSyncManager()
+        resetStickerSyncManager()
+
+        io.disconnectSockets(true)
+        await new Promise<void>((resolve) => {
+            io.close(() => resolve())
+        })
+        if (httpServer.listening) {
+            await new Promise<void>((resolve) => {
+                httpServer.close(() => resolve())
+            })
+        }
+        if (unix && fs.existsSync(unix)) {
+            try {
+                fs.unlinkSync(unix)
+            } catch {
+                // 忽略已删除的 socket 文件
+            }
+        }
+        latestDatabaseUpgradeProgress = {
+            active: false,
+            step: 0,
+            total: 0,
+            message: '',
+        }
+    }
+
+    return { io, httpServer, close }
+}
+
+export const stopBridgeServer = async () => {
+    const io = currentIo
+    const httpServer = currentHttpServer
+    currentIo = null
+    currentHttpServer = null
+
+    stopVoiceSidecarClient()
+    stopCleanupTimer()
+    resetScheduledMessageManager()
+    resetDraftSyncManager()
+    resetStickerSyncManager()
+
+    if (io) {
+        io.disconnectSockets(true)
+        await new Promise<void>((resolve) => io.close(() => resolve()))
+    }
+    if (httpServer?.listening) {
+        await new Promise<void>((resolve) => httpServer.close(() => resolve()))
     }
 }
 
+export const init = (adapter: typeof oicqAdapter) => {
+    void startBridgeServer(adapter).catch((error) => {
+        console.error('Failed to start bridge server:', error)
+        process.exit(1)
+    })
+}
+
 export const broadcast = (channel: string, ...args: unknown[]) => {
-    io.to('authed').emit(channel, ...args)
+    if (!currentIo) return
+    currentIo.to('authed').emit(channel, ...args)
     if (channel === 'setOnline') {
         getScheduledMessageManager().triggerCheck()
     }
 }
-export const broadcastRoomSettings = (room: Room) => io.to(roomSettingsClients).emit('updateRoom', room, false)
+export const broadcastRoomSettings = (room: Room) => currentIo?.to(roomSettingsClients).emit('updateRoom', room, false)
 export const getLegacyRoomSettingsTarget = () => {
-    const rooms = io.sockets.adapter.rooms
+    if (!currentIo) return undefined
+    const rooms = currentIo.sockets.adapter.rooms
     if ((rooms.get('authed')?.size || 0) > (rooms.get(roomSettingsClients)?.size || 0)) {
-        return io.to('authed').except(roomSettingsClients)
+        return currentIo.to('authed').except(roomSettingsClients)
     }
 }
 export const broadcastDatabaseUpgradeProgress = (progress: DatabaseUpgradeProgress) => {
     latestDatabaseUpgradeProgress = { ...progress }
-    io.to('authed').emit('dbUpgradeProgress', latestDatabaseUpgradeProgress)
+    currentIo?.to('authed').emit('dbUpgradeProgress', latestDatabaseUpgradeProgress)
 }
-export const getClientsCount = () => io.sockets.sockets.size
+export const getClientsCount = () => currentIo?.sockets.sockets.size || 0

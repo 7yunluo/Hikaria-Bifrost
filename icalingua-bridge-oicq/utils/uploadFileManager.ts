@@ -251,6 +251,13 @@ export const cleanupOnStartup = () => {
     }
 }
 
+export const stopCleanupTimer = () => {
+    if (cleanupTimer) {
+        clearInterval(cleanupTimer)
+        cleanupTimer = null
+    }
+}
+
 /**
  * 清理超时的未完成上传和过期缓存
  */

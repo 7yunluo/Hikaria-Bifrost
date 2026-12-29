@@ -86,9 +86,7 @@ const sanitizeReplyRef = (raw: unknown): DraftReplyRef | null => {
     if (!rawId) return null
     const messageId = rawId.slice(0, MAX_REPLY_ID_LENGTH)
     const content =
-        typeof obj.content === 'string' && obj.content.length > 0
-            ? obj.content.slice(0, MAX_REPLY_CONTENT_LENGTH)
-            : ''
+        typeof obj.content === 'string' && obj.content.length > 0 ? obj.content.slice(0, MAX_REPLY_CONTENT_LENGTH) : ''
     const senderNum =
         typeof obj.senderId === 'number'
             ? obj.senderId
@@ -97,9 +95,7 @@ const sanitizeReplyRef = (raw: unknown): DraftReplyRef | null => {
               : 0
     const senderId = Number.isSafeInteger(senderNum) && senderNum > 0 ? senderNum : 0
     const username =
-        typeof obj.username === 'string' && obj.username.length > 0
-            ? obj.username.slice(0, MAX_USERNAME_LENGTH)
-            : ''
+        typeof obj.username === 'string' && obj.username.length > 0 ? obj.username.slice(0, MAX_USERNAME_LENGTH) : ''
     return {
         messageId,
         content,
@@ -116,8 +112,7 @@ const sanitizeMentions = (raw: unknown, text: string): DraftAtMention[] => {
         if (result.length >= MAX_MENTIONS_PER_DRAFT) break
         if (!item || typeof item !== 'object') continue
         const obj = item as Record<string, unknown>
-        const mentionText =
-            typeof obj.text === 'string' ? obj.text.slice(0, MAX_MENTION_TEXT_LENGTH) : ''
+        const mentionText = typeof obj.text === 'string' ? obj.text.slice(0, MAX_MENTION_TEXT_LENGTH) : ''
         if (!mentionText || !text.includes(mentionText)) continue
         const isAll = obj.isAll === true
         const rawUid =
@@ -131,11 +126,7 @@ const sanitizeMentions = (raw: unknown, text: string): DraftAtMention[] => {
         const dedupKey = `${isAll ? 'all' : userId}:${mentionText}`
         if (seen.has(dedupKey)) continue
         seen.add(dedupKey)
-        result.push(
-            isAll
-                ? { text: mentionText, isAll: true }
-                : { text: mentionText, userId, isAll: false },
-        )
+        result.push(isAll ? { text: mentionText, isAll: true } : { text: mentionText, userId, isAll: false })
     }
     return result
 }
@@ -492,4 +483,11 @@ export const getDraftSyncManager = (configuredFile?: string): DraftSyncManager =
         defaultInstance.setFilePath(path.resolve(configuredFile.trim()))
     }
     return defaultInstance
+}
+
+export const resetDraftSyncManager = (): void => {
+    if (defaultInstance) {
+        defaultInstance.setBroadcastHandler(null)
+    }
+    defaultInstance = null
 }
