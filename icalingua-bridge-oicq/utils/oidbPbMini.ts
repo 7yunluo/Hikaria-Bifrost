@@ -181,3 +181,85 @@ export const decodeFriendDndIncPullResponse = (
 
     return { modes, nextUin, isEnd, rawCount }
 }
+
+export interface DecodedFriendNudgePush {
+    fromUin: number
+    toUin: number
+    operatorUin: number
+    targetUin: number
+    action: string
+    suffix: string
+}
+
+/**
+ * 解码 OlPush 0x210_290 好友戳一戳原始推送，补齐 nt/friend-nudge 缺失的对方 QQ 号（主动戳好友时 fromUin 为自己）
+ */
+export const decodeFriendNudgePush = (payload: Buffer | Uint8Array): DecodedFriendNudgePush | null => {
+    try {
+        const pushFields = decodeRawPbFields(payload)
+        const messageBytes = pushFields.find((f) => f.fieldNo === 1 && f.bytes)?.bytes
+        if (!messageBytes) return null
+
+        let fromUin = 0
+        let toUin = 0
+        let msgType = 0
+        let subType = 0
+        let c2cCmd = 0
+        let msgContent: Buffer | null = null
+
+        for (const f of decodeRawPbFields(messageBytes)) {
+            if (f.fieldNo === 1 && f.bytes) {
+                for (const rf of decodeRawPbFields(f.bytes)) {
+                    if (rf.fieldNo === 1 && rf.varint !== undefined) fromUin = Number(rf.varint)
+                    else if (rf.fieldNo === 5 && rf.varint !== undefined) toUin = Number(rf.varint)
+                }
+            } else if (f.fieldNo === 2 && f.bytes) {
+                for (const cf of decodeRawPbFields(f.bytes)) {
+                    if (cf.fieldNo === 1 && cf.varint !== undefined) msgType = Number(cf.varint)
+                    else if (cf.fieldNo === 2 && cf.varint !== undefined) subType = Number(cf.varint)
+                    else if (cf.fieldNo === 3 && cf.varint !== undefined) c2cCmd = Number(cf.varint)
+                }
+            } else if (f.fieldNo === 3 && f.bytes) {
+                for (const bf of decodeRawPbFields(f.bytes)) {
+                    if (bf.fieldNo === 2 && bf.bytes) msgContent = bf.bytes
+                }
+            }
+        }
+
+        if (msgType !== 528 || (subType !== 290 && c2cCmd !== 290) || !msgContent) return null
+
+        let bizType = 0
+        const params = new Map<string, string>()
+        for (const gf of decodeRawPbFields(msgContent)) {
+            if (gf.fieldNo === 1 && gf.varint !== undefined) {
+                bizType = Number(gf.varint)
+            } else if (gf.fieldNo === 7 && gf.bytes) {
+                let key = ''
+                let val = ''
+                for (const ef of decodeRawPbFields(gf.bytes)) {
+                    if (ef.fieldNo === 1 && ef.bytes) key = ef.bytes.toString('utf8')
+                    else if (ef.fieldNo === 2 && ef.bytes) val = ef.bytes.toString('utf8')
+                }
+                if (key) params.set(key, val)
+            }
+        }
+
+        if (bizType !== 12) return null
+
+        const action = (params.get('action_str') || params.get('alt_str1') || '').trim()
+        const suffix = params.get('suffix_str') ?? ''
+        const operatorUin = Number(params.get('uin_str1') || 0) || 0
+        const targetUin = Number(params.get('uin_str2') || 0) || 0
+
+        return {
+            fromUin,
+            toUin,
+            operatorUin,
+            targetUin,
+            action,
+            suffix,
+        }
+    } catch {
+        return null
+    }
+}

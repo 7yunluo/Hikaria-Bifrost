@@ -796,3 +796,204 @@ test('llbotNtAdapter refreshes historical NT image rkeys, fixes getNTPicURLbyFil
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
+
+test('llbotNtAdapter renders gray tips for private self-initiated pokes, qq/raw pokes, incoming pokes, self pokes, and group pokes', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-nt-nudge-test-'))
+    const listeners = new Map<string, Set<(...args: any[]) => any>>()
+    const friendPokeCalls: Array<{ friendUin: number; isSelf: boolean }> = []
+
+    const emit = async (event: string, payload: any) => {
+        for (const fn of listeners.get(event) || []) {
+            await fn(payload)
+        }
+    }
+
+    const buildFriendNudgeRaw = (
+        fromUin: number,
+        toUin: number,
+        operatorUin: number,
+        targetUin: number,
+        action: string,
+        suffix: string,
+    ) => {
+        const param = (k: string, v: string) =>
+            encodeMessageField(7, [encodeBytesField(1, Buffer.from(k)), encodeBytesField(2, Buffer.from(v))])
+        const grayTip = Buffer.concat([
+            encodeVarintField(1, 12),
+            param('uin_str1', String(operatorUin)),
+            param('uin_str2', String(targetUin)),
+            param('action_str', action),
+            param('suffix_str', suffix),
+        ])
+        const msg = Buffer.concat([
+            encodeMessageField(1, [encodeVarintField(1, fromUin), encodeVarintField(5, toUin)]),
+            encodeMessageField(2, [encodeVarintField(1, 528), encodeVarintField(2, 290)]),
+            encodeMessageField(3, [encodeBytesField(2, grayTip)]),
+        ])
+        return { cmd: 'trpc.msg.olpush.OlPushService.MsgPush', payload: encodeMessageField(1, [msg]) }
+    }
+
+    const ctx: LlbotNtContext = {
+        qqProtocol: {
+            selfInfo: { uin: 10000, uid: 'u_self', nick: 'SelfBot' },
+        },
+        app: {
+            async sendMessage() {
+                throw new Error('not used')
+            },
+        },
+        store: {
+            getMsgBySeq: () => undefined,
+        },
+        ntUserApi: {
+            getUidByUin: async (uin: number) => `u_${uin}`,
+            getUserByUin: async (uin: number) => ({ uin, nick: `User${uin}` }),
+        },
+        ntFriendApi: {
+            getFriends: async () => [{ uin: 30001, nick: 'Friend1', remark: 'F1' }],
+            getFriendByUin: async (uin: number) => ({ uin, nick: `Friend${uin}`, remark: uin === 30001 ? 'F1' : '' }),
+            isFriend: async () => true,
+            sendFriendNudge: async (friendUin: number, isSelf: boolean) => {
+                friendPokeCalls.push({ friendUin, isSelf })
+                return { errorCode: 0 }
+            },
+        },
+        ntGroupApi: {
+            getGroups: async () => [
+                { groupCode: 20001, groupName: 'TestGroup', memberCount: 2, maxMemberCount: 100, msgMask: 1 },
+            ],
+            getGroup: async () => ({
+                groupCode: 20001,
+                groupName: 'TestGroup',
+                memberCount: 2,
+                maxMemberCount: 100,
+                msgMask: 1,
+            }),
+            getGroupMembers: async () => [],
+            getGroupMemberByUin: async (_g: number, uin: number) => ({
+                uin,
+                nick: `Nick${uin}`,
+                cardName: uin === 12345 ? 'AliceCard' : '',
+            }),
+            sendGroupNudge: async () => ({ errorCode: 0 }),
+        },
+        ntMsgApi: {
+            getSingleMsg: async () => ({ msgList: [] }),
+            getMsgsBySeqAndCount: async () => ({ msgList: [] }),
+            getLatestMsgSeq: async () => 0,
+            setMsgRead: async () => {},
+        },
+        ntFileApi: {
+            getImageUrl: async () => '',
+            getPttUrl: async () => '',
+            getVideoUrl: async () => '',
+        },
+        ntWebApi: {
+            getCookies: async () => '',
+        },
+        on(event, listener) {
+            let set = listeners.get(event)
+            if (!set) {
+                set = new Set()
+                listeners.set(event, set)
+            }
+            set.add(listener)
+            return () => set!.delete(listener)
+        },
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+        dataDir: tmpDir,
+    })
+
+    try {
+        process.env.ICALINGUA_SQLITE_DRIVER = 'node:sqlite'
+        await adapter.start()
+        await (adapter as any).addRoom({
+            roomId: 30001,
+            roomName: 'F1',
+            users: [],
+            unreadCount: 0,
+            priority: 2,
+            lastMessage: { content: 'init', username: 'F1', timestamp: '12:00' },
+        })
+
+        // 1. 私聊主动戳好友（nt/friend-nudge 错把 uin 设为 selfUin=10000）
+        await (adapter as any).sendGroupPoke(30001, 30001)
+        await emit('nt/friend-nudge', {
+            uin: 10000,
+            uid: 'u_self',
+            isSelfSend: true,
+            isSelfReceive: false,
+            displayAction: '戳了戳',
+            displaySuffix: '的脸',
+        })
+        let dmMsgs: any[] = await new Promise((r) => (adapter as any).fetchMessages(30001, {}, null, r))
+        assert.equal(dmMsgs.length, 1)
+        assert.ok(dmMsgs[0].system)
+        assert.equal(dmMsgs[0].content, '你戳了戳F1的脸')
+        let dmRoom: any = await new Promise((r) => (adapter as any).getRoom(30001, r))
+        assert.equal(dmRoom?.lastMessage?.content, '你戳了戳F1的脸')
+
+        // 2. 手机端主动戳好友（无本地 sendGroupPoke，仅通过 qq/raw 补齐对方 UIN）
+        await emit('qq/raw', buildFriendNudgeRaw(10000, 30001, 10000, 30001, '拍了拍', '肩膀'))
+        await emit('nt/friend-nudge', {
+            uin: 10000,
+            uid: 'u_self',
+            isSelfSend: true,
+            isSelfReceive: false,
+            displayAction: '拍了拍',
+            displaySuffix: '肩膀',
+        })
+        dmMsgs = await new Promise((r) => (adapter as any).fetchMessages(30001, {}, null, r))
+        assert.equal(dmMsgs.length, 2)
+        assert.ok(dmMsgs.some((m) => m.content === '你拍了拍F1肩膀'))
+
+        // 3. 好友戳你
+        await emit('nt/friend-nudge', {
+            uin: 30001,
+            uid: 'u_30001',
+            isSelfSend: false,
+            isSelfReceive: true,
+            displayAction: '戳了戳',
+            displaySuffix: '',
+        })
+        dmMsgs = await new Promise((r) => (adapter as any).fetchMessages(30001, {}, null, r))
+        assert.equal(dmMsgs.length, 3)
+        assert.ok(dmMsgs.some((m) => m.content === 'F1戳了戳你'))
+
+        // 4. 私聊菜单点“戳自己”：sendGroupPoke(friendUin, selfUin)
+        await (adapter as any).sendGroupPoke(30001, 10000)
+        assert.deepEqual(friendPokeCalls[1], { friendUin: 30001, isSelf: true })
+        await emit('nt/friend-nudge', {
+            uin: 10000,
+            uid: 'u_self',
+            isSelfSend: true,
+            isSelfReceive: true,
+            displayAction: '戳了戳',
+            displaySuffix: '的脸',
+        })
+        dmMsgs = await new Promise((r) => (adapter as any).fetchMessages(30001, {}, null, r))
+        assert.ok(dmMsgs.some((m) => m.content === '你戳了戳自己的脸'))
+
+        // 5. 群聊戳一戳使用 displayAction / displaySuffix 并解析成员名片
+        await emit('nt/group-nudge', {
+            groupCode: 20001,
+            senderUin: 12345,
+            receiverUin: 10000,
+            displayAction: '戳了戳',
+            displaySuffix: '的头',
+        })
+        const grpMsgs: any[] = await new Promise((r) => (adapter as any).fetchMessages(-20001, {}, null, r))
+        assert.equal(grpMsgs.length, 1)
+        assert.ok(grpMsgs[0].system)
+        assert.equal(grpMsgs[0].content, 'AliceCard戳了戳你的头')
+
+        await adapter.stop()
+    } finally {
+        await adapter.stop().catch(() => {})
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})

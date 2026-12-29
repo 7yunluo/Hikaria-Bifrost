@@ -63,7 +63,12 @@ import { setSilkRecordsDir, setSilkExternalDecoder } from '../utils/silkDecode'
 import { encodeAudioBufferToSilk, setSilkExternalEncoder } from '../utils/silkEncode'
 import { config } from '../providers/configManager'
 import { broadcast, broadcastDatabaseUpgradeProgress } from '../providers/socketIoProvider'
-import { decodeFriendDndIncPullResponse, decodeOidbBase, encodeFriendDndIncPullRequest } from '../utils/oidbPbMini'
+import {
+    decodeFriendDndIncPullResponse,
+    decodeFriendNudgePush,
+    decodeOidbBase,
+    encodeFriendDndIncPullRequest,
+} from '../utils/oidbPbMini'
 import {
     NT_AT_TYPE,
     NT_CHAT_TYPE,
@@ -321,6 +326,78 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
     const FORCED_RKEY_REFRESH_COOLDOWN_MS = 15_000
     let lastForcedRkeyRefreshAt = 0
     let fallbackRkeyCache: { private_rkey: string; group_rkey: string; expired_time: number } | null = null
+    const NUDGE_PEER_CACHE_TTL_MS = 10_000
+    const recentRawFriendNudgePeers: Array<{ peerUin: number; action: string; suffix: string; at: number }> = []
+    const recentSentFriendPokes: Array<{ peerUin: number; isSelf: boolean; at: number }> = []
+
+    const pruneNudgeCaches = (now = Date.now()) => {
+        while (recentRawFriendNudgePeers.length && now - recentRawFriendNudgePeers[0].at > NUDGE_PEER_CACHE_TTL_MS) {
+            recentRawFriendNudgePeers.shift()
+        }
+        while (recentSentFriendPokes.length && now - recentSentFriendPokes[0].at > NUDGE_PEER_CACHE_TTL_MS) {
+            recentSentFriendPokes.shift()
+        }
+    }
+
+    const consumeRecentFriendNudgePeer = (action: string, suffix: string): number => {
+        pruneNudgeCaches()
+        for (let i = recentRawFriendNudgePeers.length - 1; i >= 0; i--) {
+            const entry = recentRawFriendNudgePeers[i]
+            if (entry.action === action && entry.suffix === suffix) {
+                recentRawFriendNudgePeers.splice(i, 1)
+                return entry.peerUin
+            }
+        }
+        if (recentRawFriendNudgePeers.length > 0) {
+            return recentRawFriendNudgePeers.pop()!.peerUin
+        }
+        if (recentSentFriendPokes.length > 0) {
+            return recentSentFriendPokes.pop()!.peerUin
+        }
+        return 0
+    }
+
+    const getGroupMemberDisplayName = async (groupId: number, memberUin: number): Promise<string> => {
+        if (!memberUin) return ''
+        const cacheKey = `${groupId}:${memberUin}`
+        const cached = memberInfoCache.get(cacheKey)
+        if (cached && Date.now() - cached.timestamp < MEMBER_CACHE_TTL) {
+            return cached.info?.card || cached.info?.nickname || String(memberUin)
+        }
+        try {
+            const m = await ctx.ntGroupApi.getGroupMemberByUin?.(groupId, memberUin, false)
+            if (m) {
+                return m.cardName || m.nick || String(memberUin)
+            }
+        } catch {
+            // 查成员失败时退回 QQ 号
+        }
+        return String(memberUin)
+    }
+
+    const notifyPokeResultError = (res: any) => {
+        const code = Number(res?.errorCode || 0)
+        if (!code) return
+        if (code === 1002) {
+            clients.messageError('对方已关闭头像双击功能')
+        } else {
+            clients.messageError(res?.errorMsg || `戳一戳失败 (${code})`)
+        }
+    }
+
+    const sendPrivatePokeWithCheck = async (friendUin: number, isSelf: boolean) => {
+        pruneNudgeCaches()
+        recentSentFriendPokes.push({ peerUin: friendUin, isSelf, at: Date.now() })
+        const res = await ctx.ntFriendApi.sendFriendNudge(friendUin, isSelf)
+        notifyPokeResultError(res)
+        return res
+    }
+
+    const sendGroupPokeWithCheck = async (groupId: number, targetUin: number) => {
+        const res = await ctx.ntGroupApi.sendGroupNudge(groupId, targetUin)
+        notifyPokeResultError(res)
+        return res
+    }
 
     const normalizeRkeyValue = (rawRkey?: string): string => {
         if (!rawRkey) return ''
@@ -757,11 +834,19 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
 
     const emitSystemGrayTip = async (roomId: number, content: string, id: string, roomName?: string) => {
         if (!storage) return
-        const now = new Date()
+        const nowMs = Date.now()
+        const now = new Date(nowMs)
         const room = await ensureRoomWithNotifyMode(
             roomId,
             roomName || (roomId < 0 ? String(-roomId) : await getPrivateRoomName(roomId)),
         )
+        room.utime = Math.max(Number(room.utime || 0), nowMs)
+        room.lastMessage = {
+            content,
+            username: null,
+            timestamp: formatDate('hh:mm', now),
+            userId: 0,
+        }
         const msg: Message = {
             _id: id,
             senderId: 0,
@@ -769,10 +854,12 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             content,
             timestamp: formatDate('hh:mm:ss', now),
             date: formatDate('yyyy/MM/dd', now),
-            time: now.getTime(),
+            time: nowMs,
             system: true,
+            files: [],
         }
         await storage.addMessage(roomId, msg)
+        await storage.updateRoom(roomId, room)
         clients.addMessage(roomId, msg)
         clients.updateRoom(room)
     }
@@ -927,6 +1014,33 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
     }
 
     const attachEventHandlers = () => {
+        registerListener('qq/raw', (ev: any) => {
+            if (ev?.cmd !== 'trpc.msg.olpush.OlPushService.MsgPush' || !ev?.payload) return
+            if (!Buffer.isBuffer(ev.payload) && !(ev.payload instanceof Uint8Array)) return
+            const decoded = decodeFriendNudgePush(ev.payload)
+            if (!decoded || !decoded.action) return
+            // ntqq-protocol 的 nt/friend-nudge 仅透传 fromUin，主动戳好友时需从原始推送补齐对方 QQ 号
+            const peerUin =
+                decoded.operatorUin && decoded.operatorUin !== uin
+                    ? decoded.operatorUin
+                    : decoded.targetUin && decoded.targetUin !== uin
+                      ? decoded.targetUin
+                      : decoded.fromUin && decoded.fromUin !== uin
+                        ? decoded.fromUin
+                        : decoded.toUin && decoded.toUin !== uin
+                          ? decoded.toUin
+                          : decoded.fromUin || decoded.toUin
+            if (peerUin > 0) {
+                pruneNudgeCaches()
+                recentRawFriendNudgePeers.push({
+                    peerUin,
+                    action: decoded.action,
+                    suffix: decoded.suffix,
+                    at: Date.now(),
+                })
+            }
+        })
+
         registerListener('nt/message-created', async ({ message }: { message: NtMessageLike }) => {
             await handleIncomingMessage(message)
         })
@@ -972,7 +1086,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
 
             const existing = await storage.getMessage(roomId, candidateId)
             if (!existing) return
-            const emojiType = Number(data.faceType || 1)
+            const emojiType = Number(data.type ?? data.faceType ?? 1)
             const list: MessageReaction[] = Array.isArray(existing.emoji_reactions) ? [...existing.emoji_reactions] : []
             const idx = list.findIndex((r) => String(r.id) === emojiId && Number(r.type) === emojiType)
             const prev = idx >= 0 ? list[idx] : undefined
@@ -1038,11 +1152,13 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
 
         registerListener('nt/group-admin-changed', async (data: any) => {
             const groupId = Number(data.groupCode)
-            memberInfoCache.delete(`${groupId}:${data.memberUin}`)
+            const targetUin = Number(data.targetUin || data.memberUin || 0)
+            const isAdmin = Boolean(data.isSet ?? data.isAdmin)
+            memberInfoCache.delete(`${groupId}:${targetUin}`)
             await emitSystemGrayTip(
                 -groupId,
-                `${data.memberUin} ${data.isAdmin ? '成为管理员' : '被取消管理员'}`,
-                `admin-${Date.now()}-${groupId}-${data.memberUin}`,
+                `${targetUin} ${isAdmin ? '成为管理员' : '被取消管理员'}`,
+                `admin-${Date.now()}-${groupId}-${targetUin}`,
             )
         })
 
@@ -1075,11 +1191,13 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         })
 
         registerListener('nt/group-member-card-name-changed', async (data: any) => {
-            memberInfoCache.delete(`${data.groupCode}:${data.memberUin}`)
+            const memberUin = Number(data.uin || data.memberUin || 0)
+            memberInfoCache.delete(`${data.groupCode}:${memberUin}`)
         })
 
         registerListener('nt/group-member-special-title-changed', async (data: any) => {
-            memberInfoCache.delete(`${data.groupCode}:${data.memberUin}`)
+            const memberUin = Number(data.uin || data.memberUin || 0)
+            memberInfoCache.delete(`${data.groupCode}:${memberUin}`)
         })
 
         registerListener('nt/friend-added', async (data: any) => {
@@ -1098,22 +1216,44 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         })
 
         registerListener('nt/friend-nudge', async (data: any) => {
-            const action = typeof data.action === 'string' ? data.action.trim() : ''
+            // 让出一次微任务，确保同一事件周期内同步的 qq/raw 监听已完成对方 UIN 提取
+            await Promise.resolve()
+            const action = String(data.displayAction ?? data.action ?? '').trim()
             if (!action) return
-            const peerUin = Number(data.friendUin || data.userUin || 0)
+            const suffix = String(data.displaySuffix ?? data.suffix ?? '')
+            const rawUin = Number(data.uin || data.friendUin || data.userUin || 0)
+            let peerUin = rawUin > 0 && rawUin !== uin ? rawUin : 0
+            if (!peerUin) {
+                peerUin = consumeRecentFriendNudgePeer(action, suffix) || rawUin
+            }
             if (peerUin <= 0) return
-            const text =
-                `${data.isSelfSend ? '你' : peerUin} ${action} ${data.isSelfReceive ? '你' : peerUin} ${data.suffix || ''}`.trim()
-            await emitSystemGrayTip(peerUin, text, `nudge-${Date.now()}-${peerUin}`)
+            const room = await storage?.getRoom(peerUin)
+            const peerName = room?.roomName || (await getPrivateRoomName(peerUin))
+            const isSelfSend = Boolean(data.isSelfSend)
+            const isSelfReceive = Boolean(data.isSelfReceive)
+            const operatorLabel = isSelfSend ? '你' : peerName
+            const targetLabel = isSelfSend === isSelfReceive ? '自己' : isSelfReceive ? '你' : peerName
+            const text = `${operatorLabel}${action}${targetLabel}${suffix}`
+            await emitSystemGrayTip(peerUin, text, `nudge-${Date.now()}-${peerUin}`, peerName)
         })
 
         registerListener('nt/group-nudge', async (data: any) => {
-            const action = typeof data.action === 'string' ? data.action.trim() : ''
+            const action = String(data.displayAction ?? data.action ?? '').trim()
             if (!action) return
+            const suffix = String(data.displaySuffix ?? data.suffix ?? '')
             const groupId = Number(data.groupCode || 0)
             if (groupId <= 0) return
-            const text = `${data.senderUin} ${action} ${data.receiverUin} ${data.suffix || ''}`.trim()
-            await emitSystemGrayTip(-groupId, text, `gnudge-${Date.now()}-${groupId}-${data.senderUin}`)
+            const senderUin = Number(data.senderUin || 0)
+            const receiverUin = Number(data.receiverUin || 0)
+            const senderLabel = senderUin === uin ? '你' : await getGroupMemberDisplayName(groupId, senderUin)
+            const receiverLabel =
+                senderUin === receiverUin
+                    ? '自己'
+                    : receiverUin === uin
+                      ? '你'
+                      : await getGroupMemberDisplayName(groupId, receiverUin)
+            const text = `${senderLabel}${action}${receiverLabel}${suffix}`
+            await emitSystemGrayTip(-groupId, text, `gnudge-${Date.now()}-${groupId}-${senderUin}`)
         })
 
         registerListener('nt/friend-request', async (data: any) => {
@@ -1404,10 +1544,21 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         },
         async sendGroupPoke(gin: number, targetUin: number) {
             if (gin === targetUin) {
-                await ctx.ntFriendApi.sendFriendNudge(targetUin, targetUin === uin)
-            } else {
-                await ctx.ntGroupApi.sendGroupNudge(gin, targetUin)
+                await sendPrivatePokeWithCheck(gin, targetUin === uin)
+                return
             }
+            // 兼容私聊菜单点“戳自己”时客户端传入 (friendUin, selfUin)
+            if (targetUin === uin && storage) {
+                const privateRoom = await storage.getRoom(gin)
+                if (privateRoom) {
+                    const groupRoom = await storage.getRoom(-gin)
+                    if (!groupRoom) {
+                        await sendPrivatePokeWithCheck(gin, true)
+                        return
+                    }
+                }
+            }
+            await sendGroupPokeWithCheck(gin, targetUin)
         },
         async getNTPicURLbyFileid(fileId: string, appid: string, resolve: (url: string) => void) {
             const normalizedFileId = String(fileId || '').trim()
@@ -2677,9 +2828,9 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
 
         async sendPoke(roomId: number, targetUin: number) {
             if (roomId < 0) {
-                await ctx.ntGroupApi.sendGroupNudge(-roomId, targetUin)
+                await sendGroupPokeWithCheck(-roomId, targetUin)
             } else {
-                await ctx.ntFriendApi.sendFriendNudge(targetUin, targetUin === uin)
+                await sendPrivatePokeWithCheck(roomId || targetUin, targetUin === uin)
             }
         },
 
