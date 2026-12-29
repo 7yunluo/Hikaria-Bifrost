@@ -688,15 +688,15 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         sex: mapSex(m.sex),
         age: Number(m.age || 0),
         area: '',
-        level: Number(m.memberLevel || 0),
+        level: Number(m.level ?? m.memberLevel ?? 0),
         qq_level: 0,
-        join_time: Number(m.joinTime || 0),
-        last_sent_time: Number(m.lastSpeakTime || 0),
+        join_time: Number(m.joinedAt ?? m.joinTime ?? 0),
+        last_sent_time: Number(m.lastSpokeAt ?? m.lastSpeakTime ?? 0),
         title_expire_time: 0,
-        shutup_time: Number(m.shutUpTime || 0),
+        shutup_time: Number(m.shutupExpireTime ?? m.shutUpTime ?? 0),
         update_time: 0,
         role: mapGroupRole(m.role),
-        title: m.memberSpecialTitle || '',
+        title: m.specialTitle || m.memberSpecialTitle || '',
     })
 
     const resolveGroupNotifyMode = async (groupId: number, forceUpdate = false): Promise<RoomNotifyMode | null> => {
@@ -870,17 +870,21 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
     }
 
     const groupMembersFetcher = createGroupMembersFetcher<any>({
-        fetchOnce: async (groupId) => {
-            const members = await ctx.ntGroupApi.getGroupMembers(groupId, false)
-            return (members || []).map((m: any) => mapNtMember(m, groupId))
+        fetchOnce: async (groupId, attempt) => {
+            const members = await ctx.ntGroupApi.getGroupMembers(groupId, attempt > 1)
+            const now = Date.now()
+            return (members || []).map((m: any) => {
+                const mapped = mapNtMember(m, groupId)
+                // 同步写入单成员缓存，减少后续单独查成员信息时的重复请求
+                if (mapped.user_id > 0) {
+                    memberInfoCache.set(`${groupId}:${mapped.user_id}`, { info: mapped, timestamp: now })
+                }
+                return mapped
+            })
         },
-        getCached: (groupId, memberUin) => {
-            const cached = memberInfoCache.get(`${groupId}:${memberUin}`)
-            if (cached && Date.now() - cached.timestamp < MEMBER_CACHE_TTL) return cached.info
-            return undefined
-        },
-        setCached: (groupId, memberUin, info) => {
-            memberInfoCache.set(`${groupId}:${memberUin}`, { info, timestamp: Date.now() })
+        getExpectedCount: (groupId) => {
+            const g = groupListCache?.groups?.find((item: any) => Number(item?.groupCode) === groupId)
+            return Number(g?.memberCount || 0)
         },
     })
 
@@ -1316,6 +1320,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             const isAdmin = Boolean(data.isSet ?? data.isAdmin)
             const displayName = await getGroupMemberDisplayName(groupId, targetUin)
             memberInfoCache.delete(`${groupId}:${targetUin}`)
+            groupMembersFetcher.clear(groupId)
             await emitSystemGrayTip(
                 -groupId,
                 `${displayName} ${isAdmin ? '成为管理员' : '被取消管理员'}`,
@@ -1331,6 +1336,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             groupListCache = null
             const groupId = Number(data.groupCode || 0)
             if (groupId > 0) {
+                groupMembersFetcher.clear(groupId)
                 await adapter.removeChat(-groupId).catch(() => {})
             }
         })
@@ -1338,6 +1344,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         registerListener('nt/group-member-added', async (data: any) => {
             const groupId = Number(data.groupCode)
             const memberUin = Number(data.memberUin || 0)
+            groupMembersFetcher.clear(groupId)
             const displayName = await getGroupMemberDisplayName(groupId, memberUin)
             await emitSystemGrayTip(-groupId, `${displayName} 加入了群聊`, `join-${Date.now()}-${groupId}-${memberUin}`)
         })
@@ -1345,6 +1352,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         registerListener('nt/group-member-removed', async (data: any) => {
             const groupId = Number(data.groupCode)
             const memberUin = Number(data.memberUin || 0)
+            groupMembersFetcher.clear(groupId)
             if (memberUin === uin) {
                 groupListCache = null
                 await adapter.removeChat(-groupId).catch(() => {})
@@ -1373,17 +1381,22 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
 
         registerListener('nt/group-disband', async (data: any) => {
             const groupId = Number(data.groupCode)
+            groupMembersFetcher.clear(groupId)
             await adapter.removeChat(-groupId).catch(() => {})
         })
 
         registerListener('nt/group-member-card-name-changed', async (data: any) => {
+            const groupId = Number(data.groupCode)
             const memberUin = Number(data.uin || data.memberUin || 0)
-            memberInfoCache.delete(`${data.groupCode}:${memberUin}`)
+            memberInfoCache.delete(`${groupId}:${memberUin}`)
+            groupMembersFetcher.clear(groupId)
         })
 
         registerListener('nt/group-member-special-title-changed', async (data: any) => {
+            const groupId = Number(data.groupCode)
             const memberUin = Number(data.uin || data.memberUin || 0)
-            memberInfoCache.delete(`${data.groupCode}:${memberUin}`)
+            memberInfoCache.delete(`${groupId}:${memberUin}`)
+            groupMembersFetcher.clear(groupId)
         })
 
         registerListener('nt/friend-added', async (data: any) => {
@@ -1539,6 +1552,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             registerSilkDecodeCompleter(null)
             setSilkExternalDecoder(null)
             setSilkExternalEncoder(null)
+            groupMembersFetcher.clear()
 
             const activeStorage = storage
             storage = null
@@ -1938,8 +1952,9 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
 
         async getGroupMembers(groupId: number, resolve: (members: any[]) => void) {
             try {
-                safeCall(resolve, await groupMembersFetcher.getAll(groupId))
-            } catch {
+                safeCall(resolve, await groupMembersFetcher.fetch(groupId))
+            } catch (err) {
+                logger.error?.('[llbot-nt] getGroupMembers error:', groupId, err)
                 safeCall(resolve, [])
             }
         },
@@ -2943,6 +2958,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 if (!uid) throw new Error('无法获取成员 UID')
                 await ctx.ntGroupApi.setGroupMemberCard(gin, uid, card)
                 memberInfoCache.delete(`${gin}:${uinTarget}`)
+                groupMembersFetcher.clear(gin)
                 return { ok: true }
             } catch (err) {
                 return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -2955,6 +2971,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 if (!uid) throw new Error('无法获取成员 UID')
                 await ctx.ntGroupApi.setGroupMemberAdmin(gin, uid, Boolean(isSet))
                 memberInfoCache.delete(`${gin}:${uinTarget}`)
+                groupMembersFetcher.clear(gin)
                 return { ok: true }
             } catch (err) {
                 return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -2967,6 +2984,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 if (!uid) throw new Error('无法获取成员 UID')
                 await ctx.ntGroupApi.setGroupMemberSpecialTitle(gin, uid, title)
                 memberInfoCache.delete(`${gin}:${uinTarget}`)
+                groupMembersFetcher.clear(gin)
                 return { ok: true }
             } catch (err) {
                 return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -3025,6 +3043,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 const uid = await ctx.ntUserApi.getUidByUin(uinTarget, gin)
                 if (!uid) throw new Error('无法获取成员 UID')
                 await ctx.ntGroupApi.kickGroupMember(gin, [uid], Boolean(rejectAddRequest))
+                memberInfoCache.delete(`${gin}:${uinTarget}`)
+                groupMembersFetcher.clear(gin)
                 const res = { ok: true }
                 safeCall(resolve, res)
                 return res

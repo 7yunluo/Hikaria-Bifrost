@@ -2679,3 +2679,191 @@ test('llbotNtAdapter completes async SILK decoding via renewMessage and persists
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
+
+test('llbotNtAdapter: getGroupMembers 正确映射 LLBot GroupMember 字段、重试空列表并在成员变更时清缓存', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-nt-members-'))
+    const listeners = new Map<string, Set<(...args: any[]) => any>>()
+    const calls: Array<{ groupCode: number; forceUpdate: boolean }> = []
+    let singleLookupCount = 0
+    let fetchPhase = 0
+
+    const ownerRaw = {
+        uin: 10001,
+        uid: 'u_owner',
+        nick: '群主昵称',
+        cardName: '群主名片',
+        specialTitle: '头衔A',
+        level: 42,
+        joinedAt: 1700000001,
+        lastSpokeAt: 1700000101,
+        shutupExpireTime: 0,
+        role: 4,
+    }
+    const adminRaw = {
+        uin: 10002,
+        uid: 'u_admin',
+        nick: '管理昵称',
+        cardName: '',
+        specialTitle: '',
+        level: 20,
+        joinedAt: 1700000002,
+        lastSpokeAt: 1700000102,
+        shutupExpireTime: 1700000999,
+        role: 3,
+    }
+    const memberRaw = {
+        uin: 10003,
+        uid: 'u_member',
+        nick: '普通成员',
+        cardName: '成员名片',
+        specialTitle: '潜水王',
+        level: 5,
+        joinedAt: 1700000003,
+        lastSpokeAt: 1700000103,
+        shutupExpireTime: 0,
+        role: 2,
+    }
+
+    const ctx: LlbotNtContext = {
+        app: {
+            sendMessage: async () => null,
+        },
+        qqProtocol: {
+            selfInfo: { uin: '10001', uid: 'u_owner', nick: '群主昵称' },
+        },
+        ntUserApi: {
+            getUidByUin: async (u: number) => `u_${u}`,
+        },
+        ntFriendApi: {},
+        ntGroupApi: {
+            getGroupMembers: async (groupCode: number, forceUpdate: boolean) => {
+                calls.push({ groupCode, forceUpdate })
+                fetchPhase++
+                // 第一次返回空数组，验证 fetcher 会以 forceUpdate=true 自动重试
+                if (fetchPhase === 1) return []
+                if (fetchPhase === 2) return [ownerRaw, adminRaw, memberRaw]
+                return [ownerRaw, { ...adminRaw, cardName: '新管理名片' }, memberRaw]
+            },
+            getGroupMemberByUin: async () => {
+                singleLookupCount++
+                return null
+            },
+            setGroupMemberCard: async () => {},
+        },
+        ntMsgApi: {},
+        ntFileApi: {},
+        on(event, listener) {
+            let set = listeners.get(event)
+            if (!set) {
+                set = new Set()
+                listeners.set(event, set)
+            }
+            set.add(listener)
+            return () => set!.delete(listener)
+        },
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        dataDir: tmpDir,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+    })
+
+    try {
+        await adapter.start()
+
+        const members = await new Promise<any[]>((resolve) => {
+            adapter.getGroupMembers(88888, resolve)
+        })
+        assert.equal(members.length, 3)
+        assert.deepEqual(calls, [
+            { groupCode: 88888, forceUpdate: false },
+            { groupCode: 88888, forceUpdate: true },
+        ])
+        assert.deepEqual(
+            members.map((m) => ({
+                group_id: m.group_id,
+                user_id: m.user_id,
+                nickname: m.nickname,
+                card: m.card,
+                role: m.role,
+                level: m.level,
+                join_time: m.join_time,
+                last_sent_time: m.last_sent_time,
+                shutup_time: m.shutup_time,
+                title: m.title,
+            })),
+            [
+                {
+                    group_id: 88888,
+                    user_id: 10001,
+                    nickname: '群主昵称',
+                    card: '群主名片',
+                    role: 'owner',
+                    level: 42,
+                    join_time: 1700000001,
+                    last_sent_time: 1700000101,
+                    shutup_time: 0,
+                    title: '头衔A',
+                },
+                {
+                    group_id: 88888,
+                    user_id: 10002,
+                    nickname: '管理昵称',
+                    card: '',
+                    role: 'admin',
+                    level: 20,
+                    join_time: 1700000002,
+                    last_sent_time: 1700000102,
+                    shutup_time: 1700000999,
+                    title: '',
+                },
+                {
+                    group_id: 88888,
+                    user_id: 10003,
+                    nickname: '普通成员',
+                    card: '成员名片',
+                    role: 'member',
+                    level: 5,
+                    join_time: 1700000003,
+                    last_sent_time: 1700000103,
+                    shutup_time: 0,
+                    title: '潜水王',
+                },
+            ],
+        )
+
+        // getGroupMembers 已同步写入 memberInfoCache，单成员查询应直接命中缓存
+        const cachedMember = await adapter._getGroupMemberInfo(88888, 10003, false)
+        assert.equal(cachedMember?.title, '潜水王')
+        assert.equal(singleLookupCount, 0)
+
+        // 命中 fetcher 缓存，不会重新请求
+        const cachedList = await new Promise<any[]>((resolve) => {
+            adapter.getGroupMembers(88888, resolve)
+        })
+        assert.equal(cachedList.length, 3)
+        assert.equal(calls.length, 2)
+
+        // 成员加入事件应清理对应群缓存，下次拉取触发重新请求
+        for (const fn of listeners.get('nt/group-member-added') || []) {
+            await fn({ groupCode: 88888, memberUin: 10004 })
+        }
+        const refreshedAfterEvent = await new Promise<any[]>((resolve) => {
+            adapter.getGroupMembers(88888, resolve)
+        })
+        assert.equal(calls.length, 3)
+        assert.equal(refreshedAfterEvent.find((m) => m.user_id === 10002)?.card, '新管理名片')
+
+        // 修改群名片也应清理缓存
+        const cardRes = await adapter.setGroupCard(88888, 10002, '改名片')
+        assert.equal(cardRes.ok, true)
+        await new Promise<any[]>((resolve) => {
+            adapter.getGroupMembers(88888, resolve)
+        })
+        assert.equal(calls.length, 4)
+    } finally {
+        await adapter.stop().catch(() => {})
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})
