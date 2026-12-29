@@ -15,6 +15,8 @@ import {
 } from '../utils/ntSegmentConverter'
 import { createLlbotNtAdapter, LlbotNtContext } from '../adapters/llbotNtAdapter'
 import { encodeGroupMessageId, encodePrivateMessageId } from '../utils/milkyMessageId'
+import { encodeBytesField, encodeMessageField, encodeOidbBase, encodeVarintField } from '../utils/oidbPbMini'
+import { QQ_FRIEND_DND_SNS_FLAG_KEY } from '../utils/qqNotificationSync'
 import { emptyLoginForm } from '../providers/configManager'
 
 test('ntElementsToOicqSegments converts text, mention, image summary, reply, markdown, forward, and dice', async () => {
@@ -142,6 +144,20 @@ test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, delete
     const ctx: LlbotNtContext = {
         qqProtocol: {
             selfInfo: { uin: 10000, uid: 'u_self', nick: 'SelfBot' },
+            sendPB: async (cmd: string) => {
+                if (cmd === 'OidbSvcTrpcTcp.0xfd4_1') {
+                    const friendDnd = encodeMessageField(101, [
+                        encodeVarintField(3, 30001),
+                        encodeMessageField(10002, [
+                            encodeVarintField(1, QQ_FRIEND_DND_SNS_FLAG_KEY),
+                            encodeBytesField(2, Buffer.from([1, 2, 3, 4, 0xff])),
+                        ]),
+                    ])
+                    const body = Buffer.concat([encodeVarintField(3, 1), friendDnd])
+                    return { cmd, pb: encodeOidbBase(0xfd4, 1, body).toString('hex') }
+                }
+                return { cmd, pb: Buffer.alloc(0) }
+            },
         },
         app: {
             async sendMessage(_ctx, _peer, elements) {
@@ -379,6 +395,9 @@ test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, delete
         assert.equal(groupMsgMask, 3)
         const syncRes = await (adapter as any).syncNotificationSettings()
         assert.equal(syncRes.ok, true)
+        assert.equal(syncRes.syncedTotal, syncRes.syncedGroups + syncRes.syncedFriends)
+        const dmRoom: any = await new Promise((r) => (adapter as any).getRoom(30001, r))
+        assert.equal(dmRoom?.notifyMode, 4)
 
         // GFS rm/mv/rename
         const gfs = adapter.acquireGfs(20001)

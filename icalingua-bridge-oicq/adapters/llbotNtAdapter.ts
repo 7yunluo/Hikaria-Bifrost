@@ -63,6 +63,7 @@ import { setSilkRecordsDir, setSilkExternalDecoder } from '../utils/silkDecode'
 import { encodeAudioBufferToSilk, setSilkExternalEncoder } from '../utils/silkEncode'
 import { config } from '../providers/configManager'
 import { broadcast, broadcastDatabaseUpgradeProgress } from '../providers/socketIoProvider'
+import { decodeFriendDndIncPullResponse, decodeOidbBase, encodeFriendDndIncPullRequest } from '../utils/oidbPbMini'
 import {
     NT_AT_TYPE,
     NT_CHAT_TYPE,
@@ -313,6 +314,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
     const selfRecallTracker = createSelfRecallTracker()
     const memberInfoCache = new Map<string, { info: any; timestamp: number }>()
     const groupMaskCache = new Map<number, { mode: RoomNotifyMode; timestamp: number }>()
+    const friendModeCache = new Map<number, { mode: RoomNotifyMode; timestamp: number }>()
+    let friendModeCacheFetchedAt = 0
     let groupListCache: { groups: any[]; timestamp: number } | null = null
 
     const getFFmpeg = (): LlbotFFmpegApi | undefined => options.getFFmpeg?.() ?? ctx.get?.('ffmpeg')
@@ -426,6 +429,59 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         }
     }
 
+    const fetchFriendNotifyModes = async (forceUpdate = false): Promise<Map<number, RoomNotifyMode>> => {
+        if (typeof ctx.qqProtocol.sendPB !== 'function') return new Map()
+        if (
+            !forceUpdate &&
+            friendModeCacheFetchedAt > 0 &&
+            Date.now() - friendModeCacheFetchedAt < GROUP_LIST_CACHE_TTL
+        ) {
+            const snap = new Map<number, RoomNotifyMode>()
+            for (const [k, v] of friendModeCache) snap.set(k, v.mode)
+            return snap
+        }
+        const modes = new Map<number, RoomNotifyMode>()
+        let nextUin = 0
+        const seenCookies = new Set<number>()
+        for (let page = 0; page < 50; page++) {
+            const req = encodeFriendDndIncPullRequest(300, nextUin)
+            const rawResp = await ctx.qqProtocol.sendPB('OidbSvcTrpcTcp.0xfd4_1', req)
+            const base = decodeOidbBase(rawResp?.pb)
+            if (base.errorCode !== 0 || base.body.length === 0) break
+            const parsed = decodeFriendDndIncPullResponse(base.body)
+            for (const [friendUin, mode] of parsed.modes) {
+                modes.set(friendUin, mode)
+            }
+            if (parsed.isEnd || parsed.rawCount === 0 || parsed.nextUin <= 0 || seenCookies.has(parsed.nextUin)) {
+                break
+            }
+            seenCookies.add(parsed.nextUin)
+            nextUin = parsed.nextUin
+        }
+        if (modes.size > 0) {
+            const nowTs = Date.now()
+            friendModeCache.clear()
+            for (const [friendUin, mode] of modes) {
+                friendModeCache.set(friendUin, { mode, timestamp: nowTs })
+            }
+            friendModeCacheFetchedAt = nowTs
+        }
+        return modes
+    }
+
+    const resolveFriendNotifyMode = async (friendUin: number): Promise<RoomNotifyMode | null> => {
+        const cached = friendModeCache.get(friendUin)
+        if (cached && Date.now() - cached.timestamp < GROUP_LIST_CACHE_TTL) {
+            return cached.mode
+        }
+        try {
+            const modes = await fetchFriendNotifyModes(false)
+            return modes.get(friendUin) ?? null
+        } catch {
+            return cached?.mode ?? null
+        }
+    }
+
     const ensureRoomWithNotifyMode = async (roomId: number, fallbackName: string): Promise<Room> => {
         if (!storage) return createRoom(roomId, fallbackName)
         let room = await storage.getRoom(roomId)
@@ -436,6 +492,12 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 if (mode !== null) {
                     room.notifyMode = mode
                     room.priority = notifyModeToPriority(mode, true)
+                }
+            } else if (roomId > 0) {
+                const mode = await resolveFriendNotifyMode(roomId)
+                if (mode !== null) {
+                    room.notifyMode = mode
+                    room.priority = notifyModeToPriority(mode, false)
                 }
             }
             await storage.addRoom(room)
@@ -1888,11 +1950,26 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         syncedGroups++
                     }
                 }
+                let syncedFriends = 0
+                try {
+                    const friendModes = await fetchFriendNotifyModes(true)
+                    for (const [friendUin, mode] of friendModes) {
+                        const room = roomMap.get(friendUin)
+                        if (room && room.notifyMode !== mode) {
+                            const priority = notifyModeToPriority(mode, false)
+                            await storage.updateRoom(friendUin, { notifyMode: mode, priority })
+                            clients.updateRoom({ ...room, notifyMode: mode, priority })
+                            syncedFriends++
+                        }
+                    }
+                } catch (friendErr) {
+                    logger.warn?.('[llbot-nt] sync friend DND (0xfd4_1) failed:', friendErr)
+                }
                 const res = {
                     ok: true,
                     syncedGroups,
-                    syncedFriends: 0,
-                    syncedTotal: syncedGroups,
+                    syncedFriends,
+                    syncedTotal: syncedGroups + syncedFriends,
                 }
                 safeCall(resolve, res)
                 return res
