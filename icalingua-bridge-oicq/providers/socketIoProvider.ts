@@ -259,15 +259,7 @@ export const startBridgeServer = async (
         resetDraftSyncManager()
         resetStickerSyncManager()
 
-        io.disconnectSockets(true)
-        await new Promise<void>((resolve) => {
-            io.close(() => resolve())
-        })
-        if (httpServer.listening) {
-            await new Promise<void>((resolve) => {
-                httpServer.close(() => resolve())
-            })
-        }
+        await closeServerGracefully(io, httpServer)
         if (unix && fs.existsSync(unix)) {
             try {
                 fs.unlinkSync(unix)
@@ -286,6 +278,35 @@ export const startBridgeServer = async (
     return { io, httpServer, close }
 }
 
+const closeServerGracefully = async (io: Server | null, httpServer: HttpServer | null): Promise<void> => {
+    // 不调用 io.disconnectSockets(true)，避免向客户端发送 "41" (io server disconnect) 导致 socket.io-client 永久关闭自动重连
+    httpServer?.closeIdleConnections?.()
+    const forceCloseTimer = httpServer?.closeAllConnections
+        ? setTimeout(() => {
+              try {
+                  httpServer.closeAllConnections()
+              } catch {
+                  // 忽略已关闭的服务连接
+              }
+          }, 100)
+        : null
+    forceCloseTimer?.unref?.()
+
+    try {
+        if (io) {
+            await new Promise<void>((resolve) => {
+                io.close(() => resolve())
+            })
+        } else if (httpServer?.listening) {
+            await new Promise<void>((resolve) => {
+                httpServer.close(() => resolve())
+            })
+        }
+    } finally {
+        if (forceCloseTimer) clearTimeout(forceCloseTimer)
+    }
+}
+
 export const stopBridgeServer = async () => {
     const io = currentIo
     const httpServer = currentHttpServer
@@ -298,13 +319,7 @@ export const stopBridgeServer = async () => {
     resetDraftSyncManager()
     resetStickerSyncManager()
 
-    if (io) {
-        io.disconnectSockets(true)
-        await new Promise<void>((resolve) => io.close(() => resolve()))
-    }
-    if (httpServer?.listening) {
-        await new Promise<void>((resolve) => httpServer.close(() => resolve()))
-    }
+    await closeServerGracefully(io, httpServer)
 }
 
 export const init = (adapter: typeof oicqAdapter) => {

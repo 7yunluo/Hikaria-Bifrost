@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
+import WebSocket from 'ws'
+import * as ed from '@noble/ed25519'
 import {
     NT_AT_TYPE,
     NT_CHAT_TYPE,
@@ -20,7 +23,8 @@ import { encodeGroupMessageId, encodePrivateMessageId } from '../utils/milkyMess
 import { encodeBytesField, encodeMessageField, encodeOidbBase, encodeVarintField } from '../utils/oidbPbMini'
 import { QQ_FRIEND_DND_SNS_FLAG_KEY } from '../utils/qqNotificationSync'
 import { requestUpload, resetUploadCacheForTest, setTempDir, uploadFile } from '../utils/uploadFileManager'
-import { emptyLoginForm } from '../providers/configManager'
+import { configureBridge, emptyLoginForm, resetBridgeConfig } from '../providers/configManager'
+import { startBridgeServer } from '../providers/socketIoProvider'
 
 test('ntElementsToOicqSegments converts text, mention, image summary, reply, markdown, forward, and dice', async () => {
     const msg = {
@@ -1487,6 +1491,118 @@ test('llbotNtAdapter supports +1 media URLs (image & silk voice), chunked upload
     } finally {
         await adapter.stop().catch(() => {})
         resetUploadCacheForTest()
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})
+
+test('socketIoProvider closes without sending Socket.IO DISCONNECT packet (41) and allows same-port re-auth', async () => {
+    const getFreePort = () =>
+        new Promise<number>((resolve, reject) => {
+            const s = net.createServer()
+            s.once('error', reject)
+            s.listen(0, '127.0.0.1', () => {
+                const addr = s.address() as net.AddressInfo
+                s.close(() => resolve(addr.port))
+            })
+        })
+
+    const port = await getFreePort()
+    const privKey = ed.utils.randomPrivateKey()
+    const pubKey = Buffer.from(await ed.getPublicKey(privKey)).toString('hex')
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-sio-reload-'))
+
+    configureBridge(
+        {
+            host: '127.0.0.1',
+            port,
+            pubKey,
+            custom: false,
+            stickerSyncDir: path.join(tmpDir, 'stickers'),
+            draftSyncFile: path.join(tmpDir, 'drafts.json'),
+            scheduledMessagesFile: path.join(tmpDir, 'scheduled.json'),
+            scheduledMediaDir: path.join(tmpDir, 'scheduled_media'),
+        },
+        { ...emptyLoginForm, storageType: 'sqlite' },
+    )
+
+    const makeMockAdapter = (stampUrl: string) =>
+        new Proxy(
+            {
+                loggedIn: true,
+                disabledFeatures: ['IdLogin'],
+                supportsNotificationSync: false,
+                sendOnlineData: async () => {},
+                getRoamingStamp: (noCache: boolean, cb: (stamps: any[]) => void) => {
+                    if (typeof noCache === 'function') (noCache as any)([{ id: 0, url: stampUrl }])
+                    else cb?.([{ id: 0, url: stampUrl }])
+                },
+            } as Record<string, any>,
+            {
+                get(target, prop) {
+                    if (prop in target) return target[prop as string]
+                    if (typeof prop === 'string') return () => {}
+                    return undefined
+                },
+            },
+        )
+
+    const connectAndAuth = async (expectedUrl: string) => {
+        const receivedPackets: string[] = []
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/socket.io/?EIO=4&transport=websocket`)
+        const closedPromise = new Promise<void>((resolve) => ws.once('close', () => resolve()))
+        await new Promise<void>((resolve, reject) => {
+            const t = setTimeout(() => reject(new Error('ws auth timeout')), 5000)
+            ws.on('error', (err) => {
+                clearTimeout(t)
+                reject(err)
+            })
+            ws.on('message', async (raw) => {
+                const msg = raw.toString()
+                receivedPackets.push(msg)
+                if (msg.startsWith('0')) {
+                    ws.send('40')
+                } else if (msg.startsWith('42["requireAuth"')) {
+                    const [, salt] = JSON.parse(msg.slice(2))
+                    const sig = Buffer.from(await ed.sign(salt, privKey)).toString('hex')
+                    ws.send(`42${JSON.stringify(['auth', sig, 'main', true])}`)
+                } else if (msg.startsWith('42["authSucceed"')) {
+                    ws.send('420["getRoamingStamp",false]')
+                } else if (msg.startsWith('430')) {
+                    const [stamps] = JSON.parse(msg.slice(3))
+                    assert.deepEqual(stamps, [{ id: 0, url: expectedUrl }])
+                    clearTimeout(t)
+                    resolve()
+                }
+            })
+        })
+        return { ws, receivedPackets, closedPromise }
+    }
+
+    let server1: Awaited<ReturnType<typeof startBridgeServer>> | null = null
+    let server2: Awaited<ReturnType<typeof startBridgeServer>> | null = null
+    try {
+        server1 = await startBridgeServer(makeMockAdapter('https://example.com/v1.png') as any, { managedLogin: true })
+        const c1 = await connectAndAuth('https://example.com/v1.png')
+        await server1.close()
+        server1 = null
+        await c1.closedPromise
+        // 关键断言：服务端不得下发 "41" (io server disconnect)，否则 socket.io-client 会永久停止自动重连
+        assert.equal(
+            c1.receivedPackets.some((p) => p === '41' || p.startsWith('41')),
+            false,
+            `unexpected Socket.IO disconnect packet: ${JSON.stringify(c1.receivedPackets)}`,
+        )
+
+        server2 = await startBridgeServer(makeMockAdapter('https://example.com/v2.png') as any, { managedLogin: true })
+        const c2 = await connectAndAuth('https://example.com/v2.png')
+        c2.ws.close()
+        await c2.closedPromise
+        await server2.close()
+        server2 = null
+    } finally {
+        await server1?.close().catch(() => {})
+        await server2?.close().catch(() => {})
+        resetBridgeConfig()
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })

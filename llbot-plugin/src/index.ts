@@ -140,16 +140,15 @@ class HikariaBifrostService extends Service {
     const staticDir = path.join(__dirname, 'static', 'file-manager')
     const recordsDir = path.join(dataDir, 'records')
 
-    // 先启动服务监听，再连接存储并上线，确保异常时能干净释放
-    const server = await startBridgeServer(adapter as any, {
-      managedLogin: true,
-      staticDir: fs.existsSync(staticDir) ? staticDir : undefined,
-      recordsDir,
-    })
-    this.server = server
-
+    // 先完成存储连接与上线就绪，再对外监听，避免客户端热重载重连时撞上未登录态
     try {
       await adapter.start()
+      const server = await startBridgeServer(adapter as any, {
+        managedLogin: true,
+        staticDir: fs.existsSync(staticDir) ? staticDir : undefined,
+        recordsDir,
+      })
+      this.server = server
       logger.info?.(
         `Hikaria-Bifrost plugin started on ${this.config.unix || `${this.config.host}:${this.config.port}`} (dataDir=${dataDir}, storage=${this.config.storage.type})`,
       )
