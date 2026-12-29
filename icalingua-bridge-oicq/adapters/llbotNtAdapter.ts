@@ -52,7 +52,7 @@ import {
     prioritizeSyncTargets,
     shouldUpdateRoomLastMessage,
 } from '../utils/historySync'
-import createProcessMessage from '../utils/processMessage'
+import createProcessMessage, { registerSilkDecodeCompleter } from '../utils/processMessage'
 import createRoom from '../utils/createRoom'
 import formatDate from '../utils/formatDate'
 import clients from '../utils/clients'
@@ -1479,6 +1479,14 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             storage = createStorageInstance(uin, loginForm, dataDir)
             adapterImpl.storage = storage
             await storage.connect()
+            const activeStorage = storage
+            // 异步 SILK 解码完成后需回写数据库并通知客户端 renewMessage，否则消息会一直停留在 decoding 占位态
+            registerSilkDecodeCompleter({
+                replaceMessage: (roomId, messageId, message) =>
+                    activeStorage.replaceMessage(roomId, messageId, message),
+                renewMessage: (roomId, messageId, message) => clients.renewMessage(roomId, messageId, message),
+                getMessage: (roomId, messageId) => activeStorage.getMessage(roomId, messageId),
+            })
             adapterImpl.loggedIn = true
             nickname = ctx.qqProtocol.selfInfo.nick || nickname
 
@@ -1528,6 +1536,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     dispose?.()
                 } catch {}
             }
+            registerSilkDecodeCompleter(null)
             setSilkExternalDecoder(null)
             setSilkExternalEncoder(null)
 

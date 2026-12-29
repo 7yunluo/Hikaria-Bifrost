@@ -40,7 +40,7 @@ const getErrorMessage = (error: unknown) => (error instanceof Error ? error.mess
 
 let silkDecodeCompleter: SilkDecodeCompleter | null = null
 
-export const registerSilkDecodeCompleter = (completer: SilkDecodeCompleter) => {
+export const registerSilkDecodeCompleter = (completer: SilkDecodeCompleter | null) => {
     silkDecodeCompleter = completer
 }
 

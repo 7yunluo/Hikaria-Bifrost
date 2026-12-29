@@ -2496,3 +2496,186 @@ test('llbotNtAdapter fetchHistory deduplicates, updates room summary, and fetch7
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
+
+test('llbotNtAdapter completes async SILK decoding via renewMessage and persists the OGG filename', async () => {
+    const http = await import('node:http')
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-silk-decode-test-'))
+    const rawSilk = Buffer.from('#!SILK_V3fake-audio-data')
+    const expectedOggName = `${crypto.createHash('md5').update(rawSilk).digest('hex')}.ogg`
+
+    const audioServer = http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' })
+        res.end(rawSilk)
+    })
+    await new Promise<void>((resolve) => audioServer.listen(0, '127.0.0.1', () => resolve()))
+    const audioAddr = audioServer.address()
+    const audioPort = typeof audioAddr === 'object' && audioAddr ? audioAddr.port : 0
+
+    const privKey = ed.utils.randomPrivateKey()
+    const pubKeyHex = Buffer.from(await ed.getPublicKey(privKey)).toString('hex')
+    const port = await new Promise<number>((resolve, reject) => {
+        const probe = net.createServer()
+        probe.listen(0, '127.0.0.1', () => {
+            const addr = probe.address()
+            if (addr && typeof addr === 'object') {
+                probe.close(() => resolve(addr.port))
+            } else {
+                probe.close(() => reject(new Error('failed to allocate port')))
+            }
+        })
+        probe.on('error', reject)
+    })
+
+    configureBridge({
+        host: '127.0.0.1',
+        port,
+        pubKey: pubKeyHex,
+        serverToken: '',
+        dataDir: tmpDir,
+        autoSyncNotificationSettings: false,
+    })
+
+    const listeners = new Map<string, Set<(...args: any[]) => any>>()
+    const ctx: LlbotNtContext = {
+        qqProtocol: {
+            selfInfo: { uin: 10000, uid: 'u_self', nick: 'SelfBot' },
+        },
+        app: {
+            sendMessage: async () => {
+                throw new Error('unexpected sendMessage')
+            },
+        },
+        store: {
+            getMsgBySeq: () => undefined,
+        },
+        ntUserApi: {
+            getUidByUin: async (u: number) => `u_${u}`,
+        },
+        ntFriendApi: {
+            getFriendByUin: async () => null,
+            isFriend: async () => true,
+        },
+        ntGroupApi: {
+            getGroup: async () => ({ groupCode: 20001, groupName: 'AudioGroup', msgMask: 1 }),
+            getGroups: async () => [],
+        },
+        ntMsgApi: {},
+        ntFileApi: {
+            getImageUrl: async () => '',
+            getPttUrl: async () => `http://127.0.0.1:${audioPort}/voice.silk`,
+            getVideoUrl: async () => '',
+        },
+        on(event, listener) {
+            let set = listeners.get(event)
+            if (!set) {
+                set = new Set()
+                listeners.set(event, set)
+            }
+            set.add(listener)
+            return () => set!.delete(listener)
+        },
+    }
+
+    let transcodeCalled = 0
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        dataDir: tmpDir,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+        getFFmpeg: () => ({
+            version: () => '7.0',
+            silkVersion: () => '1.0.9',
+            probe: async () => ({ width: 0, height: 0, duration: 1, format: 'silk', size: rawSilk.length }),
+            decodeAudio: async () => Buffer.alloc(0),
+            encodeAudio: async () => {},
+            transcodeAudio: async (_inputPath: string, outputPath: string) => {
+                transcodeCalled++
+                await fs.promises.writeFile(outputPath, Buffer.from('OggS-fake'))
+            },
+            thumbnail: async () => Buffer.alloc(0),
+        }),
+    })
+
+    let server: Awaited<ReturnType<typeof startBridgeServer>> | null = null
+    let ws: WebSocket | null = null
+    const events: Array<{ name: string; args: any[] }> = []
+
+    try {
+        await adapter.start()
+        const storage = (adapter as any).storage
+        server = await startBridgeServer(adapter as any, { managedLogin: true })
+
+        await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('timeout waiting for auth')), 5000)
+            ws = new WebSocket(`ws://127.0.0.1:${port}/socket.io/?EIO=4&transport=websocket`)
+            ws.on('error', reject)
+            ws.on('message', async (raw) => {
+                const msg = raw.toString()
+                if (msg.startsWith('0')) {
+                    ws!.send('40')
+                } else if (msg.startsWith('42["requireAuth"')) {
+                    const [, salt] = JSON.parse(msg.slice(2))
+                    const sig = Buffer.from(await ed.sign(salt, privKey)).toString('hex')
+                    ws!.send(`42${JSON.stringify(['auth', sig, 'main', true])}`)
+                } else if (msg.startsWith('42[')) {
+                    const [name, ...args] = JSON.parse(msg.slice(2))
+                    events.push({ name, args })
+                    if (name === 'setAllRooms') {
+                        clearTimeout(timer)
+                        resolve()
+                    }
+                }
+            })
+        })
+
+        const pttMsgId = encodeGroupMessageId(20001, 30001, 901, 0)
+        for (const fn of listeners.get('nt/message-created') || []) {
+            await fn({
+                message: {
+                    msgId: '901',
+                    msgTime: 1700000901,
+                    msgSeq: 901,
+                    msgRandom: 0,
+                    senderUid: 'u_alice',
+                    senderUin: 30001,
+                    peerUid: '20001',
+                    peerUin: 20001,
+                    peerName: 'AudioGroup',
+                    sendNickName: 'Alice',
+                    chatType: NT_CHAT_TYPE.Group,
+                    elements: [
+                        {
+                            elementType: NT_ELEMENT_TYPE.Ptt,
+                            pttElement: { fileUuid: 'ptt-901', duration: 3 },
+                        },
+                    ],
+                },
+            })
+        }
+
+        await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('timeout waiting for renewMessage')), 5000)
+            const check = () => {
+                if (events.some((e) => e.name === 'renewMessage' && e.args[0]?.messageId === pttMsgId)) {
+                    clearTimeout(timer)
+                    resolve()
+                    return
+                }
+                setTimeout(check, 15)
+            }
+            check()
+        })
+
+        assert.equal(transcodeCalled, 1)
+        const renewEv = events.find((e) => e.name === 'renewMessage' && e.args[0]?.messageId === pttMsgId)!
+        assert.equal(renewEv.args[0].message.file.url, expectedOggName)
+        const storedMsg = await storage.getMessage(-20001, pttMsgId)
+        assert.equal(storedMsg.file.url, expectedOggName)
+    } finally {
+        ws?.close()
+        audioServer.close()
+        await server?.close().catch(() => {})
+        await adapter.stop().catch(() => {})
+        resetBridgeConfig()
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})

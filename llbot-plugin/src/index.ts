@@ -132,7 +132,10 @@ class HikariaBifrostService extends Service {
       loginForm,
       dataDir,
       audioGain: this.config.audioGain,
-      getFFmpeg: () => this.ffmpegApi ?? ((this.ctx as any).get?.('ffmpeg') as LlbotFFmpegApi | undefined),
+      getFFmpeg: () =>
+        this.ffmpegApi ??
+        ((this.ctx as any).get?.('ffmpeg') as LlbotFFmpegApi | undefined) ??
+        ((this.ctx as any).ffmpeg as LlbotFFmpegApi | undefined),
       logger,
     })
     this.adapter = adapter
