@@ -317,6 +317,132 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
     const friendModeCache = new Map<number, { mode: RoomNotifyMode; timestamp: number }>()
     let friendModeCacheFetchedAt = 0
     let groupListCache: { groups: any[]; timestamp: number } | null = null
+    // 强制刷新 rkey 冷却时间，避免多张过期图片同时 onImageError 时反复发包
+    const FORCED_RKEY_REFRESH_COOLDOWN_MS = 15_000
+    let lastForcedRkeyRefreshAt = 0
+    let fallbackRkeyCache: { private_rkey: string; group_rkey: string; expired_time: number } | null = null
+
+    const normalizeRkeyValue = (rawRkey?: string): string => {
+        if (!rawRkey) return ''
+        return rawRkey
+            .trim()
+            .replace(/^[?&]+/, '')
+            .replace(/^rkey=/, '')
+    }
+
+    const applyRkeyToNtUrl = (rawUrl: string, rawRkey?: string): string => {
+        const value = normalizeRkeyValue(rawRkey)
+        if (!value) return rawUrl
+        if (/[?&]rkey=/i.test(rawUrl)) {
+            return rawUrl.replace(/([?&])rkey=[^&#]*/i, `$1rkey=${value}`)
+        }
+        const hashIdx = rawUrl.indexOf('#')
+        const base = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl
+        const hash = hashIdx >= 0 ? rawUrl.slice(hashIdx) : ''
+        const sep = base.includes('?') ? '&' : '?'
+        return `${base}${sep}rkey=${value}${hash}`
+    }
+
+    const isEmptyMd5LegacyPicUrl = (url: string): boolean =>
+        /^https?:\/\/[^/]+\/gchatpic_new\/0\/0-0-\/0(?:$|[?#])/i.test(url)
+
+    const getFreshRkeyData = async (
+        forceRefresh = false,
+    ): Promise<{ private_rkey: string; group_rkey: string } | null> => {
+        const nowMs = Date.now()
+        const shouldForce = forceRefresh && nowMs - lastForcedRkeyRefreshAt >= FORCED_RKEY_REFRESH_COOLDOWN_MS
+        const rkeyManager = ctx.ntFileApi?.rkeyManager
+        if (rkeyManager && typeof rkeyManager.getRkey === 'function') {
+            if (shouldForce) lastForcedRkeyRefreshAt = nowMs
+            try {
+                const data = await rkeyManager.getRkey(shouldForce)
+                if (data && (data.private_rkey || data.group_rkey)) {
+                    return {
+                        private_rkey: data.private_rkey || '',
+                        group_rkey: data.group_rkey || '',
+                    }
+                }
+            } catch {
+                // rkey 刷新失败时继续尝试回退 getRKey
+            }
+        }
+        const nowSec = nowMs / 1000
+        if (
+            !shouldForce &&
+            fallbackRkeyCache &&
+            (fallbackRkeyCache.private_rkey || fallbackRkeyCache.group_rkey) &&
+            nowSec < fallbackRkeyCache.expired_time
+        ) {
+            return fallbackRkeyCache
+        }
+        if (typeof ctx.ntFileApi?.getRKey === 'function') {
+            if (shouldForce) lastForcedRkeyRefreshAt = nowMs
+            try {
+                const res = await ctx.ntFileApi.getRKey()
+                if (res && (res.privateRKey || res.groupRKey || res.private_rkey || res.group_rkey)) {
+                    fallbackRkeyCache = {
+                        private_rkey: res.privateRKey || res.private_rkey || '',
+                        group_rkey: res.groupRKey || res.group_rkey || '',
+                        expired_time: Number(res.expiredTime || res.expired_time || nowSec + 3600),
+                    }
+                    return fallbackRkeyCache
+                }
+            } catch {
+                return fallbackRkeyCache
+            }
+        }
+        return fallbackRkeyCache
+    }
+
+    const replaceNtImageRkey = async (url: string, forceRefresh = false): Promise<string> => {
+        if (typeof url !== 'string' || !url.includes('/download')) return url
+        try {
+            const parsed = new URL(url)
+            if (
+                (parsed.hostname !== 'multimedia.nt.qq.com.cn' && parsed.hostname !== 'gchat.qpic.cn') ||
+                parsed.pathname !== '/download'
+            ) {
+                return url
+            }
+            const appid = parsed.searchParams.get('appid')
+            if (appid !== '1406' && appid !== '1407') return url
+            const rkeyData = await getFreshRkeyData(forceRefresh)
+            const rkey = appid === '1406' ? rkeyData?.private_rkey : rkeyData?.group_rkey
+            return rkey ? applyRkeyToNtUrl(url, rkey) : url
+        } catch {
+            return url
+        }
+    }
+
+    const processMessageRkey = async (message: Message | null | undefined): Promise<void> => {
+        if (!message) return
+        if (message.file?.url) {
+            message.file.url = await replaceNtImageRkey(message.file.url)
+        }
+        if (Array.isArray(message.files)) {
+            for (const file of message.files) {
+                if (file?.url) {
+                    file.url = await replaceNtImageRkey(file.url)
+                }
+            }
+        }
+        if (message.replyMessage?.file?.url) {
+            message.replyMessage.file.url = await replaceNtImageRkey(message.replyMessage.file.url)
+        }
+        if (Array.isArray((message.replyMessage as any)?.files)) {
+            for (const file of (message.replyMessage as any).files) {
+                if (file?.url) {
+                    file.url = await replaceNtImageRkey(file.url)
+                }
+            }
+        }
+    }
+
+    const processMessagesRkey = async (messages: Message[]): Promise<void> => {
+        for (const message of messages) {
+            await processMessageRkey(message)
+        }
+    }
 
     const getFFmpeg = (): LlbotFFmpegApi | undefined => options.getFFmpeg?.() ?? ctx.get?.('ffmpeg')
 
@@ -534,11 +660,23 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
 
     const segmentDeps = {
         getImageUrl: async (picElement: any, message: NtMessageLike) => {
-            return await ctx.ntFileApi.getImageUrl(picElement.originImageUrl || '', picElement.md5HexStr || '', {
+            const isGroup = message.chatType === NT_CHAT_TYPE.Group
+            const url = await ctx.ntFileApi.getImageUrl(picElement.originImageUrl || '', picElement.md5HexStr || '', {
                 fileUuid: picElement.fileUuid,
-                isGroup: message.chatType === NT_CHAT_TYPE.Group,
+                isGroup,
                 peerUid: message.peerUid,
+                fileSize: picElement.fileSize,
+                fileName: picElement.fileName,
+                picWidth: picElement.picWidth,
+                picHeight: picElement.picHeight,
+                picType: picElement.picType,
             })
+            if (isEmptyMd5LegacyPicUrl(url) && picElement.fileUuid && !/^\d+$/.test(String(picElement.fileUuid))) {
+                const appid = isGroup ? '1407' : '1406'
+                const fallbackBase = `https://multimedia.nt.qq.com.cn/download?appid=${appid}&fileid=${picElement.fileUuid}&spec=0`
+                return await replaceNtImageRkey(fallbackBase)
+            }
+            return url
         },
         getPttUrl: async (pttElement: any, message: NtMessageLike) => {
             return await ctx.ntFileApi.getPttUrl(pttElement.fileUuid, message.chatType === NT_CHAT_TYPE.Group)
@@ -1126,6 +1264,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     msg = await storage?.getMessage(roomId, altId)
                 }
             }
+            await processMessageRkey(msg)
             return msg
         },
         async getMsg(messageId: string) {
@@ -1271,18 +1410,32 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             }
         },
         async getNTPicURLbyFileid(fileId: string, appid: string, resolve: (url: string) => void) {
-            try {
-                const isGroup = String(appid) === '1407'
-                const url = await ctx.ntFileApi.getImageUrl('', '', {
-                    fileUuid: fileId,
-                    isGroup,
-                    peerUid: '',
-                })
-                safeCall(resolve, url || '')
-                return url || ''
-            } catch {
+            const normalizedFileId = String(fileId || '').trim()
+            if (!normalizedFileId) {
                 safeCall(resolve, '')
                 return ''
+            }
+            const normalizedAppid = String(appid || '').trim() || '1407'
+            const rawPath = `/download?appid=${normalizedAppid}&fileid=${normalizedFileId}&spec=0`
+            const baseUrl = `https://multimedia.nt.qq.com.cn${rawPath}`
+            try {
+                // 优先直接刷新 rkey 拼装下载 URL，避免空 md5 掉入 ntFileApi.getImageUrl 的 gchatpic_new/0/0-0-/0 兜底
+                const refreshedUrl = await replaceNtImageRkey(baseUrl, true)
+                if (refreshedUrl !== baseUrl) {
+                    safeCall(resolve, refreshedUrl)
+                    return refreshedUrl
+                }
+                const fallbackUrl = await ctx.ntFileApi?.getImageUrl?.(rawPath, '', {
+                    fileUuid: normalizedFileId,
+                    isGroup: normalizedAppid === '1407',
+                    peerUid: '',
+                })
+                const result = fallbackUrl && !isEmptyMd5LegacyPicUrl(fallbackUrl) ? fallbackUrl : baseUrl
+                safeCall(resolve, result)
+                return result
+            } catch {
+                safeCall(resolve, baseUrl)
+                return baseUrl
             }
         },
         async validateMessageSearchIndex() {
@@ -2114,6 +2267,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
 
                 const refreshed =
                     (await storage.fetchMessages(roomId, {}, (Number(currentLoadedMessagesCount) || 0) + 20)) || []
+                await processMessagesRkey(refreshed)
                 clients.setMessages(roomId, refreshed)
                 const phase = state.stopRequested ? 'stopped' : fetchError ? 'error' : 'done'
                 clients.roomHistoryProgress({
@@ -2768,6 +2922,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 }
             }
             const messages = (await storage?.fetchMessages(roomId, options || {}, options?.limit || 20)) || []
+            await processMessagesRkey(messages)
             safeCall(callback, messages)
         },
         async fetchMessagesAround(
@@ -2778,7 +2933,9 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             _client: Socket,
             callback: (messages: Message[]) => void,
         ) {
-            safeCall(callback, (await storage?.fetchMessagesAround(roomId, messageId, before, after)) || [])
+            const messages = (await storage?.fetchMessagesAround(roomId, messageId, before, after)) || []
+            await processMessagesRkey(messages)
+            safeCall(callback, messages)
         },
         async fetchImageMessages(
             roomId: number,
@@ -2787,7 +2944,9 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             _client: Socket,
             callback: (messages: Message[]) => void,
         ) {
-            safeCall(callback, (await storage?.fetchImageMessages(roomId, pagination, 20, endTime)) || [])
+            const messages = (await storage?.fetchImageMessages(roomId, pagination, 20, endTime)) || []
+            await processMessagesRkey(messages)
+            safeCall(callback, messages)
         },
         async fetchMessageCalendar(
             roomId: number,
@@ -2797,6 +2956,11 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             const offset = normalizeCalendarTzOffsetMinutes(tzOffsetMinutes)
             try {
                 const days = (await storage?.fetchMessageCalendar?.(roomId, offset)) || []
+                for (const day of days) {
+                    if (day.previewImageUrl) {
+                        day.previewImageUrl = await replaceNtImageRkey(day.previewImageUrl)
+                    }
+                }
                 safeCall(callback, { roomId, tzOffsetMinutes: offset, days: sortCalendarDaysAscending(days) })
             } catch {
                 safeCall(callback, { roomId, tzOffsetMinutes: offset, days: [] })
@@ -2822,10 +2986,10 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             _client: Socket,
             callback: (messages: Message[]) => void,
         ) {
-            safeCall(
-                callback,
-                (await storage?.fetchMessagesBySender(roomId, String(senderId), pagination, 20, snapshotTime)) || [],
-            )
+            const messages =
+                (await storage?.fetchMessagesBySender(roomId, String(senderId), pagination, 20, snapshotTime)) || []
+            await processMessagesRkey(messages)
+            safeCall(callback, messages)
         },
         async searchMessages(
             roomId: number,
@@ -2837,10 +3001,18 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             _client: Socket,
             callback: (messages: Message[]) => void,
         ) {
-            safeCall(
-                callback,
-                (await storage?.searchMessages(roomId, keyword, pagination, 20, senderId, startTime, endTime)) || [],
-            )
+            const messages =
+                (await storage?.searchMessages(
+                    roomId,
+                    keyword,
+                    pagination,
+                    20,
+                    senderId === undefined ? undefined : String(senderId),
+                    startTime,
+                    endTime,
+                )) || []
+            await processMessagesRkey(messages)
+            safeCall(callback, messages)
         },
         updateMessage(roomId: number, messageId: string, message: object) {
             return storage?.updateMessage(roomId, messageId, message)
@@ -2869,11 +3041,13 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             const resolve = typeof fileNameOrResolve === 'function' ? fileNameOrResolve : maybeResolve
             try {
                 const res = await ctx.ntMsgApi.getForwardedMsgs(resId)
-                const list: NtMessageLike[] = Array.isArray(res?.messages)
-                    ? res.messages
-                    : Array.isArray(res)
-                      ? res
-                      : []
+                const list: NtMessageLike[] = Array.isArray(res?.msgList)
+                    ? res.msgList
+                    : Array.isArray(res?.messages)
+                      ? res.messages
+                      : Array.isArray(res)
+                        ? res
+                        : []
                 const out: any[] = []
                 for (const m of list) {
                     const { message } = await convertNtMessageToIca(m, 0, true)

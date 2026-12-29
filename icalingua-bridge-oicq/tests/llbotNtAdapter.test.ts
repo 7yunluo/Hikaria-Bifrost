@@ -553,3 +553,246 @@ test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, delete
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
+
+test('llbotNtAdapter refreshes historical NT image rkeys, fixes getNTPicURLbyFileid, falls back on empty md5 url, and parses getForwardedMsgs msgList', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-nt-img-test-'))
+    const listeners = new Map<string, Set<(...args: any[]) => any>>()
+    const rkeyRefreshCalls: boolean[] = []
+    let currentGroupRkey = '&rkey=GROUP_FRESH_1'
+    let currentPrivateRkey = '&rkey=PRIV_FRESH_1'
+
+    const ctx: LlbotNtContext = {
+        qqProtocol: {
+            selfInfo: { uin: 10000, uid: 'u_self', nick: 'SelfBot' },
+        },
+        app: {
+            async sendMessage() {
+                throw new Error('not used')
+            },
+        },
+        store: {
+            getMsgBySeq: () => undefined,
+        },
+        ntUserApi: {
+            getUidByUin: async (uin: number) => `u_${uin}`,
+            getUserByUin: async (uin: number) => ({ uin, nick: `User${uin}` }),
+        },
+        ntFriendApi: {
+            getFriends: async () => [{ uin: 30001, nick: 'Friend1', remark: '' }],
+            getFriendByUin: async (uin: number) => ({ uin, nick: `Friend${uin}`, remark: '' }),
+            isFriend: async () => true,
+        },
+        ntGroupApi: {
+            getGroups: async () => [
+                { groupCode: 20001, groupName: 'TestGroup', memberCount: 2, maxMemberCount: 100, msgMask: 1 },
+            ],
+            getGroup: async () => ({
+                groupCode: 20001,
+                groupName: 'TestGroup',
+                memberCount: 2,
+                maxMemberCount: 100,
+                msgMask: 1,
+            }),
+            getGroupMembers: async () => [],
+        },
+        ntMsgApi: {
+            getSingleMsg: async () => ({ msgList: [] }),
+            getMsgsBySeqAndCount: async () => ({ msgList: [] }),
+            getLatestMsgSeq: async () => 0,
+            setMsgRead: async () => {},
+            getForwardedMsgs: async () => ({
+                msgList: [
+                    {
+                        msgId: 'fwd-1',
+                        msgTime: 1700000010,
+                        msgSeq: 1,
+                        msgRandom: 0,
+                        senderUid: 'u_12345',
+                        senderUin: 12345,
+                        peerUid: '20001',
+                        peerUin: 20001,
+                        sendNickName: 'Alice',
+                        chatType: NT_CHAT_TYPE.Group,
+                        elements: [
+                            {
+                                elementType: NT_ELEMENT_TYPE.Pic,
+                                picElement: {
+                                    fileUuid: 'EhQ_fwd_uuid',
+                                    originImageUrl: '',
+                                    md5HexStr: '',
+                                    picWidth: 100,
+                                    picHeight: 100,
+                                    picSubType: 0,
+                                },
+                            },
+                        ],
+                    },
+                ],
+            }),
+        },
+        ntFileApi: {
+            rkeyManager: {
+                getRkey: async (refresh = false) => {
+                    rkeyRefreshCalls.push(refresh)
+                    return {
+                        group_rkey: currentGroupRkey,
+                        private_rkey: currentPrivateRkey,
+                        expired_time: Math.floor(Date.now() / 1000) + 3600,
+                    }
+                },
+            },
+            // 模拟 ntqq-protocol 在 originImageUrl 与 md5HexStr 为空时的兜底行为
+            getImageUrl: async (originImageUrl: string, md5HexStr: string) => {
+                if (!originImageUrl) {
+                    return `https://gchat.qpic.cn/gchatpic_new/0/0-0-${(md5HexStr || '').toUpperCase()}/0`
+                }
+                return `https://multimedia.nt.qq.com.cn${originImageUrl}`
+            },
+            getPttUrl: async () => '',
+            getVideoUrl: async () => '',
+        },
+        ntWebApi: {
+            getCookies: async () => '',
+        },
+        on(event, listener) {
+            let set = listeners.get(event)
+            if (!set) {
+                set = new Set()
+                listeners.set(event, set)
+            }
+            set.add(listener)
+            return () => set!.delete(listener)
+        },
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+        dataDir: tmpDir,
+    })
+
+    try {
+        process.env.ICALINGUA_SQLITE_DRIVER = 'node:sqlite'
+        await adapter.start()
+
+        // 1. getNTPicURLbyFileid 正确拼装新鲜 rkey，且 15s 冷却内不重复强制刷新
+        const gUrl1 = await new Promise<string>((r) =>
+            (adapter as any).getNTPicURLbyFileid('EhQ_test_fileid', '1407', r),
+        )
+        assert.equal(
+            gUrl1,
+            'https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=EhQ_test_fileid&spec=0&rkey=GROUP_FRESH_1',
+        )
+        assert.ok(!gUrl1.includes('0-0-/0'))
+        assert.equal(rkeyRefreshCalls[0], true)
+
+        const pUrl = await new Promise<string>((r) =>
+            (adapter as any).getNTPicURLbyFileid('EhQ_priv_fileid', '1406', r),
+        )
+        assert.equal(
+            pUrl,
+            'https://multimedia.nt.qq.com.cn/download?appid=1406&fileid=EhQ_priv_fileid&spec=0&rkey=PRIV_FRESH_1',
+        )
+        assert.equal(rkeyRefreshCalls[1], false)
+
+        const emptyUrl = await new Promise<string>((r) => (adapter as any).getNTPicURLbyFileid('', '1407', r))
+        assert.equal(emptyUrl, '')
+
+        // 2. getForwardMsg 正确解析 { msgList } 且 segmentDeps.getImageUrl 对空 md5 兜底回退 NT download URL
+        const fwdMsgs: any[] = await new Promise((r) => (adapter as any).getForwardMsg('res-1', '', r))
+        assert.equal(fwdMsgs.length, 1)
+        assert.equal(
+            fwdMsgs[0].file?.url,
+            'https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=EhQ_fwd_uuid&spec=0&rkey=GROUP_FRESH_1',
+        )
+
+        // 3. 写入带旧 rkey 的历史消息（含 replyMessage 与多图）
+        const msgId1 = encodeGroupMessageId(20001, 12345, 501, 0)
+        const oldGroupUrl = 'https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=EhQ_g1&spec=0&rkey=OLD_G'
+        const oldPrivateUrl = 'https://gchat.qpic.cn/download?appid=1406&fileid=EhQ_p1&spec=0&rkey=OLD_P'
+        const legacyUrl = 'https://gchat.qpic.cn/gchatpic_new/0/0-0-0123456789ABCDEF0123456789ABCDEF/0'
+        await (adapter as any).addRoom({
+            roomId: -20001,
+            roomName: 'TestGroup',
+            users: [],
+            unreadCount: 0,
+            priority: 2,
+            lastMessage: { content: 'old', username: 'Alice', timestamp: '12:00' },
+        })
+        await (adapter as any).appendSystemMessage(-20001, {
+            _id: msgId1,
+            content: 'hist pic keyword_rkey',
+            senderId: 12345,
+            username: 'Alice',
+            date: '2026-12-29',
+            time: 1700000100000,
+            timestamp: '12:00',
+            file: { type: 'image/jpeg', url: oldGroupUrl },
+            files: [
+                { type: 'image/jpeg', url: oldGroupUrl },
+                { type: 'image/jpeg', url: legacyUrl },
+            ],
+            replyMessage: {
+                _id: 'reply-1',
+                content: 'orig',
+                senderId: 12345,
+                username: 'Alice',
+                file: { type: 'image/jpeg', url: oldPrivateUrl },
+                files: [{ type: 'image/jpeg', url: oldPrivateUrl }],
+            },
+        })
+
+        // 切换新 rkey 并验证全部读取出口均已刷新
+        currentGroupRkey = '&rkey=GROUP_FRESH_2'
+        currentPrivateRkey = '&rkey=PRIV_FRESH_2'
+        const expectG = 'https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=EhQ_g1&spec=0&rkey=GROUP_FRESH_2'
+        const expectP = 'https://gchat.qpic.cn/download?appid=1406&fileid=EhQ_p1&spec=0&rkey=PRIV_FRESH_2'
+
+        const assertMessageRefreshed = (m: any) => {
+            assert.equal(m.file?.url, expectG)
+            assert.equal(m.files?.[0]?.url, expectG)
+            assert.equal(m.files?.[1]?.url, legacyUrl)
+            assert.equal(m.replyMessage?.file?.url, expectP)
+            assert.equal(m.replyMessage?.files?.[0]?.url, expectP)
+        }
+
+        const single = await adapter.getMessageFromStorage(-20001, msgId1)
+        assertMessageRefreshed(single)
+
+        const fetched: any[] = await new Promise((r) => (adapter as any).fetchMessages(-20001, {}, null, r))
+        assertMessageRefreshed(fetched[0])
+
+        const around: any[] = await new Promise((r) =>
+            (adapter as any).fetchMessagesAround(-20001, msgId1, 2, 2, null, r),
+        )
+        assertMessageRefreshed(around[0])
+
+        const imgs: any[] = await new Promise((r) =>
+            (adapter as any).fetchImageMessages(-20001, undefined, undefined, null, r),
+        )
+        assertMessageRefreshed(imgs[0])
+
+        const bySender: any[] = await new Promise((r) =>
+            (adapter as any).fetchMessagesBySender(-20001, 12345, undefined, undefined, null, r),
+        )
+        assertMessageRefreshed(bySender[0])
+
+        const searched: any[] = await new Promise((r) =>
+            (adapter as any).searchMessages(-20001, 'keyword_rkey', undefined, 12345, undefined, undefined, null, r),
+        )
+        assertMessageRefreshed(searched[0])
+
+        const cal: any = await new Promise((r) => (adapter as any).fetchMessageCalendar(-20001, 480, r))
+        assert.ok(Array.isArray(cal.days))
+        for (const d of cal.days) {
+            if (d.previewImageUrl) {
+                assert.equal(d.previewImageUrl, expectG)
+            }
+        }
+
+        await adapter.stop()
+    } finally {
+        await adapter.stop().catch(() => {})
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})
