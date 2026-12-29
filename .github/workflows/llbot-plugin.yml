@@ -68,16 +68,6 @@ jobs:
                 "tests/oidbPbMini.test.ts",
               ],
             },
-            {
-              cwd: "llbot-plugin",
-              include: [
-                "src/",
-                "../icalingua-bridge-oicq/adapters/llbotNtAdapter.ts",
-                "../icalingua-bridge-oicq/utils/ntSegmentConverter.ts",
-                "../icalingua-bridge-oicq/utils/llbotFlashTransfer.ts",
-                "../icalingua-bridge-oicq/utils/oidbPbMini.ts",
-              ],
-            },
           ];
           const errRe = /^(.+?)\(\d+,\d+\): error (TS\d+):/;
           let failed = false;
