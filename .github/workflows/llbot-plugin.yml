@@ -1,0 +1,86 @@
+name: LLBot Plugin
+
+on:
+  push:
+    paths:
+      - "llbot-plugin/**"
+      - "icalingua-bridge-oicq/**"
+      - "packages/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/llbot-plugin.yml"
+  pull_request:
+    paths:
+      - "llbot-plugin/**"
+      - "icalingua-bridge-oicq/**"
+      - "packages/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/llbot-plugin.yml"
+  workflow_dispatch:
+
+jobs:
+  build-llbot-plugin:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js environment
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enable corepack
+        run: corepack enable
+
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: echo "STORE_PATH=$(pnpm store path)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
+          key: ${{ runner.os }}-llbot-pnpm-store-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-llbot-pnpm-store-
+
+      - name: Install bridge dependencies
+        run: pnpm install --frozen-lockfile --filter icalingua-bridge-oicq...
+
+      - name: Run llbotNtAdapter and oidbPbMini tests
+        working-directory: icalingua-bridge-oicq
+        env:
+          ICALINGUA_SQLITE_DRIVER: node:sqlite
+          TS_NODE_TRANSPILE_ONLY: "1"
+        run: node -r ts-node/register --test tests/llbotNtAdapter.test.ts tests/oidbPbMini.test.ts
+
+      - name: Run node:sqlite storage tests
+        working-directory: packages/storageProviders
+        env:
+          ICALINGUA_SQLITE_DRIVER: node:sqlite
+          TS_NODE_TRANSPILE_ONLY: "1"
+        run: node -r ts-node/register --test SQLiteMessageSearchIndex.test.ts SQLStorageProvider.test.ts SQLStorageProviderWorker.test.ts
+
+      - name: Build and pack llbot plugin
+        run: |
+          mkdir -p dist-llbot-plugin
+          cd llbot-plugin
+          npm pack --pack-destination ../dist-llbot-plugin
+
+      - name: Verify tarball excludes sourcemaps
+        run: |
+          if tar -tzf dist-llbot-plugin/*.tgz | grep -q '\.map$'; then
+            echo "Unexpected sourcemap files found in plugin tarball"
+            exit 1
+          fi
+          ls -lh dist-llbot-plugin/*.tgz
+
+      - name: Upload plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llbot-plugin
+          path: dist-llbot-plugin/*.tgz
+          if-no-files-found: error
