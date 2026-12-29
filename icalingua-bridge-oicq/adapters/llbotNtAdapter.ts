@@ -67,6 +67,7 @@ import {
     NT_AT_TYPE,
     NT_CHAT_TYPE,
     NT_ELEMENT_TYPE,
+    NtForwardNodeInput,
     NtMessageLike,
     NtSendElementBuilders,
     applyPcmVolumeGain,
@@ -75,6 +76,7 @@ import {
     normalizeNtImageSummary,
     notifyModeToGroupMsgMask,
     ntElementsToOicqSegments,
+    parseTextContentToNtElements,
 } from '../utils/ntSegmentConverter'
 
 export interface LlbotFFmpegApi {
@@ -1339,6 +1341,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 imageSummary,
                 media = [],
                 b64img,
+                messageType,
             } = params as any
 
             const peer = await getPeerForRoom(roomId)
@@ -1474,33 +1477,14 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     }
                 }
 
-                // 文本与 @ 解析
+                // 文本、JSON Ark 卡片、表情与 @ 混排解析
                 if (typeof content === 'string' && content.length > 0) {
-                    const qlottieMatch = content.match(/^\[QLottie:\s*([^\],]+),\s*(\d+)\]$/i)
-                    if (qlottieMatch && sendElements.length === 0) {
-                        sendElements.push(builders.face(Number(qlottieMatch[2]), 3))
-                    } else if (isGroup && Array.isArray(at) && at.length > 0) {
-                        let cursor = 0
-                        for (const token of at) {
-                            const rawText = typeof token?.text === 'string' ? token.text : ''
-                            const idx = rawText ? content.indexOf(rawText, cursor) : -1
-                            if (idx > cursor) {
-                                sendElements.push(builders.text(content.slice(cursor, idx)))
-                            }
-                            if (token.id === 'all' || token.qq === 'all') {
-                                sendElements.push(builders.at(0, NT_AT_TYPE.All, '@全体成员'))
-                            } else {
-                                const targetUin = Number(token.id ?? token.qq)
-                                const displayName = pickUsableAtName(rawText, targetUin) || String(targetUin)
-                                sendElements.push(builders.at(targetUin, NT_AT_TYPE.One, `@${displayName}`))
-                            }
-                            cursor = idx >= 0 ? idx + rawText.length : cursor
-                        }
-                        if (cursor < content.length) {
-                            sendElements.push(builders.text(content.slice(cursor)))
-                        }
+                    if (messageType === 'json') {
+                        sendElements.push(builders.ark(content))
                     } else {
-                        sendElements.push(builders.text(content))
+                        sendElements.push(
+                            ...parseTextContentToNtElements(content, isGroup, at, builders, sendElements.length === 0),
+                        )
                     }
                 }
 

@@ -11,6 +11,7 @@ import {
     groupMsgMaskToNotifyMode,
     notifyModeToGroupMsgMask,
     ntElementsToOicqSegments,
+    parseTextContentToNtElements,
 } from '../utils/ntSegmentConverter'
 import { createLlbotNtAdapter, LlbotNtContext } from '../adapters/llbotNtAdapter'
 import { encodeGroupMessageId, encodePrivateMessageId } from '../utils/milkyMessageId'
@@ -113,6 +114,23 @@ test('groupMsgMask maps bidirectionally to RoomNotifyMode', () => {
     assert.equal(notifyModeToGroupMsgMask(2), 2)
     assert.equal(notifyModeToGroupMsgMask(3), 3)
     assert.equal(notifyModeToGroupMsgMask(4), 4)
+})
+
+test('parseTextContentToNtElements parses Face, Dice, Rps, IcaAt, and QLottie', () => {
+    const elems = parseTextContentToNtElements('hi [Face: 178] <IcaAt qq=12345>Alice</IcaAt> [Dice: 4] [Rps: 2]', true)
+    assert.equal(elems.length, 8)
+    assert.equal(elems[0].textElement.content, 'hi ')
+    assert.equal(elems[1].faceElement.faceIndex, 178)
+    assert.equal(elems[3].textElement.atUin, 12345)
+    assert.equal(elems[5].faceElement.faceIndex, 358)
+    assert.equal(elems[5].faceElement.resultId, '4')
+    assert.equal(elems[7].faceElement.faceIndex, 359)
+    assert.equal(elems[7].faceElement.resultId, '2')
+
+    const qlottie = parseTextContentToNtElements('[QLottie: test, 321]', true)
+    assert.equal(qlottie.length, 1)
+    assert.equal(qlottie[0].faceElement.faceIndex, 321)
+    assert.equal(qlottie[0].faceElement.faceType, 3)
 })
 
 test('llbotNtAdapter keeps milky-compatible IDs, reactions, msgMask, GFS, deleteFriend block, and cleans up on stop', async () => {

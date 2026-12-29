@@ -6,6 +6,7 @@
 import type { MessageElem } from 'oicq-icalingua-plus-plus'
 import { MessageElemPlus } from '../types/MessageElemPlus'
 import { buildMilkyForwardJson } from './forwardMessageMeta'
+import { convertLegacyIcalinguaAt, decodeIcalinguaAtName, findIcalinguaAtMarkup } from './icalinguaAt'
 import { pickUsableAtName } from './mentionDisplay'
 
 export const NT_ELEMENT_TYPE = {
@@ -373,10 +374,22 @@ export async function ntElementsToOicqSegments(
     return out
 }
 
+export interface NtForwardNodeInput {
+    senderUin: number
+    senderName: string
+    elements: any[]
+    msgSeq: number
+    msgTime?: number
+}
+
 export interface NtSendElementBuilders {
     text(content: string): any
     at(uin: number, atType: number, display: string): any
     face(faceId: number, faceType?: number): any
+    dice(resultId?: string | number): any
+    rps(resultId?: string | number): any
+    shake(): any
+    mface(emojiPackageId: number, emojiId: string, key: string, summary?: string): any
     reply(
         replyMsgSeq: number,
         senderUin: number,
@@ -390,6 +403,13 @@ export interface NtSendElementBuilders {
     video(filePath: string, thumbPath: string, duration: number, width: number, height: number): any
     file(filePath: string, fileName: string, fileSize?: number, folderId?: string): any
     ark(jsonPayload: string): any
+    forward(
+        nodes: NtForwardNodeInput[],
+        title?: string | null,
+        preview?: string[] | null,
+        summary?: string | null,
+        prompt?: string | null,
+    ): any
 }
 
 export const defaultNtSendElementBuilders: NtSendElementBuilders = {
@@ -404,6 +424,50 @@ export const defaultNtSendElementBuilders: NtSendElementBuilders = {
     face: (faceId, faceType = 1) => ({
         elementType: NT_ELEMENT_TYPE.Face,
         faceElement: { faceIndex: faceId, faceType, faceText: '' },
+    }),
+    dice: (resultId) => ({
+        elementType: NT_ELEMENT_TYPE.Face,
+        faceElement: {
+            faceIndex: 358,
+            faceType: 3,
+            faceText: '[骰子]',
+            packId: '1',
+            stickerId: '33',
+            stickerType: 2,
+            resultId: String(resultId ?? Math.floor(Math.random() * 6) + 1),
+        },
+    }),
+    rps: (resultId) => ({
+        elementType: NT_ELEMENT_TYPE.Face,
+        faceElement: {
+            faceIndex: 359,
+            faceType: 3,
+            faceText: '[包剪锤]',
+            packId: '1',
+            stickerId: '34',
+            stickerType: 2,
+            resultId: String(resultId ?? Math.floor(Math.random() * 3) + 1),
+        },
+    }),
+    shake: () => ({
+        elementType: NT_ELEMENT_TYPE.Face,
+        faceElement: {
+            faceIndex: 1,
+            faceType: 5,
+            faceText: '',
+            pokeType: 1,
+        },
+    }),
+    mface: (emojiPackageId, emojiId, key, summary = '[商城表情]') => ({
+        elementType: NT_ELEMENT_TYPE.MarketFace,
+        marketFaceElement: {
+            imageWidth: 300,
+            imageHeight: 300,
+            emojiPackageId,
+            emojiId,
+            key,
+            faceName: summary,
+        },
     }),
     reply: (replyMsgSeq, senderUin, senderUid, replyMsgTime, replyMsgClientSeq, srcMsg) => ({
         elementType: NT_ELEMENT_TYPE.Reply,
@@ -460,6 +524,111 @@ export const defaultNtSendElementBuilders: NtSendElementBuilders = {
             bytesData: jsonPayload,
         },
     }),
+    forward: (nodes, title = null, preview = null, summary = null, prompt = null) => ({
+        elementType: NT_ELEMENT_TYPE.MultiForward,
+        multiForwardMsgElement: {
+            nodes,
+            title,
+            preview,
+            summary,
+            prompt,
+        },
+    }),
+}
+
+const INLINE_TOKEN_RE = /\[Face:\s*(\d+)\]|\[Dice(?::\s*(\d+))?\]|\[Rps(?::\s*(\d+))?\]/gi
+
+const pushTextWithInlineTokens = (out: any[], text: string, builders: NtSendElementBuilders) => {
+    if (!text) return
+    let lastIndex = 0
+    INLINE_TOKEN_RE.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = INLINE_TOKEN_RE.exec(text)) !== null) {
+        if (match.index > lastIndex) {
+            out.push(builders.text(text.slice(lastIndex, match.index)))
+        }
+        if (match[1] !== undefined) {
+            out.push(builders.face(Number(match[1]), 1))
+        } else if (match[0].toLowerCase().startsWith('[dice')) {
+            out.push(builders.dice(match[2] ? Number(match[2]) : undefined))
+        } else if (match[0].toLowerCase().startsWith('[rps')) {
+            out.push(builders.rps(match[3] ? Number(match[3]) : undefined))
+        }
+        lastIndex = match.index + match[0].length
+    }
+    if (lastIndex < text.length) {
+        out.push(builders.text(text.slice(lastIndex)))
+    }
+}
+
+/**
+ * 解析文本中的 QLottie、<IcaAt>/<IcalinguaAt>、@提及列表以及 [Face: N]/[Dice]/[Rps] 内联标记
+ */
+export const parseTextContentToNtElements = (
+    rawContent: string,
+    isGroup: boolean,
+    atList: Array<{ text?: string; id?: number | string; qq?: number | string }> = [],
+    builders: NtSendElementBuilders = defaultNtSendElementBuilders,
+    allowStandaloneQlottie = true,
+): any[] => {
+    if (!rawContent) return []
+    const qlottieMatch = allowStandaloneQlottie ? rawContent.match(/^\[QLottie:\s*([^\],]+),\s*(\d+)\]$/i) : null
+    if (qlottieMatch) {
+        return [builders.face(Number(qlottieMatch[2]), 3)]
+    }
+
+    const out: any[] = []
+    let content = convertLegacyIcalinguaAt(rawContent)
+    const normalizedAts = Array.isArray(atList) ? [...atList] : []
+
+    if (isGroup) {
+        let marker = findIcalinguaAtMarkup(content)
+        while (marker) {
+            const name = decodeIcalinguaAtName(marker.encodedName)
+            const displayText = name.startsWith('@') ? name : `@${name}`
+            content = content.slice(0, marker.index) + displayText + content.slice(marker.index + marker.raw.length)
+            normalizedAts.push({ id: marker.qq, text: displayText })
+            marker = findIcalinguaAtMarkup(content)
+        }
+    }
+
+    if (isGroup && normalizedAts.length > 0) {
+        // 按出现顺序贪心切分 @ 提及，保持原文相对位置
+        let cursor = 0
+        while (cursor < content.length) {
+            let bestIdx = -1
+            let bestToken: { text?: string; id?: number | string; qq?: number | string } | null = null
+            for (const token of normalizedAts) {
+                const rawText = typeof token?.text === 'string' ? token.text : ''
+                if (!rawText) continue
+                const idx = content.indexOf(rawText, cursor)
+                if (idx >= 0 && (bestIdx === -1 || idx < bestIdx)) {
+                    bestIdx = idx
+                    bestToken = token
+                }
+            }
+            if (bestIdx === -1 || !bestToken) {
+                pushTextWithInlineTokens(out, content.slice(cursor), builders)
+                break
+            }
+            if (bestIdx > cursor) {
+                pushTextWithInlineTokens(out, content.slice(cursor, bestIdx), builders)
+            }
+            const rawText = String(bestToken.text || '')
+            if (bestToken.id === 'all' || bestToken.qq === 'all') {
+                out.push(builders.at(0, NT_AT_TYPE.All, '@全体成员'))
+            } else {
+                const targetUin = Number(bestToken.id ?? bestToken.qq)
+                const displayName = pickUsableAtName(rawText, targetUin) || String(targetUin)
+                out.push(builders.at(targetUin, NT_AT_TYPE.One, `@${displayName}`))
+            }
+            cursor = bestIdx + rawText.length
+        }
+        return out
+    }
+
+    pushTextWithInlineTokens(out, content, builders)
+    return out
 }
 
 /**
