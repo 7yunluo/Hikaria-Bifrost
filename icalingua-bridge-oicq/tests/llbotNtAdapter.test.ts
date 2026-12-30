@@ -3411,3 +3411,658 @@ test('llbotNtAdapter: 存储实例化(mdb/mongodb/redis)、闪传 getUidByUin �
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
+
+test('llbotNtAdapter: 收到群聊/私聊语音自动异步调用 translatePtt2Text 并附加到 content', async () => {
+    const http = await import('node:http')
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-ptt-asr-test-'))
+    const rawSilk = Buffer.from('#!SILK_V3fake-asr-audio')
+    const audioServer = http.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' })
+        res.end(rawSilk)
+    })
+    await new Promise<void>((resolve) => audioServer.listen(0, '127.0.0.1', () => resolve()))
+    const audioAddr = audioServer.address()
+    const audioPort = typeof audioAddr === 'object' && audioAddr ? audioAddr.port : 0
+
+    const privKey = ed.utils.randomPrivateKey()
+    const pubKeyHex = Buffer.from(await ed.getPublicKey(privKey)).toString('hex')
+    const port = await new Promise<number>((resolve, reject) => {
+        const probe = net.createServer()
+        probe.listen(0, '127.0.0.1', () => {
+            const addr = probe.address()
+            if (addr && typeof addr === 'object') {
+                probe.close(() => resolve(addr.port))
+            } else {
+                probe.close(() => reject(new Error('failed to allocate port')))
+            }
+        })
+        probe.on('error', reject)
+    })
+
+    configureBridge({
+        host: '127.0.0.1',
+        port,
+        pubKey: pubKeyHex,
+        autoSyncNotificationSettings: false,
+    })
+
+    const createDeferred = <T>() => {
+        let resolve!: (val: T) => void
+        let reject!: (err: unknown) => void
+        const promise = new Promise<T>((res, rej) => {
+            resolve = res
+            reject = rej
+        })
+        return { promise, resolve, reject }
+    }
+
+    const asrCalls: Array<{
+        msgId: string
+        peer: any
+        senderUin: number
+        pttEl: any
+        deferred: ReturnType<typeof createDeferred<string>>
+    }> = []
+    const listeners = new Map<string, Set<(...args: any[]) => any>>()
+    const ctx: LlbotNtContext = {
+        qqProtocol: {
+            selfInfo: { uin: 10000, uid: 'u_self', nick: 'SelfBot' },
+        },
+        app: {
+            sendMessage: async () => {
+                throw new Error('unexpected sendMessage')
+            },
+        },
+        store: {
+            getMsgBySeq: () => undefined,
+        },
+        ntUserApi: {
+            getUidByUin: async (u: number) => `u_${u}`,
+        },
+        ntFriendApi: {
+            getFriendByUin: async (u: number) => ({ uin: u, uid: `u_${u}`, nick: `Friend${u}`, remark: '' }),
+            isFriend: async () => true,
+        },
+        ntGroupApi: {
+            getGroup: async () => ({ groupCode: 20001, groupName: 'AsrGroup', msgMask: 1 }),
+            getGroups: async () => [],
+        },
+        ntMsgApi: {
+            translatePtt2Text: (msgId: string, peer: any, senderUin: number, pttEl: any) => {
+                const deferred = createDeferred<string>()
+                asrCalls.push({ msgId, peer, senderUin, pttEl, deferred })
+                return deferred.promise
+            },
+        },
+        ntFileApi: {
+            getImageUrl: async () => '',
+            getPttUrl: async () => `http://127.0.0.1:${audioPort}/voice.silk`,
+            getVideoUrl: async () => '',
+        },
+        on(event, listener) {
+            let set = listeners.get(event)
+            if (!set) {
+                set = new Set()
+                listeners.set(event, set)
+            }
+            set.add(listener)
+            return () => set!.delete(listener)
+        },
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        dataDir: tmpDir,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+        getFFmpeg: () => ({
+            version: () => '7.0',
+            silkVersion: () => '1.0.9',
+            probe: async () => ({ width: 0, height: 0, duration: 2, format: 'silk', size: rawSilk.length }),
+            decodeAudio: async () => Buffer.alloc(0),
+            encodeAudio: async () => {},
+            transcodeAudio: async (_inputPath: string, outputPath: string) => {
+                await fs.promises.writeFile(outputPath, Buffer.from('OggS-asr'))
+            },
+            thumbnail: async () => Buffer.alloc(0),
+        }),
+    })
+
+    let server: Awaited<ReturnType<typeof startBridgeServer>> | null = null
+    let ws: WebSocket | null = null
+    const events: Array<{ name: string; args: any[] }> = []
+    const waitForEvent = (pred: (ev: { name: string; args: any[] }) => boolean, label: string) =>
+        new Promise<{ name: string; args: any[] }>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error(`timeout waiting for ${label}`)), 5000)
+            const check = () => {
+                const hit = events.find(pred)
+                if (hit) {
+                    clearTimeout(timer)
+                    resolve(hit)
+                    return
+                }
+                setTimeout(check, 10)
+            }
+            check()
+        })
+
+    try {
+        await adapter.start()
+        const storage = (adapter as any).storage
+        server = await startBridgeServer(adapter as any, { managedLogin: true })
+
+        await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('timeout waiting for auth')), 5000)
+            ws = new WebSocket(`ws://127.0.0.1:${port}/socket.io/?EIO=4&transport=websocket`)
+            ws.on('error', reject)
+            ws.on('message', async (raw) => {
+                const msg = raw.toString()
+                if (msg.startsWith('0')) {
+                    ws!.send('40')
+                } else if (msg.startsWith('42["requireAuth"')) {
+                    const [, salt] = JSON.parse(msg.slice(2))
+                    const sig = Buffer.from(await ed.sign(salt, privKey)).toString('hex')
+                    ws!.send(`42${JSON.stringify(['auth', sig, 'main', true])}`)
+                } else if (msg.startsWith('42[')) {
+                    const [name, ...args] = JSON.parse(msg.slice(2))
+                    events.push({ name, args })
+                    if (name === 'setAllRooms') {
+                        clearTimeout(timer)
+                        resolve()
+                    }
+                }
+            })
+        })
+
+        // 1. 群聊语音：nt/message-created 应立即返回并先落库发出 addMessage
+        const groupPttEl = {
+            elementType: NT_ELEMENT_TYPE.Ptt,
+            pttElement: { fileUuid: 'g-ptt-uuid', md5HexStr: 'aabbccdd', duration: 3 },
+        }
+        const groupMsgId = encodeGroupMessageId(20001, 30001, 1001, 0)
+        for (const fn of listeners.get('nt/message-created') || []) {
+            await fn({
+                message: {
+                    msgId: '7770001',
+                    msgTime: 1700001001,
+                    msgSeq: 1001,
+                    msgRandom: 0,
+                    senderUid: 'u_alice',
+                    senderUin: 30001,
+                    peerUid: '20001',
+                    peerUin: 20001,
+                    peerName: 'AsrGroup',
+                    sendNickName: 'Alice',
+                    chatType: NT_CHAT_TYPE.Group,
+                    elements: [groupPttEl],
+                },
+            })
+        }
+        assert.equal(asrCalls.length, 1)
+        assert.equal(asrCalls[0].msgId, '7770001')
+        assert.deepEqual(asrCalls[0].peer, { chatType: NT_CHAT_TYPE.Group, peerUid: '20001' })
+        assert.equal(asrCalls[0].senderUin, 30001)
+        assert.equal(asrCalls[0].pttEl, groupPttEl)
+        const storedBefore = await storage.getMessage(-20001, groupMsgId)
+        assert.equal(storedBefore.content, '')
+        await waitForEvent((e) => e.name === 'addMessage' && e.args[0]?.message?._id === groupMsgId, 'group addMessage')
+
+        asrCalls[0].deferred.resolve('晚上一起吃饭')
+        const groupRenew = await waitForEvent(
+            (e) =>
+                e.name === 'renewMessage' &&
+                e.args[0]?.messageId === groupMsgId &&
+                e.args[0]?.message?.content === '晚上一起吃饭',
+            'group asr renewMessage',
+        )
+        assert.equal(groupRenew.args[0].message.content, '晚上一起吃饭')
+        const storedAfter = await storage.getMessage(-20001, groupMsgId)
+        assert.equal(storedAfter.content, '晚上一起吃饭')
+
+        // 2. 私聊语音：验证 peerUid 传对方 uid
+        const dmPttEl = {
+            elementType: NT_ELEMENT_TYPE.Ptt,
+            pttElement: { fileUuid: 'dm-ptt-uuid', md5HexStr: '11223344', duration: 2 },
+        }
+        const dmMsgId = encodePrivateMessageId(30002, 1002, 0, false)
+        for (const fn of listeners.get('nt/message-created') || []) {
+            await fn({
+                message: {
+                    msgId: '7770002',
+                    msgTime: 1700001002,
+                    msgSeq: 1002,
+                    msgRandom: 0,
+                    senderUid: 'u_30002',
+                    senderUin: 30002,
+                    peerUid: 'u_30002',
+                    peerUin: 30002,
+                    sendNickName: 'Bob',
+                    chatType: NT_CHAT_TYPE.C2C,
+                    elements: [dmPttEl],
+                },
+            })
+        }
+        assert.equal(asrCalls.length, 2)
+        assert.equal(asrCalls[1].msgId, '7770002')
+        assert.deepEqual(asrCalls[1].peer, { chatType: NT_CHAT_TYPE.C2C, peerUid: 'u_30002' })
+        assert.equal(asrCalls[1].senderUin, 30002)
+        assert.equal(asrCalls[1].pttEl, dmPttEl)
+        asrCalls[1].deferred.resolve('私聊转写结果')
+        await waitForEvent(
+            (e) =>
+                e.name === 'renewMessage' &&
+                e.args[0]?.messageId === dmMsgId &&
+                e.args[0]?.message?.content === '私聊转写结果',
+            'dm asr renewMessage',
+        )
+        assert.equal((await storage.getMessage(30002, dmMsgId)).content, '私聊转写结果')
+
+        // 3. 自己发出的语音（nt/message-sent）不应触发转写
+        for (const fn of listeners.get('nt/message-sent') || []) {
+            await fn({
+                message: {
+                    msgId: '7770003',
+                    msgTime: 1700001003,
+                    msgSeq: 1003,
+                    msgRandom: 0,
+                    senderUid: 'u_self',
+                    senderUin: 10000,
+                    peerUid: '20001',
+                    peerUin: 20001,
+                    peerName: 'AsrGroup',
+                    sendNickName: 'SelfBot',
+                    chatType: NT_CHAT_TYPE.Group,
+                    elements: [groupPttEl],
+                },
+            })
+        }
+        assert.equal(asrCalls.length, 2)
+
+        // 4. translatePtt2Text 抛错或返回空白时静默处理，不污染 content
+        const errMsgId = encodeGroupMessageId(20001, 30001, 1004, 0)
+        const blankMsgId = encodeGroupMessageId(20001, 30001, 1005, 0)
+        for (const fn of listeners.get('nt/message-created') || []) {
+            await fn({
+                message: {
+                    msgId: '7770004',
+                    msgTime: 1700001004,
+                    msgSeq: 1004,
+                    msgRandom: 0,
+                    senderUid: 'u_alice',
+                    senderUin: 30001,
+                    peerUid: '20001',
+                    peerUin: 20001,
+                    peerName: 'AsrGroup',
+                    sendNickName: 'Alice',
+                    chatType: NT_CHAT_TYPE.Group,
+                    elements: [groupPttEl],
+                },
+            })
+            await fn({
+                message: {
+                    msgId: '7770005',
+                    msgTime: 1700001005,
+                    msgSeq: 1005,
+                    msgRandom: 0,
+                    senderUid: 'u_alice',
+                    senderUin: 30001,
+                    peerUid: '20001',
+                    peerUin: 20001,
+                    peerName: 'AsrGroup',
+                    sendNickName: 'Alice',
+                    chatType: NT_CHAT_TYPE.Group,
+                    elements: [groupPttEl],
+                },
+            })
+        }
+        assert.equal(asrCalls.length, 4)
+        asrCalls[2].deferred.reject(new Error('timeout'))
+        asrCalls[3].deferred.resolve('   \n  ')
+
+        // 5. 转写完成前消息已被撤回，不应改写也不应推送 renewMessage
+        const recalledMsgId = encodeGroupMessageId(20001, 30001, 1006, 0)
+        for (const fn of listeners.get('nt/message-created') || []) {
+            await fn({
+                message: {
+                    msgId: '7770006',
+                    msgTime: 1700001006,
+                    msgSeq: 1006,
+                    msgRandom: 0,
+                    senderUid: 'u_alice',
+                    senderUin: 30001,
+                    peerUid: '20001',
+                    peerUin: 20001,
+                    peerName: 'AsrGroup',
+                    sendNickName: 'Alice',
+                    chatType: NT_CHAT_TYPE.Group,
+                    elements: [groupPttEl],
+                },
+            })
+        }
+        assert.equal(asrCalls.length, 5)
+        await storage.updateMessage(-20001, recalledMsgId, { deleted: true })
+        asrCalls[4].deferred.resolve('已撤回不应写入')
+        await new Promise((r) => setTimeout(r, 80))
+
+        assert.equal((await storage.getMessage(-20001, errMsgId)).content, '')
+        assert.equal((await storage.getMessage(-20001, blankMsgId)).content, '')
+        assert.equal((await storage.getMessage(-20001, recalledMsgId)).content, '')
+        assert.equal(
+            events.some(
+                (e) => e.name === 'renewMessage' && e.args[0]?.messageId === errMsgId && e.args[0]?.message?.content,
+            ),
+            false,
+        )
+        assert.equal(
+            events.some(
+                (e) => e.name === 'renewMessage' && e.args[0]?.messageId === blankMsgId && e.args[0]?.message?.content,
+            ),
+            false,
+        )
+        assert.equal(
+            events.some(
+                (e) =>
+                    e.name === 'renewMessage' &&
+                    e.args[0]?.messageId === recalledMsgId &&
+                    e.args[0]?.message?.content === '已撤回不应写入',
+            ),
+            false,
+        )
+    } finally {
+        ws?.close()
+        audioServer.closeAllConnections?.()
+        audioServer.close()
+        await server?.close().catch(() => {})
+        await adapter.stop().catch(() => {})
+        resetBridgeConfig()
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})
+
+test('llbotNtAdapter: 语音识别与异步 SILK 解码（成功/失败）并发无竞态', async () => {
+    const http = await import('node:http')
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-ptt-race-test-'))
+    const rawSilkA = Buffer.from('#!SILK_V3fake-race-audio-a')
+    const rawSilkB = Buffer.from('#!SILK_V3fake-race-audio-b')
+    const expectedOggNameA = `${crypto.createHash('md5').update(rawSilkA).digest('hex')}.ogg`
+    const audioServer = http.createServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' })
+        res.end(req.url?.includes('voice-b') ? rawSilkB : rawSilkA)
+    })
+    await new Promise<void>((resolve) => audioServer.listen(0, '127.0.0.1', () => resolve()))
+    const audioAddr = audioServer.address()
+    const audioPort = typeof audioAddr === 'object' && audioAddr ? audioAddr.port : 0
+
+    const privKey = ed.utils.randomPrivateKey()
+    const pubKeyHex = Buffer.from(await ed.getPublicKey(privKey)).toString('hex')
+    const port = await new Promise<number>((resolve, reject) => {
+        const probe = net.createServer()
+        probe.listen(0, '127.0.0.1', () => {
+            const addr = probe.address()
+            if (addr && typeof addr === 'object') {
+                probe.close(() => resolve(addr.port))
+            } else {
+                probe.close(() => reject(new Error('failed to allocate port')))
+            }
+        })
+        probe.on('error', reject)
+    })
+
+    configureBridge({
+        host: '127.0.0.1',
+        port,
+        pubKey: pubKeyHex,
+        autoSyncNotificationSettings: false,
+    })
+
+    const createDeferred = <T>() => {
+        let resolve!: (val: T) => void
+        let reject!: (err: unknown) => void
+        const promise = new Promise<T>((res, rej) => {
+            resolve = res
+            reject = rej
+        })
+        return { promise, resolve, reject }
+    }
+
+    const transcodeGates: Array<ReturnType<typeof createDeferred<void>>> = []
+    const asrGates: Array<ReturnType<typeof createDeferred<string>>> = []
+    const listeners = new Map<string, Set<(...args: any[]) => any>>()
+    const ctx: LlbotNtContext = {
+        qqProtocol: {
+            selfInfo: { uin: 10000, uid: 'u_self', nick: 'SelfBot' },
+        },
+        app: {
+            sendMessage: async () => {
+                throw new Error('unexpected sendMessage')
+            },
+        },
+        store: {
+            getMsgBySeq: () => undefined,
+        },
+        ntUserApi: {
+            getUidByUin: async (u: number) => `u_${u}`,
+        },
+        ntFriendApi: {
+            getFriendByUin: async () => null,
+            isFriend: async () => true,
+        },
+        ntGroupApi: {
+            getGroup: async () => ({ groupCode: 20001, groupName: 'RaceGroup', msgMask: 1 }),
+            getGroups: async () => [],
+        },
+        ntMsgApi: {
+            translatePtt2Text: () => {
+                const d = createDeferred<string>()
+                asrGates.push(d)
+                return d.promise
+            },
+        },
+        ntFileApi: {
+            getImageUrl: async () => '',
+            getPttUrl: async (fileUuid: string) =>
+                `http://127.0.0.1:${audioPort}/${fileUuid === 'race-ptt-b' ? 'voice-b.silk' : 'voice-a.silk'}`,
+            getVideoUrl: async () => '',
+        },
+        on(event, listener) {
+            let set = listeners.get(event)
+            if (!set) {
+                set = new Set()
+                listeners.set(event, set)
+            }
+            set.add(listener)
+            return () => set!.delete(listener)
+        },
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        dataDir: tmpDir,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+        getFFmpeg: () => ({
+            version: () => '7.0',
+            silkVersion: () => '1.0.9',
+            probe: async () => ({ width: 0, height: 0, duration: 2, format: 'silk', size: rawSilkA.length }),
+            decodeAudio: async () => Buffer.alloc(0),
+            encodeAudio: async () => {},
+            transcodeAudio: async (_inputPath: string, outputPath: string) => {
+                const gate = createDeferred<void>()
+                transcodeGates.push(gate)
+                await gate.promise
+                await fs.promises.writeFile(outputPath, Buffer.from('OggS-race'))
+            },
+            thumbnail: async () => Buffer.alloc(0),
+        }),
+    })
+
+    let server: Awaited<ReturnType<typeof startBridgeServer>> | null = null
+    let ws: WebSocket | null = null
+    const events: Array<{ name: string; args: any[] }> = []
+    const waitFor = (pred: () => boolean, label: string, timeoutMs = 5000) =>
+        new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error(`timeout waiting for ${label}`)), timeoutMs)
+            const check = () => {
+                if (pred()) {
+                    clearTimeout(timer)
+                    resolve()
+                    return
+                }
+                setTimeout(check, 10)
+            }
+            check()
+        })
+
+    try {
+        await adapter.start()
+        const storage = (adapter as any).storage
+        server = await startBridgeServer(adapter as any, { managedLogin: true })
+
+        await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('timeout waiting for auth')), 5000)
+            ws = new WebSocket(`ws://127.0.0.1:${port}/socket.io/?EIO=4&transport=websocket`)
+            ws.on('error', reject)
+            ws.on('message', async (raw) => {
+                const msg = raw.toString()
+                if (msg.startsWith('0')) {
+                    ws!.send('40')
+                } else if (msg.startsWith('42["requireAuth"')) {
+                    const [, salt] = JSON.parse(msg.slice(2))
+                    const sig = Buffer.from(await ed.sign(salt, privKey)).toString('hex')
+                    ws!.send(`42${JSON.stringify(['auth', sig, 'main', true])}`)
+                } else if (msg.startsWith('42[')) {
+                    const [name, ...args] = JSON.parse(msg.slice(2))
+                    events.push({ name, args })
+                    if (name === 'setAllRooms') {
+                        clearTimeout(timer)
+                        resolve()
+                    }
+                }
+            })
+        })
+
+        // 场景 A：语音识别先完成，SILK 解码后完成 -> 两者结果都要保留且解码 renew 不覆盖 content
+        const pttElA = {
+            elementType: NT_ELEMENT_TYPE.Ptt,
+            pttElement: { fileUuid: 'race-ptt-a', md5HexStr: 'aaaa1111', duration: 3 },
+        }
+        const msgIdA = encodeGroupMessageId(20001, 30001, 2001, 0)
+        for (const fn of listeners.get('nt/message-created') || []) {
+            await fn({
+                message: {
+                    msgId: '8880001',
+                    msgTime: 1700002001,
+                    msgSeq: 2001,
+                    msgRandom: 0,
+                    senderUid: 'u_alice',
+                    senderUin: 30001,
+                    peerUid: '20001',
+                    peerUin: 20001,
+                    peerName: 'RaceGroup',
+                    sendNickName: 'Alice',
+                    chatType: NT_CHAT_TYPE.Group,
+                    elements: [pttElA],
+                },
+            })
+        }
+        await waitFor(() => transcodeGates.length === 1 && asrGates.length === 1, 'scene A gates ready')
+
+        asrGates[0].resolve('识别先完成')
+        await waitFor(
+            () =>
+                events.some(
+                    (e) =>
+                        e.name === 'renewMessage' &&
+                        e.args[0]?.messageId === msgIdA &&
+                        e.args[0]?.message?.content === '识别先完成',
+                ),
+            'scene A asr renew',
+        )
+
+        transcodeGates[0].resolve()
+        await waitFor(
+            () =>
+                events.some(
+                    (e) =>
+                        e.name === 'renewMessage' &&
+                        e.args[0]?.messageId === msgIdA &&
+                        e.args[0]?.message?.file?.url === expectedOggNameA,
+                ),
+            'scene A decode renew',
+        )
+
+        const decodeRenewA = events.find(
+            (e) =>
+                e.name === 'renewMessage' &&
+                e.args[0]?.messageId === msgIdA &&
+                e.args[0]?.message?.file?.url === expectedOggNameA,
+        )!
+        assert.equal(Object.prototype.hasOwnProperty.call(decodeRenewA.args[0].message, 'content'), false)
+        const storedA = await storage.getMessage(-20001, msgIdA)
+        assert.equal(storedA.file.url, expectedOggNameA)
+        assert.equal(storedA.content, '识别先完成')
+
+        // 场景 B：SILK 解码失败写入 [语音转换失败]，语音识别随后完成 -> 两者内容都要保留
+        const pttElB = {
+            elementType: NT_ELEMENT_TYPE.Ptt,
+            pttElement: { fileUuid: 'race-ptt-b', md5HexStr: 'bbbb2222', duration: 3 },
+        }
+        const msgIdB = encodeGroupMessageId(20001, 30001, 2002, 0)
+        for (const fn of listeners.get('nt/message-created') || []) {
+            await fn({
+                message: {
+                    msgId: '8880002',
+                    msgTime: 1700002002,
+                    msgSeq: 2002,
+                    msgRandom: 0,
+                    senderUid: 'u_alice',
+                    senderUin: 30001,
+                    peerUid: '20001',
+                    peerUin: 20001,
+                    peerName: 'RaceGroup',
+                    sendNickName: 'Alice',
+                    chatType: NT_CHAT_TYPE.Group,
+                    elements: [pttElB],
+                },
+            })
+        }
+        await waitFor(() => transcodeGates.length === 2 && asrGates.length === 2, 'scene B gates ready')
+
+        transcodeGates[1].reject(new Error('ffmpeg boom'))
+        await waitFor(
+            () =>
+                events.some(
+                    (e) =>
+                        e.name === 'renewMessage' &&
+                        e.args[0]?.messageId === msgIdB &&
+                        String(e.args[0]?.message?.content || '').includes('[语音转换失败]'),
+                ),
+            'scene B decode fail renew',
+            10000,
+        )
+
+        asrGates[1].resolve('失败后仍保留转写')
+        await waitFor(
+            () =>
+                events.some(
+                    (e) =>
+                        e.name === 'renewMessage' &&
+                        e.args[0]?.messageId === msgIdB &&
+                        String(e.args[0]?.message?.content || '').includes('失败后仍保留转写'),
+                ),
+            'scene B asr renew',
+        )
+
+        const storedB = await storage.getMessage(-20001, msgIdB)
+        assert.match(storedB.content, /\[语音转换失败\]/)
+        assert.match(storedB.content, /失败后仍保留转写/)
+    } finally {
+        for (const g of transcodeGates) g.resolve()
+        for (const g of asrGates) g.resolve('')
+        ws?.close()
+        audioServer.closeAllConnections?.()
+        audioServer.close()
+        await server?.close().catch(() => {})
+        await adapter.stop().catch(() => {})
+        resetBridgeConfig()
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})

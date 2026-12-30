@@ -144,6 +144,8 @@ export interface LlbotNtAdapterOptions {
     loginForm: LlbotLoginForm
     dataDir: string
     audioGain?: number
+    /** 收到语音消息时是否自动异步调用 translatePtt2Text 并附加结果到消息 content（默认 true） */
+    autoTranscribeVoice?: boolean
     getFFmpeg?: () => LlbotFFmpegApi | undefined
     sendElementBuilders?: Partial<NtSendElementBuilders>
     /** 协议层构建图片/视频/语音元素的可选回调（在插件中可注入 plugin-nt-protocol 的 SendElement） */
@@ -316,11 +318,21 @@ const isUsablePttBuffer = (buf: Buffer): boolean => {
     return head.startsWith('#!SILK_V3') || head.startsWith('\x02#!SILK_V3') || head.startsWith('#!AMR')
 }
 
+export const appendVoiceTranscriptToContent = (existingContent: string | undefined, transcript: string): string => {
+    const normalized = transcript.trim()
+    if (!normalized) return existingContent || ''
+    const current = existingContent || ''
+    if (!current.trim()) return normalized
+    if (current.includes(normalized)) return current
+    return `${current.replace(/\n+$/, '')}\n${normalized}`
+}
+
 export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAdapterInstance {
     const { ctx, loginForm } = options
     const dataDir = normalizeDataDir(options.dataDir)
     const audioGain =
         Number.isFinite(Number(options.audioGain)) && Number(options.audioGain) > 0 ? Number(options.audioGain) : 1
+    const autoTranscribeVoice = options.autoTranscribeVoice !== false
     const logger = options.logger || console
     const builders: NtSendElementBuilders = {
         ...defaultNtSendElementBuilders,
@@ -340,6 +352,27 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
     let historySyncRunning = false
     const disposers: Array<() => void> = []
     const activeRoomFetches = new Map<number, { promise: Promise<FetchRoomHistoryResult>; stopRequested: boolean }>()
+    // 串行化同一消息的并发回写（如 SILK 解码与语音转写），避免读改写互相覆盖
+    const messageMutationLocks = new Map<string, Promise<void>>()
+    const withMessageMutationLock = async <T>(roomId: number, messageId: string, fn: () => Promise<T>): Promise<T> => {
+        const key = `${roomId}:${messageId}`
+        const prev = messageMutationLocks.get(key) || Promise.resolve()
+        let release!: () => void
+        const gate = new Promise<void>((resolve) => {
+            release = resolve
+        })
+        const chain = prev.then(() => gate)
+        messageMutationLocks.set(key, chain)
+        await prev
+        try {
+            return await fn()
+        } finally {
+            release()
+            if (messageMutationLocks.get(key) === chain) {
+                messageMutationLocks.delete(key)
+            }
+        }
+    }
     const selfRecallTracker = createSelfRecallTracker()
     let lastReceivedMessageInfo = { timestamp: 0, id: 0 }
     const memberInfoCache = new Map<string, { info: any; timestamp: number }>()
@@ -984,6 +1017,63 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         clients.updateRoom(room)
     }
 
+    const scheduleAsyncPttTranscribe = (ntMsg: NtMessageLike, roomId: number, messageId: string) => {
+        if (!autoTranscribeVoice) return
+        if (typeof ctx.ntMsgApi?.translatePtt2Text !== 'function') return
+        const msgIdStr = typeof ntMsg?.msgId === 'string' ? ntMsg.msgId.trim() : String(ntMsg?.msgId ?? '').trim()
+        // translatePtt2Text 内部会调用 BigInt(msgId)，需确保为纯数字
+        if (!/^\d+$/.test(msgIdStr)) return
+        const senderUin = Number(ntMsg?.senderUin)
+        if (!Number.isSafeInteger(senderUin) || senderUin <= 0) return
+
+        const pttElements = (Array.isArray(ntMsg.elements) ? ntMsg.elements : []).filter(
+            (el) =>
+                el?.elementType === NT_ELEMENT_TYPE.Ptt &&
+                el.pttElement &&
+                typeof el.pttElement.fileUuid === 'string' &&
+                el.pttElement.fileUuid.length > 0 &&
+                typeof el.pttElement.md5HexStr === 'string' &&
+                el.pttElement.md5HexStr.length > 0,
+        )
+        if (pttElements.length === 0) return
+
+        const peer = {
+            chatType: ntMsg.chatType,
+            peerUid: ntMsg.chatType === NT_CHAT_TYPE.Group ? String(ntMsg.peerUin) : String(ntMsg.peerUid || ''),
+        }
+
+        void (async () => {
+            const parts: string[] = []
+            for (const pttEl of pttElements) {
+                if (!running) return
+                try {
+                    const text = await ctx.ntMsgApi.translatePtt2Text(msgIdStr, peer, senderUin, pttEl)
+                    if (typeof text === 'string' && text.trim()) {
+                        parts.push(text.trim())
+                    }
+                } catch (err) {
+                    logger.warn?.('[llbot-nt] translatePtt2Text failed:', err)
+                }
+            }
+            const transcript = parts.join('\n').trim()
+            if (!transcript || !running || !storage) return
+
+            try {
+                await withMessageMutationLock(roomId, messageId, async () => {
+                    if (!running || !storage) return
+                    const existing = await storage.getMessage(roomId, messageId)
+                    if (!existing || existing.deleted) return
+                    const nextContent = appendVoiceTranscriptToContent(existing.content, transcript)
+                    if (nextContent === (existing.content || '')) return
+                    await storage.updateMessage(roomId, messageId, { content: nextContent })
+                    clients.renewMessage(roomId, messageId, { content: nextContent })
+                })
+            } catch (err) {
+                logger.warn?.('[llbot-nt] failed to persist voice transcript:', err)
+            }
+        })()
+    }
+
     const handleIncomingMessage = async (ntMsg: NtMessageLike) => {
         if (!storage) return
         const isGroup = ntMsg.chatType === NT_CHAT_TYPE.Group
@@ -1064,6 +1154,10 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         await storage.updateRoom(roomId, room)
         clients.addMessage(roomId, message)
         clients.updateRoom(room)
+
+        if (!isSelf) {
+            scheduleAsyncPttTranscribe(ntMsg, roomId, String(message._id))
+        }
     }
 
     const encodeAudioToTempSilk = async (audioBuf: Buffer): Promise<{ filePath: string; duration: number }> => {
@@ -1515,7 +1609,28 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             // 异步 SILK 解码完成后需回写数据库并通知客户端 renewMessage，否则消息会一直停留在 decoding 占位态
             registerSilkDecodeCompleter({
                 replaceMessage: (roomId, messageId, message) =>
-                    activeStorage.replaceMessage(roomId, messageId, message),
+                    withMessageMutationLock(roomId, String(messageId), async () => {
+                        const latest = await activeStorage.getMessage(roomId, String(messageId))
+                        if (!latest) {
+                            return activeStorage.replaceMessage(roomId, messageId, message)
+                        }
+                        let nextContent = message.content || ''
+                        if (latest.content) {
+                            if (!nextContent) {
+                                nextContent = latest.content
+                            } else if (!nextContent.includes(latest.content)) {
+                                nextContent = `${nextContent.replace(/\n+$/, '')}\n${latest.content}`
+                            }
+                        }
+                        // 以最新数据库记录为底本，避免异步解码覆盖并发写入的 deleted、emoji_reactions 等字段
+                        const merged: Message = {
+                            ...latest,
+                            file: message.file,
+                            files: message.files,
+                            content: nextContent,
+                        }
+                        return activeStorage.replaceMessage(roomId, messageId, merged)
+                    }),
                 renewMessage: (roomId, messageId, message) => clients.renewMessage(roomId, messageId, message),
                 getMessage: (roomId, messageId) => activeStorage.getMessage(roomId, messageId),
             })
@@ -1571,6 +1686,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             registerSilkDecodeCompleter(null)
             setSilkExternalDecoder(null)
             setSilkExternalEncoder(null)
+            messageMutationLocks.clear()
             groupMembersFetcher.clear()
             gfsEntryCache.clear()
 
