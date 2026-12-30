@@ -4,6 +4,7 @@ import { getStickerSyncManager } from '../utils/stickerSyncManager'
 import { getScheduledMessageManager } from '../utils/scheduledMessageManager'
 import { config } from './configManager'
 import type oicqAdapter from '../adapters/oicqAdapter'
+import type { SendMessageAck } from '@icalingua/types/SendMessageParams'
 import { json } from 'body-parser'
 import fs from 'fs'
 import path from 'path'
@@ -36,14 +37,31 @@ const requireStickerSyncToken = (req, res, next) => {
 
 export const initExpress = (adapter: typeof oicqAdapter) => {
     const stickerSync = getStickerSyncManager(config.stickerSyncDir)
-    const scheduledMessages = getScheduledMessageManager(
-        config.scheduledMessagesFile,
-        config.scheduledMediaDir,
-    )
+    const scheduledMessages = getScheduledMessageManager(config.scheduledMessagesFile, config.scheduledMediaDir)
 
     app.post('/api/:token/sendMessage', requireSendToken, parser, (req, res) => {
-        adapter.sendMessage(req.body)
-        res.sendStatus(202).end()
+        let responded = false
+        const replyAck = (ack: SendMessageAck) => {
+            if (responded || res.headersSent) return
+            responded = true
+            res.status(202).json(ack)
+        }
+        void Promise.resolve(adapter.sendMessage(req.body, replyAck)).catch((err) => {
+            console.error('HTTP sendMessage unhandled error:', err)
+            if (!responded && !res.headersSent) {
+                responded = true
+                res.status(500).json({
+                    ok: false,
+                    status: 'failed',
+                    ...(req.body?.clientMsgId ? { clientMsgId: req.body.clientMsgId } : {}),
+                    error: err instanceof Error ? err.message : String(err),
+                })
+            }
+        })
+        if (!responded && !res.headersSent) {
+            responded = true
+            res.status(202).json({ ok: true, status: 'accepted' })
+        }
     })
 
     app.post('/api/:token/scheduledMessages', requireSendToken, parser, async (req, res) => {

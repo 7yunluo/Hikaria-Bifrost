@@ -1,8 +1,10 @@
 import { uploadImagesReliable, uploadNTImageReliable } from './imageUpload'
 import { hashNTMediaReliable } from './ntMediaHash'
 import { installOicqGrayTipPatch } from './oicqGrayTip'
+import { installOicqQSignPatch } from './qsignPatch'
 
 export * from './oicqGrayTip'
+export * from './qsignPatch'
 
 export type FileReceiptKind = 'received' | 'refused'
 
@@ -643,6 +645,7 @@ export const installOicqProtocolPatches = (): void => {
         }
     }
     installOicqGrayTipPatch()
+    installOicqQSignPatch()
 }
 
 installOicqProtocolPatches()

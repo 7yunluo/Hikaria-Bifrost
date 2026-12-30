@@ -52,10 +52,7 @@ export const init = (adapter: typeof oicqAdapter) => {
         const target = sourceSocketId ? io.to('authed').except(sourceSocketId) : io.to('authed')
         target.emit('draftSyncUpdated', event)
     })
-    const scheduledMessages = getScheduledMessageManager(
-        config.scheduledMessagesFile,
-        config.scheduledMediaDir,
-    )
+    const scheduledMessages = getScheduledMessageManager(config.scheduledMessagesFile, config.scheduledMediaDir)
     scheduledMessages.setHandlers({
         dispatch: async (params) => {
             await adapter.sendMessage(params)
@@ -133,6 +130,7 @@ export const init = (adapter: typeof oicqAdapter) => {
                                 accountConfig: true,
                                 messageCalendar: true,
                                 messageReactionUsers: typeof adapter.getMessageReactionUsers === 'function',
+                                sendMessageDedup: true,
                                 qrRefresh: true,
                                 voiceCall: config.voiceSidecar?.enabled === true,
                                 disabledFeatures: Array.isArray(adapter.disabledFeatures)

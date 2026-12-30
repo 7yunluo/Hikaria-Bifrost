@@ -53,7 +53,8 @@ import {
     type FetchRoomHistoryResult,
 } from '../utils/historySync'
 import { Socket } from 'socket.io'
-import SendMessageParams from '@icalingua/types/SendMessageParams'
+import SendMessageParams, { type SendMessageAck } from '@icalingua/types/SendMessageParams'
+import { buildClaimAck, extractMessageIdFromResult, sendMessageDedup } from '../utils/sendMessageDedup'
 import crypto from 'crypto'
 import SearchableFriend from '@icalingua/types/SearchableFriend'
 import { isArrayLike } from 'lodash'
@@ -990,183 +991,257 @@ const adapter: typeof oicqAdapter = {
         resolve(groupsAll)
     },
     //roomId 和 room 必有一个
-    async sendMessage({
-        content,
-        roomId,
-        file,
-        replyMessage,
-        room,
-        media,
-        at,
-        sticker,
-        messageType,
-        imageSummary,
-    }: SendMessageParams) {
-        if (!messageType) {
-            messageType = 'text'
-        }
-        if (!room) room = await storage.getRoom(roomId)
-        if (!roomId) roomId = room.roomId
-        const hasMediaPayload = Boolean(media && media.length)
-        const isChunkedFile = Boolean(
-            file &&
-            ((file.type && !file.type.includes('image') && !file.type.startsWith('audio')) ||
-                !file.type ||
-                (isValidUploadHash(file.path) && !hasMediaPayload)),
-        )
-        if (!isChunkedFile && file?.type?.startsWith('audio') && hasMediaPayload && media?.[0]?.b64) {
-            const rawB64 = media[0].b64.replace(/^data:.+;base64,/, '')
-            const recordChain = [{ type: 'record', data: { file: 'base64://' + rawB64 } }] as any
-            try {
-                if (roomId > 0) await bot.sendPrivateMessage(roomId, recordChain)
-                else await bot.sendGroupMessage(-roomId, recordChain)
-            } catch (e) {
-                const msg = e instanceof Error ? e.message : String(e)
-                clients.notifyError({ title: '语音发送失败', message: msg })
-            } finally {
-                clients.closeLoading()
-            }
+    async sendMessage(
+        {
+            content,
+            roomId,
+            file,
+            replyMessage,
+            room,
+            media,
+            at,
+            sticker,
+            messageType,
+            imageSummary,
+            clientMsgId,
+        }: SendMessageParams,
+        ack?: (res: SendMessageAck) => void,
+    ) {
+        const claim = sendMessageDedup.claim(clientMsgId, roomId ?? room?.roomId)
+        if (claim.action === 'in_flight' || claim.action === 'already_sent') {
+            ack?.(buildClaimAck(claim))
             return
         }
-        if (isChunkedFile) {
-            const acquired = acquireUploadedFile(file.path)
-            if (!acquired) {
-                const errMsg = '文件上传失败：找不到已上传的文件'
-                clients.messageError(errMsg)
-                clients.sendMessageFailed({ roomId, fileHash: file.path, error: errMsg })
+        ack?.(buildClaimAck(claim))
+
+        let settled = false
+        const markSent = (messageId?: string) => {
+            if (settled) return
+            settled = true
+            sendMessageDedup.markSent(claim.clientMsgId, claim.token, messageId)
+        }
+        const markFailed = (errMsg: string, failedFileHash?: string) => {
+            if (settled) return
+            settled = true
+            sendMessageDedup.markFailed(claim.clientMsgId, claim.token, errMsg)
+            if (roomId && (failedFileHash || claim.clientMsgId)) {
+                clients.sendMessageFailed({
+                    roomId,
+                    ...(failedFileHash ? { fileHash: failedFileHash } : {}),
+                    ...(claim.clientMsgId ? { clientMsgId: claim.clientMsgId } : {}),
+                    error: errMsg,
+                })
+            }
+        }
+
+        try {
+            if (!messageType) {
+                messageType = 'text'
+            }
+            if (!room) room = await storage.getRoom(roomId)
+            if (!roomId) roomId = room?.roomId
+            if (!roomId) {
+                const errMsg = '发送失败：缺少有效的会话 ID'
+                clients.notifyError({ title: 'Failed to send', message: errMsg })
+                markFailed(errMsg)
                 clients.closeLoading()
                 return
             }
-            const filePath = acquired.filePath
-            const fileName = file.name || acquired.fileName
-            const isVideo = Boolean(file.asVideo && file.type?.toLowerCase().startsWith('video/'))
-            void (async () => {
+            const hasMediaPayload = Boolean(media && media.length)
+            const isChunkedFile = Boolean(
+                file &&
+                ((file.type && !file.type.includes('image') && !file.type.startsWith('audio')) ||
+                    !file.type ||
+                    (isValidUploadHash(file.path) && !hasMediaPayload)),
+            )
+            if (!isChunkedFile && file?.type?.startsWith('audio') && hasMediaPayload && media?.[0]?.b64) {
+                const rawB64 = media[0].b64.replace(/^data:.+;base64,/, '')
+                let audioHash: string | undefined
                 try {
-                    if (isVideo) {
-                        const videoChain = [{ type: 'video', data: { file: `file://${filePath}` } }] as any
-                        if (roomId > 0) await bot.sendPrivateMessage(roomId, videoChain)
-                        else await bot.sendGroupMessage(-roomId, videoChain)
-                    } else if (roomId > 0) {
-                        await bot.sendPrivateFile(roomId, filePath, fileName)
-                    } else {
-                        await bot.gfsUpload(-roomId, filePath, fileName, '/')
-                    }
+                    audioHash = crypto.createHash('sha256').update(Buffer.from(rawB64, 'base64')).digest('hex')
+                } catch {
+                    // ignore hash errors
+                }
+                const recordChain = [{ type: 'record', data: { file: 'base64://' + rawB64 } }] as any
+                try {
+                    const res =
+                        roomId > 0
+                            ? await bot.sendPrivateMessage(roomId, recordChain)
+                            : await bot.sendGroupMessage(-roomId, recordChain)
+                    markSent(extractMessageIdFromResult(res))
                 } catch (e) {
                     const msg = e instanceof Error ? e.message : String(e)
-                    const errMsg = (isVideo ? '视频发送失败 ' : '文件上传失败 ') + msg
-                    clients.messageError(errMsg)
-                    clients.sendMessageFailed({ roomId, fileHash: file.path, error: errMsg })
-                    console.error(e)
+                    clients.notifyError({ title: '语音发送失败', message: msg })
+                    markFailed(msg, audioHash)
                 } finally {
                     clients.closeLoading()
-                    releaseUploadedFile(file.path)
                 }
-            })()
-            return
-        }
-
-        const chain: MessageElem[] = []
-        const consumedMedia = new Set<number>()
-        let firstMediaHash: string | undefined
-        const rememberMediaHash = (rawB64: string) => {
-            if (firstMediaHash) return
-            try {
-                firstMediaHash = crypto.createHash('sha256').update(Buffer.from(rawB64, 'base64')).digest('hex')
-            } catch {
-                // ignore hash errors
+                return
             }
-        }
-        const appendMedia = (index: number) => {
-            const img = media?.[index]
-            if (!img || consumedMedia.has(index)) return
-            const rawB64 = img.b64 ? img.b64.replace(/^data:.+;base64,/, '') : null
-            if (img.type?.startsWith('audio/')) {
-                if (rawB64) rememberMediaHash(rawB64)
-                const recordFile = img.fid || (rawB64 ? 'base64://' + rawB64 : img.url)
-                if (recordFile) {
+            if (isChunkedFile) {
+                const acquired = acquireUploadedFile(file.path)
+                if (!acquired) {
+                    const errMsg = '文件上传失败：找不到已上传的文件'
+                    clients.messageError(errMsg)
+                    markFailed(errMsg, file.path)
+                    clients.closeLoading()
+                    return
+                }
+                const filePath = acquired.filePath
+                const fileName = file.name || acquired.fileName
+                const isVideo = Boolean(file.asVideo && file.type?.toLowerCase().startsWith('video/'))
+                void (async () => {
+                    try {
+                        let res: unknown
+                        if (isVideo) {
+                            const videoChain = [{ type: 'video', data: { file: `file://${filePath}` } }] as any
+                            res =
+                                roomId > 0
+                                    ? await bot.sendPrivateMessage(roomId, videoChain)
+                                    : await bot.sendGroupMessage(-roomId, videoChain)
+                        } else if (roomId > 0) {
+                            res = await bot.sendPrivateFile(roomId, filePath, fileName)
+                        } else {
+                            res = await bot.gfsUpload(-roomId, filePath, fileName, '/')
+                        }
+                        markSent(extractMessageIdFromResult(res))
+                    } catch (e) {
+                        const msg = e instanceof Error ? e.message : String(e)
+                        const errMsg = (isVideo ? '视频发送失败 ' : '文件上传失败 ') + msg
+                        clients.messageError(errMsg)
+                        markFailed(errMsg, file.path)
+                        console.error(e)
+                    } finally {
+                        clients.closeLoading()
+                        releaseUploadedFile(file.path)
+                    }
+                })()
+                return
+            }
+
+            const chain: MessageElem[] = []
+            const consumedMedia = new Set<number>()
+            let firstMediaHash: string | undefined
+            const rememberMediaHash = (rawB64: string) => {
+                if (firstMediaHash) return
+                try {
+                    firstMediaHash = crypto.createHash('sha256').update(Buffer.from(rawB64, 'base64')).digest('hex')
+                } catch {
+                    // ignore hash errors
+                }
+            }
+            const appendMedia = (index: number) => {
+                const img = media?.[index]
+                if (!img || consumedMedia.has(index)) return
+                const rawB64 = img.b64 ? img.b64.replace(/^data:.+;base64,/, '') : null
+                if (img.type?.startsWith('audio/')) {
+                    if (rawB64) rememberMediaHash(rawB64)
+                    const recordFile = img.fid || (rawB64 ? 'base64://' + rawB64 : img.url)
+                    if (recordFile) {
+                        chain.push({
+                            type: 'record',
+                            data: { file: recordFile },
+                        })
+                    }
+                } else if (img.b64) {
+                    rememberMediaHash(rawB64)
+                    const summary = normalizeImageSummary(img.summary) ?? normalizeImageSummary(imageSummary)
                     chain.push({
-                        type: 'record',
-                        data: { file: recordFile },
+                        type: 'image',
+                        data: {
+                            file: 'base64://' + rawB64,
+                            type: sticker ? 'face' : 'image',
+                            // @ts-ignore
+                            sub_type: sticker ? 1 : 0,
+                            ...(summary ? { summary } : {}),
+                        },
+                    })
+                } else if (img.url) {
+                    const summary = normalizeImageSummary(img.summary) ?? normalizeImageSummary(imageSummary)
+                    chain.push({
+                        type: 'image',
+                        data: {
+                            file: img.url,
+                            type: sticker ? 'face' : 'image',
+                            // @ts-ignore
+                            sub_type: sticker ? 1 : 0,
+                            url: img.url.replace(/\\/g, '/'),
+                            ...(summary ? { summary } : {}),
+                        },
                     })
                 }
-            } else if (img.b64) {
-                rememberMediaHash(rawB64)
-                const summary = normalizeImageSummary(img.summary) ?? normalizeImageSummary(imageSummary)
+                consumedMedia.add(index)
+            }
+
+            if (messageType === 'anonymous') {
+                if (roomId < 0)
+                    chain.push({
+                        type: 'anonymous',
+                        data: {
+                            ignore: false, //匿名失败时不继续发送
+                        },
+                    })
+                messageType = 'text'
+            }
+
+            if (replyMessage) {
                 chain.push({
-                    type: 'image',
+                    type: 'reply',
                     data: {
-                        file: 'base64://' + rawB64,
-                        type: sticker ? 'face' : 'image',
-                        // @ts-ignore
-                        sub_type: sticker ? 1 : 0,
-                        ...(summary ? { summary } : {}),
-                    },
-                })
-            } else if (img.url) {
-                const summary = normalizeImageSummary(img.summary) ?? normalizeImageSummary(imageSummary)
-                chain.push({
-                    type: 'image',
-                    data: {
-                        file: img.url,
-                        type: sticker ? 'face' : 'image',
-                        // @ts-ignore
-                        sub_type: sticker ? 1 : 0,
-                        url: img.url.replace(/\\/g, '/'),
-                        ...(summary ? { summary } : {}),
+                        id: replyMessage._id,
+                        text: replyMessage.content,
                     },
                 })
             }
-            consumedMedia.add(index)
-        }
-
-        if (messageType === 'anonymous') {
-            if (roomId < 0)
-                chain.push({
-                    type: 'anonymous',
-                    data: {
-                        ignore: false, //匿名失败时不继续发送
-                    },
+            if (content) {
+                content = convertLegacyIcalinguaAt(content, (index, replacedLength, replacementLength) => {
+                    shiftMediaOrdersAfterTextReplacement(media, index, replacedLength, replacementLength)
                 })
-            messageType = 'text'
-        }
-
-        if (replyMessage) {
-            chain.push({
-                type: 'reply',
-                data: {
-                    id: replyMessage._id,
-                    text: replyMessage.content,
-                },
-            })
-        }
-        if (content) {
-            content = convertLegacyIcalinguaAt(content, (index, replacedLength, replacementLength) => {
-                shiftMediaOrdersAfterTextReplacement(media, index, replacedLength, replacementLength)
-            })
-            // 转换 @ 标记
-            let icalinguaAt = findIcalinguaAtMarkup(content)
-            while (icalinguaAt) {
-                const name = decodeIcalinguaAtName(icalinguaAt.encodedName)
-                at.push({
-                    id: icalinguaAt.qq === 1 ? 'all' : icalinguaAt.qq,
-                    text: name,
-                })
-                shiftMediaOrdersAfterTextReplacement(media, icalinguaAt.index, icalinguaAt.raw.length, name.length)
-                content = content.replace(icalinguaAt.raw, name)
-                icalinguaAt = findIcalinguaAtMarkup(content)
-            }
-            //这里是处理@人和表情 markup 的逻辑
-            const FACE_REGEX = /\[Face: (\d+)]/
-            let splitContent = messageType === 'text' ? splitContentByMediaOrder(content, media || []) : [content]
-            // 把 @xxx 的部分单独分割开
-            // '喵@小A @小B呜' -> ['喵', '@小A', ' ', '@小B', '呜']
-            for (const { text } of at) {
-                if (!text) continue
+                // 转换 @ 标记
+                let icalinguaAt = findIcalinguaAtMarkup(content)
+                while (icalinguaAt) {
+                    const name = decodeIcalinguaAtName(icalinguaAt.encodedName)
+                    at.push({
+                        id: icalinguaAt.qq === 1 ? 'all' : icalinguaAt.qq,
+                        text: name,
+                    })
+                    shiftMediaOrdersAfterTextReplacement(media, icalinguaAt.index, icalinguaAt.raw.length, name.length)
+                    content = content.replace(icalinguaAt.raw, name)
+                    icalinguaAt = findIcalinguaAtMarkup(content)
+                }
+                //这里是处理@人和表情 markup 的逻辑
+                const FACE_REGEX = /\[Face: (\d+)]/
+                let splitContent = messageType === 'text' ? splitContentByMediaOrder(content, media || []) : [content]
+                // 把 @xxx 的部分单独分割开
+                // '喵@小A @小B呜' -> ['喵', '@小A', ' ', '@小B', '呜']
+                for (const { text } of at) {
+                    if (!text) continue
+                    const newParts: string[] = []
+                    for (let part of splitContent) {
+                        while (part.includes(text)) {
+                            const index = part.indexOf(text)
+                            const before = part.substr(0, index)
+                            part = part.substr(index + text.length)
+                            before && newParts.push(before)
+                            newParts.push(text)
+                        }
+                        part && newParts.push(part)
+                    }
+                    splitContent = newParts
+                }
+                // 分离类似 [Face: 265] 的表情
                 const newParts: string[] = []
                 for (let part of splitContent) {
-                    while (part.includes(text)) {
-                        const index = part.indexOf(text)
+                    if (at.find((e) => e.text === part)) {
+                        // @的成分不做处理
+                        newParts.push(part)
+                        continue
+                    }
+                    while (FACE_REGEX.test(part)) {
+                        const exec = FACE_REGEX.exec(part)
+                        const index = exec.index
                         const before = part.substr(0, index)
+                        const text = exec[0]
                         part = part.substr(index + text.length)
                         before && newParts.push(before)
                         newParts.push(text)
@@ -1174,161 +1249,148 @@ const adapter: typeof oicqAdapter = {
                     part && newParts.push(part)
                 }
                 splitContent = newParts
-            }
-            // 分离类似 [Face: 265] 的表情
-            const newParts: string[] = []
-            for (let part of splitContent) {
-                if (at.find((e) => e.text === part)) {
-                    // @的成分不做处理
-                    newParts.push(part)
-                    continue
-                }
-                while (FACE_REGEX.test(part)) {
-                    const exec = FACE_REGEX.exec(part)
-                    const index = exec.index
-                    const before = part.substr(0, index)
-                    const text = exec[0]
-                    part = part.substr(index + text.length)
-                    before && newParts.push(before)
-                    newParts.push(text)
-                }
-                part && newParts.push(part)
-            }
-            splitContent = newParts
-            // 最后根据每个 string 元素判断类型并且换成对应的 MessageElem
-            for (const part of splitContent) {
-                const mediaIndex = getMediaPartIndex(part)
-                if (mediaIndex !== null) {
-                    appendMedia(mediaIndex)
-                    continue
-                }
-                const atInfo = at.find((e) => e.text === part)
-                const isFace = FACE_REGEX.test(part)
-                let element: MessageElem
-                if (atInfo)
-                    element = {
-                        type: 'at',
-                        data: {
-                            qq: atInfo.id,
-                            text: atInfo.text,
-                        },
+                // 最后根据每个 string 元素判断类型并且换成对应的 MessageElem
+                for (const part of splitContent) {
+                    const mediaIndex = getMediaPartIndex(part)
+                    if (mediaIndex !== null) {
+                        appendMedia(mediaIndex)
+                        continue
                     }
-                else if (isFace) {
-                    var temp: string = FACE_REGEX.exec(part)[1]
-                    element = {
-                        type: 'face',
-                        data: {
-                            id: Number.parseInt(temp, 10),
-                        },
+                    const atInfo = at.find((e) => e.text === part)
+                    const isFace = FACE_REGEX.test(part)
+                    let element: MessageElem
+                    if (atInfo)
+                        element = {
+                            type: 'at',
+                            data: {
+                                qq: atInfo.id,
+                                text: atInfo.text,
+                            },
+                        }
+                    else if (isFace) {
+                        var temp: string = FACE_REGEX.exec(part)[1]
+                        element = {
+                            type: 'face',
+                            data: {
+                                id: Number.parseInt(temp, 10),
+                            },
+                        }
+                    } else if (messageType === 'text') {
+                        element = {
+                            type: 'text',
+                            data: {
+                                text: part,
+                            },
+                        }
+                    } else if (messageType === 'json') {
+                        chain.length = 0
+                        chain.push({
+                            type: 'json',
+                            data: {
+                                data: content,
+                            },
+                        })
+                        break
+                    } else if (messageType === 'xml') {
+                        chain.length = 0
+                        chain.push({
+                            type: 'xml',
+                            data: {
+                                data: content,
+                            },
+                        })
+                        break
+                    } else if (messageType === 'rps') {
+                        chain.length = 0
+                        chain.push({
+                            type: 'rps',
+                            data: {
+                                id: parseInt(content),
+                            },
+                        })
+                        break
+                    } else if (messageType === 'dice') {
+                        chain.length = 0
+                        chain.push({
+                            type: 'dice',
+                            data: {
+                                id: parseInt(content),
+                            },
+                        })
+                        break
+                    } else if (messageType === 'shake') {
+                        chain.length = 0
+                        chain.push({
+                            type: 'shake',
+                        })
+                        break
+                    } else if (messageType === 'raw') {
+                        // Only for debug
+                        chain.length = 0
+                        const rawMessage = JSON.parse(content)
+                        chain.push(...rawMessage)
+                        break
                     }
-                } else if (messageType === 'text') {
-                    element = {
-                        type: 'text',
-                        data: {
-                            text: part,
-                        },
-                    }
-                } else if (messageType === 'json') {
-                    chain.length = 0
-                    chain.push({
-                        type: 'json',
-                        data: {
-                            data: content,
-                        },
-                    })
-                    break
-                } else if (messageType === 'xml') {
-                    chain.length = 0
-                    chain.push({
-                        type: 'xml',
-                        data: {
-                            data: content,
-                        },
-                    })
-                    break
-                } else if (messageType === 'rps') {
-                    chain.length = 0
-                    chain.push({
-                        type: 'rps',
-                        data: {
-                            id: parseInt(content),
-                        },
-                    })
-                    break
-                } else if (messageType === 'dice') {
-                    chain.length = 0
-                    chain.push({
-                        type: 'dice',
-                        data: {
-                            id: parseInt(content),
-                        },
-                    })
-                    break
-                } else if (messageType === 'shake') {
-                    chain.length = 0
-                    chain.push({
-                        type: 'shake',
-                    })
-                    break
-                } else if (messageType === 'raw') {
-                    // Only for debug
-                    chain.length = 0
-                    const rawMessage = JSON.parse(content)
-                    chain.push(...rawMessage)
-                    break
+                    chain.push(element)
                 }
-                chain.push(element)
             }
-        }
-        if (media && media.length) {
-            media.forEach((_, index) => appendMedia(index))
-        } else if (file) {
-            const summary = normalizeImageSummary(imageSummary)
-            chain.push({
-                type: 'image',
-                data: {
-                    file: file.path,
-                    type: sticker ? 'face' : 'image',
-                    // @ts-ignore
-                    sub_type: sticker ? 1 : 0,
-                    url: file.path,
-                    ...(summary ? { summary } : {}),
-                },
-            })
-        }
-        if (messageType === 'text') {
-            const idReg = content.match(/\[QLottie: (\d+)\,(\d+)\]/)
-            if (idReg && idReg.length >= 3 && content === idReg[0]) {
-                const qlottie = idReg[1]
-                const faceId = idReg[2]
-                chain.length = 0
+            if (media && media.length) {
+                media.forEach((_, index) => appendMedia(index))
+            } else if (file) {
+                const summary = normalizeImageSummary(imageSummary)
                 chain.push({
-                    type: 'face',
+                    type: 'image',
                     data: {
-                        id: Number.parseInt(faceId, 10),
-                        qlottie: qlottie,
+                        file: file.path,
+                        type: sticker ? 'face' : 'image',
+                        // @ts-ignore
+                        sub_type: sticker ? 1 : 0,
+                        url: file.path,
+                        ...(summary ? { summary } : {}),
                     },
                 })
             }
-        }
-        //发送消息链
-        try {
-            let data: { message_id: number }
-            if (roomId > 0) data = await bot.sendPrivateMessage(roomId, chain)
-            else data = await bot.sendGroupMessage(-roomId, chain)
-        } catch (e) {
-            const errMsg = e instanceof Error ? e.message : String(e)
+            if (messageType === 'text') {
+                const idReg = content.match(/\[QLottie: (\d+)\,(\d+)\]/)
+                if (idReg && idReg.length >= 3 && content === idReg[0]) {
+                    const qlottie = idReg[1]
+                    const faceId = idReg[2]
+                    chain.length = 0
+                    chain.push({
+                        type: 'face',
+                        data: {
+                            id: Number.parseInt(faceId, 10),
+                            qlottie: qlottie,
+                        },
+                    })
+                }
+            }
+            //发送消息链
+            try {
+                let data: { message_id: number }
+                if (roomId > 0) data = await bot.sendPrivateMessage(roomId, chain)
+                else data = await bot.sendGroupMessage(-roomId, chain)
+                markSent(extractMessageIdFromResult(data))
+            } catch (e) {
+                const errMsg = e instanceof Error ? e.message : String(e)
+                clients.notifyError({
+                    title: 'Failed to send',
+                    message: errMsg,
+                })
+                markFailed(errMsg, firstMediaHash)
+                clients.addMessageText(content)
+            }
+
+            clients.closeLoading()
+        } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err)
+            clients.closeLoading()
             clients.notifyError({
                 title: 'Failed to send',
                 message: errMsg,
             })
-            if (firstMediaHash) {
-                clients.sendMessageFailed({ roomId, fileHash: firstMediaHash, error: errMsg })
-            }
-            clients.addMessageText(content)
+            markFailed(errMsg)
         }
-
-        clients.closeLoading()
     },
     async renewMessage(roomId: number, messageId: string, message: Message) {
         const res = await adapter.getMsg(messageId)

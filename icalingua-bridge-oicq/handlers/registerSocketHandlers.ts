@@ -36,6 +36,9 @@ import {
     requestUpload,
     uploadFile,
 } from '../utils/uploadFileManager'
+import type { SendMessageAck, SendMessageStatusResult } from '@icalingua/types/SendMessageParams'
+import type SendMessageParams from '@icalingua/types/SendMessageParams'
+import { sendMessageDedup } from '../utils/sendMessageDedup'
 import registerVoiceHandlers from './registerVoiceHandlers'
 
 const isMessagePaginationValid = (page: MessagePagination): boolean =>
@@ -275,7 +278,22 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
             adapter.reportRead?.(messageId)
         }
     })
-    socket.on('sendMessage', adapter.sendMessage)
+    socket.on('sendMessage', (params: SendMessageParams, ack?: (res: SendMessageAck) => void) => {
+        const reply = typeof ack === 'function' ? ack : undefined
+        void Promise.resolve(adapter.sendMessage(params, reply)).catch((error) => {
+            console.error('sendMessage unhandled error:', error)
+            reply?.({
+                ok: false,
+                status: 'failed',
+                ...(params?.clientMsgId ? { clientMsgId: params.clientMsgId } : {}),
+                error: error instanceof Error ? error.message : String(error),
+            })
+        })
+    })
+    socket.on('getSendMessageStatus', (clientMsgId: unknown, reply?: (res: SendMessageStatusResult) => void) => {
+        if (typeof reply !== 'function') return
+        reply(sendMessageDedup.getStatus(clientMsgId))
+    })
     socket.on('setOnlineStatus', adapter.setOnlineStatus)
     socket.on('setRoomAutoDownload', adapter.setRoomAutoDownload)
     socket.on('setRoomAutoDownloadPath', adapter.setRoomAutoDownloadPath)
@@ -606,10 +624,7 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
     }
     const stickerSync = getStickerSyncManager(config.stickerSyncDir)
     const draftSync = getDraftSyncManager(config.draftSyncFile)
-    const scheduledMessages = getScheduledMessageManager(
-        config.scheduledMessagesFile,
-        config.scheduledMediaDir,
-    )
+    const scheduledMessages = getScheduledMessageManager(config.scheduledMessagesFile, config.scheduledMediaDir)
     socket.on('disconnect', () => {
         flashUploadsClosed = true
         flashUploadTasks.clear()
@@ -678,24 +693,21 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
             resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
         }
     })
-    socket.on(
-        'draftSync:set',
-        async (payload: DraftSyncSetInput | undefined, resolve?: (res: any) => void) => {
-            try {
-                if (!payload || typeof payload !== 'object') {
-                    throw new Error('草稿同步参数无效')
-                }
-                const result = await draftSync.setDraft(payload, socket.id)
-                if (typeof resolve === 'function') {
-                    resolve({ ok: true, ...result })
-                }
-            } catch (error) {
-                if (typeof resolve === 'function') {
-                    resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
-                }
+    socket.on('draftSync:set', async (payload: DraftSyncSetInput | undefined, resolve?: (res: any) => void) => {
+        try {
+            if (!payload || typeof payload !== 'object') {
+                throw new Error('草稿同步参数无效')
             }
-        },
-    )
+            const result = await draftSync.setDraft(payload, socket.id)
+            if (typeof resolve === 'function') {
+                resolve({ ok: true, ...result })
+            }
+        } catch (error) {
+            if (typeof resolve === 'function') {
+                resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        }
+    })
     socket.on('draftSync:clearAll', async (resolve?: (res: any) => void) => {
         try {
             const result = await draftSync.clearAll(socket.id)
@@ -710,10 +722,7 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
     })
     socket.on(
         'scheduledMessages:list',
-        async (
-            roomIdOrResolve?: number | null | ((res: any) => void),
-            maybeResolve?: (res: any) => void,
-        ) => {
+        async (roomIdOrResolve?: number | null | ((res: any) => void), maybeResolve?: (res: any) => void) => {
             const resolve = typeof roomIdOrResolve === 'function' ? roomIdOrResolve : maybeResolve
             if (typeof resolve !== 'function') return
             const roomId = typeof roomIdOrResolve === 'number' ? roomIdOrResolve : null

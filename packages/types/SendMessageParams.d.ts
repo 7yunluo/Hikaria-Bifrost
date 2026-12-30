@@ -41,5 +41,31 @@ type SendMessageParams = {
     messageType?: string
     /** 发送图片/表情时的默认自定义外显文案 */
     imageSummary?: string
+    /** 客户端生成的幂等消息标识（如 pendingId），用于防止重试或排队导致的重复发送 */
+    clientMsgId?: string
 }
+
+export type SendMessageAckStatus = 'accepted' | 'in_flight' | 'already_sent' | 'failed'
+
+export interface SendMessageAck {
+    ok: boolean
+    status: SendMessageAckStatus
+    clientMsgId?: string
+    messageId?: string
+    startedAt?: number
+    error?: string
+}
+
+export type SendMessageStatus = 'unknown' | 'in_flight' | 'sent' | 'failed'
+
+export interface SendMessageStatusResult {
+    status: SendMessageStatus
+    clientMsgId?: string
+    roomId?: number
+    messageId?: string
+    startedAt?: number
+    completedAt?: number
+    error?: string
+}
+
 export default SendMessageParams
