@@ -7,6 +7,7 @@ import registerSocketHandlers from '../handlers/registerSocketHandlers'
 import md5 from 'md5'
 import { app, initExpress } from './expressProvider'
 import { version, protocolVersion } from '../package.json'
+import { getBridgeName } from '../utils/getSysInfo'
 import registerFileMgrHandler from '../handlers/registerFileMgrHandler'
 import gfsTokenManager from '../utils/gfsTokenManager'
 import { getStickerSyncManager } from '../utils/stickerSyncManager'
@@ -92,6 +93,7 @@ export const init = (adapter: typeof oicqAdapter) => {
         const salt = md5(new Date().getTime().toString() + randomBytes(16).toString('hex'))
         //socket.onAny(console.log)
         socket.emit('requireAuth', salt, {
+            name: getBridgeName(),
             version,
             protocolVersion,
         })
