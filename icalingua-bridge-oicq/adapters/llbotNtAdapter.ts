@@ -620,9 +620,30 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         }
     }
 
+    // 历史页一次可能包含多张 NT 图片；并发处理但限制凭据刷新请求，避免 Promise.all 瞬间打满接口。
+    const RKEY_CONCURRENCY = 4
     const processMessagesRkey = async (messages: Message[]): Promise<void> => {
-        for (const message of messages) {
-            await processMessageRkey(message)
+        let next = 0
+        const worker = async () => {
+            while (next < messages.length) {
+                const index = next++
+                await processMessageRkey(messages[index])
+            }
+        }
+        await Promise.all(Array.from({ length: Math.min(RKEY_CONCURRENCY, messages.length) }, () => worker()))
+    }
+
+    const reportLatestMessageRead = async (roomId: number, messages?: Message[]) => {
+        const list = messages ?? (await storage?.fetchMessages(roomId, {}, 10)) ?? []
+        for (let i = list.length - 1; i >= 0; i--) {
+            const id = list[i]?._id
+            if (typeof id === 'string') {
+                const decoded = decodeMessageId(id)
+                if (decoded && decoded.messageSeq > 0) {
+                    await adapterImpl.reportRead(id)
+                    return
+                }
+            }
         }
     }
 
@@ -3814,6 +3835,9 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             }
         },
         updateRoom(roomId: number, room: Partial<Room>) {
+            if (room?.unreadCount === 0 && room.at === false && room.atMessageId === null) {
+                void reportLatestMessageRead(roomId).catch(console.error)
+            }
             return clients.applyRoomUpdate(storage, roomId, room)
         },
         async removeChat(roomId: number) {
@@ -3853,6 +3877,9 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             const limit = Number((options as (MessagePageOptions & { limit?: number }) | undefined)?.limit) || 20
             const messages = (await storage?.fetchMessages(roomId, options || {}, limit)) || []
             await processMessagesRkey(messages)
+            if (messages.length && initialPage) {
+                void reportLatestMessageRead(roomId, messages).catch(console.error)
+            }
             safeCall(callback, messages)
         },
         async fetchMessagesAround(

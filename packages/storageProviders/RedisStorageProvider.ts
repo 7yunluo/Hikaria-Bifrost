@@ -27,7 +27,13 @@ import {
     tryMigrateLegacyAtMessage,
 } from './LegacyAtMigration'
 import { compareSearchPositions, messageMatchesKeyword, normalizeSearchText } from './MessageSearchIndex'
-import { messageIdTime, messageIdsEquivalent } from './MessageId'
+import {
+    decodeMessageId,
+    getExactEquivalentMessageIdCandidates,
+    messageIdTime,
+    messageIdsEquivalent,
+    PRIVATE_MESSAGE_DEDUP_MAX_TIME_DRIFT_SEC,
+} from './MessageId'
 import SQLiteMessageSearchIndexWorker, { SQLiteSearchMessage } from './SQLiteMessageSearchIndexWorker'
 
 const insertMessageScript = [
@@ -1009,16 +1015,36 @@ export default class RedisStorageProvider implements StorageProvider {
         const exactMessage = await this.redis.hget(key, `${messageId}`)
         if (exactMessage) return JSON.parse(exactMessage) as Message
 
+        const decoded = decodeMessageId(messageId)
+        if (!decoded) return null
+
+        const exactCandidates = getExactEquivalentMessageIdCandidates(messageId)
+        if (exactCandidates.length) {
+            const candidateValues = await this.redis.hmget(key, ...exactCandidates)
+            const hit = candidateValues.find(Boolean)
+            if (hit) return JSON.parse(hit) as Message
+        }
+
         const time = messageIdTime(messageId)
-        if (time === null) return null
-        const targetTime = time * 1000
-        const ids = await this.redis.zrangebyscore(
-            this.roomMessageListKey(roomId),
-            targetTime - 2000,
-            targetTime + 2000,
-        )
-        const candidates = await this.getMessages(roomId, ids)
-        return candidates.find((candidate) => messageIdsEquivalent(candidate._id, messageId)) || null
+        if (time !== null) {
+            const targetTime = time * 1000
+            const windowMs = PRIVATE_MESSAGE_DEDUP_MAX_TIME_DRIFT_SEC * 1000
+            const ids = await this.redis.zrangebyscore(
+                this.roomMessageListKey(roomId),
+                targetTime - windowMs,
+                targetTime + windowMs,
+            )
+            const candidates = await this.getMessages(roomId, ids)
+            return candidates.find((candidate) => messageIdsEquivalent(candidate._id, messageId)) || null
+        }
+
+        // 仅在缺失时间戳提示（time === 0）时有界扫描最近消息，避免长列表全量遍历
+        const listKey = this.roomMessageListKey(roomId)
+        const ids = await this.redis.zrevrange(listKey, 0, 1999)
+        const matchedId = ids.find((id) => messageIdsEquivalent(id, messageId))
+        if (!matchedId) return null
+        const raw = await this.redis.hget(key, matchedId)
+        return raw ? (JSON.parse(raw) as Message) : null
     }
 
     /** 实现 {@link StorageProvider} 类的 `fetchMessagesAround` 方法，

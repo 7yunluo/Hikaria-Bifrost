@@ -26,7 +26,13 @@ import {
     tryMigrateLegacyAtMessage,
 } from './LegacyAtMigration'
 import { compareSearchIdsAsStrings, compareSearchPositions, normalizeSearchText } from './MessageSearchIndex'
-import { messageIdTime, messageIdsEquivalent } from './MessageId'
+import {
+    decodeMessageId,
+    getExactEquivalentMessageIdCandidates,
+    messageIdTime,
+    messageIdsEquivalent,
+    PRIVATE_MESSAGE_DEDUP_MAX_TIME_DRIFT_SEC,
+} from './MessageId'
 import SQLiteMessageSearchIndexWorker, {
     SQLiteSearchMessage,
     SQLiteSearchTimeCount,
@@ -1202,14 +1208,34 @@ export default class MongoStorageProvider implements StorageProvider {
         const exactMessage = await collection.findOne(this.messageIdQuery(messageId))
         if (exactMessage) return exactMessage
 
+        const decoded = decodeMessageId(messageId)
+        if (!decoded) return null
+
+        const exactCandidates = getExactEquivalentMessageIdCandidates(messageId)
+        if (exactCandidates.length) {
+            const candidateMessage = await collection.findOne({ _id: { $in: exactCandidates } })
+            if (candidateMessage) return candidateMessage
+        }
+
         const time = messageIdTime(messageId)
-        if (time === null) return null
-        const targetTime = time * 1000
-        const candidates = await collection
-            .find({ time: { $gte: targetTime - 2000, $lte: targetTime + 2000 } })
-            .sort({ time: 1 })
+        if (time !== null) {
+            const targetTime = time * 1000
+            const windowMs = PRIVATE_MESSAGE_DEDUP_MAX_TIME_DRIFT_SEC * 1000
+            const candidates = await collection
+                .find({ time: { $gte: targetTime - windowMs, $lte: targetTime + windowMs } })
+                .sort({ time: 1 })
+                .toArray()
+            return candidates.find((candidate) => messageIdsEquivalent(candidate._id, messageId)) || null
+        }
+
+        // 仅在缺失时间戳提示（time === 0）时有界扫描最近消息，避免全集合 skip 翻页
+        const rows = await collection
+            .find({}, { projection: { _id: 1 }, collation: { locale: 'simple' }, sort: newestMessageSort })
+            .limit(2000)
             .toArray()
-        return candidates.find((candidate) => messageIdsEquivalent(candidate._id, messageId)) || null
+        const matched = rows.find((row) => messageIdsEquivalent(row._id, messageId))
+        if (!matched) return null
+        return (await collection.findOne(this.messageIdQuery(matched._id))) || null
     }
 
     getMessage(roomId: number, messageId: string): Promise<Message> {

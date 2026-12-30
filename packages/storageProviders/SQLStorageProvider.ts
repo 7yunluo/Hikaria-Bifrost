@@ -31,6 +31,7 @@ import {
 } from './LegacyAtMigration'
 import {
     decodeMessageId,
+    getExactEquivalentMessageIdCandidates,
     getPrivateMessageDedupInfo,
     messageIdTime,
     messageIdsEquivalent,
@@ -136,6 +137,9 @@ const sqlSearchValidationBatchSize = 4000
 const sqlMessageWriteBatchSize = 200
 const sqliteHistoryLookbackSize = 1024
 const messageMetadataTable = 'dbMetadata'
+const milkyFallbackScanLimit = 2000
+const driftedTimeFallbackScanLimit = 500
+const messageTimeLookupWindowMs = PRIVATE_MESSAGE_DEDUP_MAX_TIME_DRIFT_SEC * 1000
 
 const parseMessageJsonField = (value: unknown): unknown => {
     if (typeof value !== 'string') return value
@@ -1721,25 +1725,47 @@ export default class SQLStorageProvider implements StorageProvider {
             .first()
         if (exactMessage) return exactMessage
 
-        if (!decodeMessageId(messageId)) return null
+        const decoded = decodeMessageId(messageId)
+        if (!decoded) return null
+
+        const exactCandidates = getExactEquivalentMessageIdCandidates(messageId)
+        if (exactCandidates.length) {
+            const candidateMessage = await this.db<MessageInSQLDB>('messages')
+                .whereIn('_id', exactCandidates)
+                .where('roomId', roomId)
+                .select('*')
+                .first()
+            if (candidateMessage) return candidateMessage
+        }
 
         const time = messageIdTime(messageId)
         if (time !== null) {
             const targetTime = time * 1000
             const candidates = await this.db<MessageInSQLDB>('messages')
                 .where('roomId', roomId)
-                .whereBetween('time', [targetTime - 5000, targetTime + 5000])
+                .whereBetween('time', [targetTime - messageTimeLookupWindowMs, targetTime + messageTimeLookupWindowMs])
                 .select('*')
             const matched = candidates.find((candidate) => messageIdsEquivalent(candidate._id, messageId))
             if (matched) return matched
         }
 
-        const recentCandidates = await this.db<MessageInSQLDB>('messages')
-            .where('roomId', roomId)
-            .orderBy('time', 'desc')
-            .limit(500)
-            .select('*')
-        return recentCandidates.find((candidate) => messageIdsEquivalent(candidate._id, messageId)) || null
+        // 缺失时间戳提示（time === 0）或时间戳偏移超出时间窗时有界扫描最近消息，避免无索引 OFFSET 全表扫拖垮连接池
+        let query = this.db<MessageInSQLDB>('messages').where('roomId', roomId)
+        if (decoded.type === 'group' && decoded.senderId > 0) {
+            // PostgreSQL 的 senderId 为 character varying，必须传字符串才能命中 (senderId, roomId, time) 索引
+            query = query.where('senderId', String(decoded.senderId))
+        }
+        const fallbackLimit = time === null ? milkyFallbackScanLimit : driftedTimeFallbackScanLimit
+        const rows = await query.orderBy('time', 'desc').select('_id').limit(fallbackLimit)
+        const matched = rows.find((row) => messageIdsEquivalent(row._id, messageId))
+        if (!matched) return null
+        return (
+            (await this.db<MessageInSQLDB>('messages')
+                .where('_id', matched._id)
+                .where('roomId', roomId)
+                .select('*')
+                .first()) || null
+        )
     }
 
     async getMessage(roomId: number, messageId: string): Promise<Message> {

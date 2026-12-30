@@ -329,6 +329,19 @@ const processMessageRkey = async (message: Message): Promise<void> => {
     }
 }
 
+// 历史页一次可能包含多张图片；限制并发刷新，避免批量补凭据时向 Milky/QQ 突发请求。
+const RKEY_CONCURRENCY = 4
+const processMessagesRkey = async (messages: Message[]): Promise<void> => {
+    let next = 0
+    const worker = async () => {
+        while (next < messages.length) {
+            const index = next++
+            await processMessageRkey(messages[index])
+        }
+    }
+    await Promise.all(Array.from({ length: Math.min(RKEY_CONCURRENCY, messages.length) }, () => worker()))
+}
+
 const normalizeMilkyOicqSegments = (
     oicqMessage: MessageElem[],
     roomId: number,
@@ -339,17 +352,34 @@ const normalizeMilkyOicqSegments = (
         const seg = oicqMessage[i]
         if (seg.type === 'reply') {
             const replySeq = Number(seg.data.id)
+            const replyMeta = (seg.data as any)._milkyReply
+            const replySenderId = Number(replyMeta?.senderId) || 0
+            // 保留被回复消息的秒级时间戳以便存储层走时间窗索引，避免触发无时间提示的全表回退扫描
+            const replyTime = Number(replyMeta?.time) > 0 ? Math.trunc(Number(replyMeta.time)) : 0
             if (isGroup) {
-                seg.data.id = encodeGroupMessageId(peerId, 0, replySeq, 0)
+                seg.data.id = encodeGroupMessageId(peerId, replySenderId, replySeq, replyTime)
             } else {
-                seg.data.id = encodePrivateMessageId(peerId, replySeq, 0, false)
+                const isReplySelf = replySenderId > 0 && replySenderId === uin
+                seg.data.id = encodePrivateMessageId(peerId, replySeq, replyTime, isReplySelf)
             }
-        } else if (seg.type === 'file' && !isGroup && seg.data.fid) {
-            // 私聊文件：在 fid 前面加上 user_id，格式变为 user_id|file_id|file_hash
+        } else if (seg.type === 'file' && !isGroup && seg.data.fid && !seg.data.fid.startsWith(`${roomId}|`)) {
+            // 私聊文件：在 fid 前面加上 user_id，格式变为 user_id|file_id(|file_hash)
             seg.data.fid = `${roomId}|${seg.data.fid}`
         }
     }
     return oicqMessage
+}
+
+const reportLatestMessageRead = async (roomId: number, messages?: Message[]) => {
+    const list = messages ?? (await storage.fetchMessages(roomId, {}, 10)) ?? []
+    // 系统提示等本地合成消息没有协议 seq，从后往前找最后一条可解码的协议消息上报已读
+    for (let i = list.length - 1; i >= 0; i--) {
+        const id = list[i]?._id
+        if (typeof id === 'string' && decodeMessageId(id)) {
+            adapter.reportRead(id)
+            return
+        }
+    }
 }
 
 const initStorage = async () => {
@@ -1771,23 +1801,25 @@ const adapter: typeof oicqAdapter = {
                     const firstRawMsg = firstRetainedRawMsg
                     let firstMsgExists = false
                     if (firstMsg && firstRawMsg) {
-                        const msgIdWithTime = isGroup
-                            ? encodeGroupMessageId(
-                                  peerId,
-                                  Number(firstRawMsg.sender_id),
-                                  Number(firstRawMsg.message_seq),
-                                  firstRawMsg.time,
-                              )
-                            : encodePrivateMessageId(
-                                  peerId,
-                                  Number(firstRawMsg.message_seq),
-                                  firstRawMsg.time,
-                                  Number(firstRawMsg.sender_id) === uin,
-                              )
-                        firstMsgExists = !!(
-                            (await storage.getMessage(roomId, firstMsg._id as string)) ||
-                            (await storage.getMessage(roomId, msgIdWithTime))
-                        )
+                        // 优先传入带真实时间戳的 ID，由存储层一次完成精确变体（含 time=0）与时间窗查询
+                        const msgTime = Number(firstRawMsg.time) > 0 ? Math.trunc(Number(firstRawMsg.time)) : 0
+                        const lookupId =
+                            msgTime > 0
+                                ? isGroup
+                                    ? encodeGroupMessageId(
+                                          peerId,
+                                          Number(firstRawMsg.sender_id),
+                                          Number(firstRawMsg.message_seq),
+                                          msgTime,
+                                      )
+                                    : encodePrivateMessageId(
+                                          peerId,
+                                          Number(firstRawMsg.message_seq),
+                                          msgTime,
+                                          Number(firstRawMsg.sender_id) === uin,
+                                      )
+                                : (firstMsg._id as string)
+                        firstMsgExists = !!(await storage.getMessage(roomId, lookupId))
                     }
                     if (batchMessages.length > 0) {
                         const existingFlags = await Promise.all(
@@ -1881,9 +1913,7 @@ const adapter: typeof oicqAdapter = {
             await refreshRkeyIfNeeded()
             const messages =
                 (await storage.fetchMessages(roomId, {}, (Number(currentLoadedMessagesCount) || 0) + 20)) || []
-            for (const message of messages) {
-                await processMessageRkey(message)
-            }
+            await processMessagesRkey(messages)
             clients.setMessages(roomId, messages)
 
             const finalPhase = stopped ? 'stopped' : fetchError ? 'error' : 'done'
@@ -2134,7 +2164,9 @@ const adapter: typeof oicqAdapter = {
         if (!decoded) return
         const scene = decoded.type === 'group' ? 'group' : 'friend'
         const peerId = decoded.type === 'group' ? decoded.groupId : decoded.peerId
-        bot.markMessageAsRead(scene as any, peerId, decoded.messageSeq)
+        void Promise.resolve(bot.markMessageAsRead(scene as any, peerId, decoded.messageSeq)).catch((e) =>
+            console.error('标记已读失败:', e),
+        )
     },
     async getCookies(domain: any, resolve) {
         try {
@@ -2164,7 +2196,7 @@ const adapter: typeof oicqAdapter = {
                     time: data.time * 1000,
                     files: [],
                 }
-                await processMessage(oicqMessage, message, {})
+                await processMessage(oicqMessage, message, {}, null, true)
                 messages.push(message)
             }
             resolve(messages)
@@ -2267,11 +2299,9 @@ const adapter: typeof oicqAdapter = {
         await refreshRkeyIfNeeded()
         const messages = (await storage.fetchMessages(roomId, options || {}, 20)) || []
         // 替换消息中的 rkey
-        for (const message of messages) {
-            await processMessageRkey(message)
-        }
-        if (messages.length && initialPage && typeof messages[messages.length - 1]._id === 'string') {
-            adapter.reportRead(messages[messages.length - 1]._id as string)
+        await processMessagesRkey(messages)
+        if (messages.length && initialPage) {
+            void reportLatestMessageRead(roomId, messages).catch(console.error)
         }
         callback(messages)
     },
@@ -2286,9 +2316,7 @@ const adapter: typeof oicqAdapter = {
         await refreshRkeyIfNeeded()
         const messages = (await storage.fetchImageMessages(roomId, pagination, 30, endTime)) || []
         // 替换消息中的 rkey
-        for (const message of messages) {
-            await processMessageRkey(message)
-        }
+        await processMessagesRkey(messages)
         callback(messages)
     },
     async fetchMessagesAround(
@@ -2303,9 +2331,7 @@ const adapter: typeof oicqAdapter = {
         await refreshRkeyIfNeeded()
         const messages = (await storage.fetchMessagesAround(roomId, messageId, before, after)) || []
         // 替换消息中的 rkey
-        for (const message of messages) {
-            await processMessageRkey(message)
-        }
+        await processMessagesRkey(messages)
         callback(messages)
     },
     async fetchMessageCalendar(
@@ -2366,9 +2392,7 @@ const adapter: typeof oicqAdapter = {
         await refreshRkeyIfNeeded()
         const messages =
             (await storage.fetchMessagesBySender(roomId, String(senderId), pagination, 20, snapshotTime)) || []
-        for (const message of messages) {
-            await processMessageRkey(message)
-        }
+        await processMessagesRkey(messages)
         callback(messages)
     },
     async searchMessages(
@@ -2392,9 +2416,7 @@ const adapter: typeof oicqAdapter = {
                 startTime,
                 endTime,
             )) || []
-        for (const message of messages) {
-            await processMessageRkey(message)
-        }
+        await processMessagesRkey(messages)
         callback(messages)
     },
     addRoom(room: Room) {
@@ -2486,6 +2508,9 @@ const adapter: typeof oicqAdapter = {
         return storage.removeIgnoredChat(roomId)
     },
     updateRoom(roomId: number, room: Partial<Room>) {
+        if (room?.unreadCount === 0 && room.at === false && room.atMessageId === null) {
+            void reportLatestMessageRead(roomId).catch(console.error)
+        }
         return clients.applyRoomUpdate(storage, roomId, room)
     },
     async updateChatGroup(name: string, chatGroup: ChatGroup) {
