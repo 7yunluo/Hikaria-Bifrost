@@ -21,7 +21,7 @@ import Room, { RoomNotifyMode } from '@icalingua/types/Room'
 import Message, { MessageReaction } from '@icalingua/types/Message'
 import IgnoreChatInfo from '@icalingua/types/IgnoreChatInfo'
 import LoginForm from '@icalingua/types/LoginForm'
-import SendMessageParams from '@icalingua/types/SendMessageParams'
+import SendMessageParams, { type SendMessageAck } from '@icalingua/types/SendMessageParams'
 import type { SelfProfileActionResult, SelfProfileResponse } from '@icalingua/types/SelfProfile'
 import type {
     MessageReactionRequest,
@@ -58,6 +58,7 @@ import getSysInfo from '../utils/getSysInfo'
 import { createGroupMembersFetcher } from '../utils/groupMembersFetch'
 import { createSelfRecallTracker, handleSelfRecalledMessage, isRecalledBySelf } from '../utils/selfRecallHelper'
 import { encodeGroupMessageId, encodePrivateMessageId, decodeMessageId } from '../utils/milkyMessageId'
+import { buildClaimAck, extractMessageIdFromResult, sendMessageDedup } from '../utils/sendMessageDedup'
 import { removeMessagesFromStorage } from '../utils/removeMessagesHelper'
 import { inferNotifyMode, normalizeNotifyMode, notifyModeToPriority, priorityToNotifyMode } from '../utils/notifyMode'
 import { pickUsableAtName } from '../utils/mentionDisplay'
@@ -2182,10 +2183,11 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             }
         },
 
-        async sendMessage(params: SendMessageParams) {
+        async sendMessage(params: SendMessageParams, ack?: (res: SendMessageAck) => void) {
             const {
                 content = '',
-                roomId,
+                roomId: rawRoomId,
+                room,
                 files = [],
                 file,
                 replyMessage,
@@ -2195,10 +2197,45 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 media = [],
                 b64img,
                 messageType,
+                clientMsgId,
             } = params as any
+            const roomId = rawRoomId ?? room?.roomId
 
-            const peer = await getPeerForRoom(roomId)
-            const isGroup = peer.chatType === NT_CHAT_TYPE.Group
+            const claim = sendMessageDedup.claim(clientMsgId, roomId)
+            if (claim.action === 'in_flight' || claim.action === 'already_sent') {
+                ack?.(buildClaimAck(claim))
+                return
+            }
+            ack?.(buildClaimAck(claim))
+
+            let settled = false
+            const markSent = (messageId?: string) => {
+                if (settled) return
+                settled = true
+                sendMessageDedup.markSent(claim.clientMsgId, claim.token, messageId)
+            }
+            const markFailed = (errMsg: string) => {
+                if (settled) return
+                settled = true
+                sendMessageDedup.markFailed(claim.clientMsgId, claim.token, errMsg)
+            }
+            const extractSentMessageId = (res: unknown, isGroupChat: boolean): string | undefined => {
+                if (res && typeof res === 'object') {
+                    const ntMsg = res as Partial<NtMessageLike>
+                    const seq = Number(ntMsg.msgSeq)
+                    if (Number.isFinite(seq) && seq > 0) {
+                        const peerUin = Number(ntMsg.peerUin) || Math.abs(Number(roomId) || 0)
+                        if (peerUin > 0) {
+                            const senderUin = Number(ntMsg.senderUin) || uin
+                            return isGroupChat
+                                ? encodeGroupMessageId(peerUin, senderUin, seq, 0)
+                                : encodePrivateMessageId(peerUin, seq, 0, senderUin === uin)
+                        }
+                    }
+                }
+                return extractMessageIdFromResult(res)
+            }
+
             const sendElements: any[] = []
             const cleanupFiles: string[] = []
             const topLevelSummary = normalizeNtImageSummary(imageSummary)
@@ -2250,6 +2287,9 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             }
 
             try {
+                const peer = await getPeerForRoom(roomId)
+                const isGroup = peer.chatType === NT_CHAT_TYPE.Group
+
                 if (replyMessage?._id) {
                     const decoded = decodeMessageId(String(replyMessage._id))
                     if (decoded && decoded.messageSeq > 0) {
@@ -2298,7 +2338,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                                 duration: file.duration,
                             })
                             cleanupFiles.push(...videoTmp)
-                            await ctx.app.sendMessage(ctx, peer, [element], videoTmp)
+                            const sent = await ctx.app.sendMessage(ctx, peer, [element], videoTmp)
+                            markSent(extractSentMessageId(sent, isGroup))
                         } else if (isGroup) {
                             const res = await ctx.ntFileApi.uploadGroupFile(Number(-roomId), localPath, fileName, '/')
                             if (!res?.fileId) throw new Error('群文件上传失败')
@@ -2310,6 +2351,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                             if (sendRes?.retCode && sendRes.retCode !== 0) {
                                 throw new Error(sendRes.clientWording || `群文件发送失败 (${sendRes.retCode})`)
                             }
+                            markSent(extractSentMessageId(sendRes, isGroup))
                         } else {
                             const info = await ctx.ntFileApi.uploadPrivateFile(
                                 peer.chatType,
@@ -2329,6 +2371,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                             if (sendRes?.resultCode && sendRes.resultCode !== 0) {
                                 throw new Error(sendRes.errMsg || `私聊文件发送失败 (${sendRes.resultCode})`)
                             }
+                            markSent(extractSentMessageId(sendRes, isGroup))
                         }
                     } finally {
                         if (acquired && uploadHash) releaseUploadedFile(uploadHash)
@@ -2417,12 +2460,15 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     throw new Error('消息内容为空')
                 }
 
-                await ctx.app.sendMessage(ctx, peer, sendElements, cleanupFiles)
+                const sent = await ctx.app.sendMessage(ctx, peer, sendElements, cleanupFiles)
+                markSent(extractSentMessageId(sent, isGroup))
             } catch (err) {
                 const msg = err instanceof Error ? err.message : String(err)
+                markFailed(msg)
                 clients.sendMessageFailed?.({
                     roomId,
                     ...(uploadHash ? { fileHash: uploadHash } : {}),
+                    ...(claim.clientMsgId ? { clientMsgId: claim.clientMsgId } : {}),
                     error: msg,
                 })
                 clients.notifyError({ title: 'Failed to send', message: msg })

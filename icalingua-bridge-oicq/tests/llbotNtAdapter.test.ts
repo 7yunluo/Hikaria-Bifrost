@@ -25,6 +25,8 @@ import {
     LlbotNtContext,
 } from '../adapters/llbotNtAdapter'
 import { encodeGroupMessageId, encodePrivateMessageId } from '../utils/milkyMessageId'
+import { sendMessageDedup } from '../utils/sendMessageDedup'
+import type { SendMessageAck } from '@icalingua/types/SendMessageParams'
 import {
     decodeOidbBase,
     decodeRawPbFields,
@@ -4063,6 +4065,146 @@ test('llbotNtAdapter: 语音识别与异步 SILK 解码（成功/失败）并发
         await server?.close().catch(() => {})
         await adapter.stop().catch(() => {})
         resetBridgeConfig()
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})
+
+test('llbotNtAdapter sendMessage supports clientMsgId dedup, ack callbacks, status tracking, and retry after failure', async () => {
+    sendMessageDedup.clear()
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-nt-dedup-'))
+    let sendCount = 0
+    let releaseFirstSend: ((msg: any) => void) | null = null
+    let shouldFailNext = false
+
+    const ctx: LlbotNtContext = {
+        qqProtocol: {
+            selfInfo: { uin: 10000, uid: 'u_self', nick: 'SelfBot' },
+        },
+        app: {
+            async sendMessage(_ctx, peer): Promise<any> {
+                sendCount += 1
+                if (shouldFailNext) {
+                    throw new Error('nt send boom')
+                }
+                if (sendCount === 1) {
+                    return await new Promise((resolve) => {
+                        releaseFirstSend = resolve
+                    })
+                }
+                return {
+                    msgId: '90002',
+                    msgSeq: 778,
+                    msgRandom: 0,
+                    msgTime: 1700003002,
+                    senderUin: 10000,
+                    senderUid: 'u_self',
+                    peerUin: Number(peer.peerUid),
+                    peerUid: peer.peerUid,
+                    chatType: peer.chatType,
+                    elements: [],
+                }
+            },
+        },
+        store: {
+            getMsgBySeq: () => undefined,
+        },
+        ntUserApi: {
+            getUidByUin: async (uin: number) => `u_${uin}`,
+        },
+        ntFriendApi: {
+            getFriends: async () => [],
+        },
+        ntGroupApi: {
+            getGroups: async () => [{ groupCode: 20001, groupName: 'DedupGroup', msgMask: 1 }],
+        },
+        ntMsgApi: {},
+        ntFileApi: {},
+        on: () => () => {},
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        loginForm: { storageType: 'sqlite' } as any,
+        dataDir: tmpDir,
+    })
+
+    try {
+        await adapter.start()
+
+        const acks: SendMessageAck[] = []
+        const firstPromise = adapter.sendMessage(
+            { content: 'hello dedup', roomId: -20001, at: [], clientMsgId: 'llbot-client-1' },
+            (ack) => acks.push(ack),
+        )
+        assert.equal(acks.length, 1)
+        assert.equal(acks[0].status, 'accepted')
+        assert.equal(acks[0].clientMsgId, 'llbot-client-1')
+        assert.equal(sendMessageDedup.getStatus('llbot-client-1').status, 'in_flight')
+
+        // Duplicate while in-flight should not invoke ctx.app.sendMessage again
+        const inFlightAcks: SendMessageAck[] = []
+        await adapter.sendMessage(
+            { content: 'hello dedup', roomId: -20001, at: [], clientMsgId: 'llbot-client-1' },
+            (ack) => inFlightAcks.push(ack),
+        )
+        assert.equal(inFlightAcks.length, 1)
+        assert.equal(inFlightAcks[0].status, 'in_flight')
+        assert.equal(sendCount, 1)
+
+        // Complete first send
+        releaseFirstSend?.({
+            msgId: '90001',
+            msgSeq: 777,
+            msgRandom: 0,
+            msgTime: 1700003001,
+            senderUin: 10000,
+            senderUid: 'u_self',
+            peerUin: 20001,
+            peerUid: '20001',
+            chatType: NT_CHAT_TYPE.Group,
+            elements: [],
+        })
+        await firstPromise
+
+        const expectedId = encodeGroupMessageId(20001, 10000, 777, 0)
+        const sentStatus = sendMessageDedup.getStatus('llbot-client-1')
+        assert.equal(sentStatus.status, 'sent')
+        assert.equal(sentStatus.messageId, expectedId)
+
+        // Duplicate after sent should return already_sent with canonical messageId
+        const alreadySentAcks: SendMessageAck[] = []
+        await adapter.sendMessage(
+            { content: 'hello dedup', roomId: -20001, at: [], clientMsgId: 'llbot-client-1' },
+            (ack) => alreadySentAcks.push(ack),
+        )
+        assert.equal(alreadySentAcks.length, 1)
+        assert.equal(alreadySentAcks[0].status, 'already_sent')
+        assert.equal(alreadySentAcks[0].messageId, expectedId)
+        assert.equal(sendCount, 1)
+
+        // Failed send should mark failed and allow retry
+        shouldFailNext = true
+        const failAcks: SendMessageAck[] = []
+        await adapter.sendMessage(
+            { content: 'will fail', roomId: -20001, at: [], clientMsgId: 'llbot-client-2' },
+            (ack) => failAcks.push(ack),
+        )
+        assert.equal(failAcks[0].status, 'accepted')
+        assert.equal(sendMessageDedup.getStatus('llbot-client-2').status, 'failed')
+        assert.equal(sendMessageDedup.getStatus('llbot-client-2').error, 'nt send boom')
+
+        shouldFailNext = false
+        const retryAcks: SendMessageAck[] = []
+        await adapter.sendMessage(
+            { content: 'retry ok', roomId: -20001, at: [], clientMsgId: 'llbot-client-2' },
+            (ack) => retryAcks.push(ack),
+        )
+        assert.equal(retryAcks[0].status, 'accepted')
+        assert.equal(sendMessageDedup.getStatus('llbot-client-2').status, 'sent')
+        assert.equal(sendMessageDedup.getStatus('llbot-client-2').messageId, encodeGroupMessageId(20001, 10000, 778, 0))
+    } finally {
+        sendMessageDedup.clear()
+        await adapter.stop().catch(() => {})
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
