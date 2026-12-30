@@ -20,24 +20,31 @@ interface PendingRequest {
     reject: (error: Error) => void
 }
 
+const getCurrentDir = (): string => {
+    if (typeof __dirname === 'string') return __dirname
+    return process.cwd()
+}
+
 const resolveDBWorker = (): { filename: string; eval?: boolean } => {
+    const baseDir = getCurrentDir()
     const override = process.env.ICALINGUA_DB_WORKER_PATH
     const candidates = [
         override,
-        path.join(__dirname, 'dbWorker.js'),
-        path.join(__dirname, 'build', 'dbWorker.js'),
-        path.join(__dirname, 'DBWorkerEntry.js'),
-        path.join(__dirname, 'build', 'DBWorkerEntry.js'),
+        path.join(baseDir, 'dbWorker.cjs'),
+        path.join(baseDir, 'dbWorker.js'),
+        path.join(baseDir, 'build', 'dbWorker.js'),
+        path.join(baseDir, 'DBWorkerEntry.js'),
+        path.join(baseDir, 'build', 'DBWorkerEntry.js'),
     ].filter(Boolean) as string[]
     for (const filename of candidates) {
         if (fs.existsSync(filename)) return { filename }
     }
 
-    const sourceEntry = path.join(__dirname, 'DBWorkerEntry.ts')
+    const sourceEntry = path.join(baseDir, 'DBWorkerEntry.ts')
     if (fs.existsSync(sourceEntry)) {
         return {
             filename: [
-                `process.env.TS_NODE_PROJECT = ${JSON.stringify(path.join(__dirname, 'tsconfig.json'))}`,
+                `process.env.TS_NODE_PROJECT = ${JSON.stringify(path.join(baseDir, 'tsconfig.json'))}`,
                 "require('ts-node/register/transpile-only')",
                 `require(${JSON.stringify(sourceEntry)})`,
             ].join('; '),

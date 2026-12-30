@@ -9,21 +9,22 @@ const DEFAULT_BRIDGE_NAME = 'Hikaria-Bifrost'
 let bridgeName = DEFAULT_BRIDGE_NAME
 let bridgeVersion = pkgVersion
 
-export const getBridgeName = () => bridgeName
+export const getBridgeName = (): string => bridgeName
+export const getBridgeVersion = (): string => bridgeVersion
 
-export const getBridgeVersion = () => bridgeVersion
-
-export const setBridgeIdentity = (name: string, version?: string) => {
-    const normalizedName = name.trim()
-    if (normalizedName) {
-        bridgeName = normalizedName
-    }
-    const normalizedVersion = version?.trim()
-    if (normalizedVersion) {
-        bridgeVersion = normalizedVersion
+export const setBridgeIdentity = (name: string, version?: string): void => {
+    const trimmedName = name.trim()
+    if (trimmedName) bridgeName = trimmedName
+    if (version !== undefined) {
+        const trimmedVersion = version.trim()
+        if (trimmedVersion) bridgeVersion = trimmedVersion
     }
 }
 
+export const resetBridgeIdentity = (): void => {
+    bridgeName = DEFAULT_BRIDGE_NAME
+    bridgeVersion = pkgVersion
+}
 export default () => {
     const used = process.memoryUsage()
     const load = os.loadavg()

@@ -1,4 +1,4 @@
-import express from 'express'
+import express, { Express } from 'express'
 import sendImgTokenManager from '../utils/sendImgTokenManager'
 import { getStickerSyncManager } from '../utils/stickerSyncManager'
 import { getScheduledMessageManager } from '../utils/scheduledMessageManager'
@@ -9,7 +9,26 @@ import { json } from 'body-parser'
 import fs from 'fs'
 import path from 'path'
 
-export const app = express()
+export interface ExpressAppOptions {
+    staticDir?: string
+    recordsDir?: string
+}
+
+const resolveDefaultStaticDir = (): string => {
+    const baseDir = typeof __dirname === 'string' ? __dirname : process.cwd()
+    const runtimeRoots = [path.resolve(baseDir, '..'), path.resolve(baseDir), require.main?.path, process.cwd()].filter(
+        Boolean,
+    ) as string[]
+    const runtimeRoot =
+        runtimeRoots.find((root) => fs.existsSync(path.join(root, 'static', 'file-manager'))) ||
+        runtimeRoots[0] ||
+        process.cwd()
+    return path.join(runtimeRoot, 'static', 'file-manager')
+}
+
+const resolveDefaultRecordsDir = (): string =>
+    path.join(require.main ? require.main.path : process.cwd(), 'data', 'records')
+
 const parser = json({
     limit: '100mb',
 })
@@ -35,11 +54,25 @@ const requireStickerSyncToken = (req, res, next) => {
     next()
 }
 
-export const initExpress = (adapter: typeof oicqAdapter) => {
+const mountBaseRoutes = (targetApp: Express, options?: ExpressAppOptions) => {
+    const staticDir = options?.staticDir || resolveDefaultStaticDir()
+    const recordsDir = options?.recordsDir || resolveDefaultRecordsDir()
+    targetApp.use('/file-manager', express.static(staticDir))
+    targetApp.use('/records', express.static(recordsDir))
+    targetApp.get('/ping', (_req, res) => {
+        res.json({
+            code: '200',
+            status: 'success',
+            data: 'pong',
+        })
+    })
+}
+
+const mountAdapterRoutes = (targetApp: Express, adapter: typeof oicqAdapter) => {
     const stickerSync = getStickerSyncManager(config.stickerSyncDir)
     const scheduledMessages = getScheduledMessageManager(config.scheduledMessagesFile, config.scheduledMediaDir)
 
-    app.post('/api/:token/sendMessage', requireSendToken, parser, (req, res) => {
+    targetApp.post('/api/:token/sendMessage', requireSendToken, parser, (req, res) => {
         let responded = false
         const replyAck = (ack: SendMessageAck) => {
             if (responded || res.headersSent) return
@@ -64,7 +97,7 @@ export const initExpress = (adapter: typeof oicqAdapter) => {
         }
     })
 
-    app.post('/api/:token/scheduledMessages', requireSendToken, parser, async (req, res) => {
+    targetApp.post('/api/:token/scheduledMessages', requireSendToken, parser, async (req, res) => {
         try {
             if (!req.body || typeof req.body !== 'object') {
                 return res.status(400).json({ ok: false, error: '定时消息参数无效' })
@@ -79,7 +112,7 @@ export const initExpress = (adapter: typeof oicqAdapter) => {
         }
     })
 
-    app.get('/api/sticker-sync/file', requireStickerSyncToken, async (req, res) => {
+    targetApp.get('/api/sticker-sync/file', requireStickerSyncToken, async (req, res) => {
         const relPath = typeof req.query.path === 'string' ? req.query.path : ''
         try {
             const { bytes, meta } = await stickerSync.readFile(relPath)
@@ -94,7 +127,7 @@ export const initExpress = (adapter: typeof oicqAdapter) => {
         }
     })
 
-    app.put('/api/sticker-sync/file', requireStickerSyncToken, stickerRawParser, async (req: any, res) => {
+    targetApp.put('/api/sticker-sync/file', requireStickerSyncToken, stickerRawParser, async (req: any, res) => {
         const relPath = typeof req.query.path === 'string' ? req.query.path : ''
         const rawMtime = typeof req.query.mtime === 'string' ? Number(req.query.mtime) : undefined
         const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)
@@ -107,20 +140,23 @@ export const initExpress = (adapter: typeof oicqAdapter) => {
     })
 }
 
-const runtimeRoots = [path.resolve(__dirname, '..'), path.resolve(__dirname), require.main?.path, process.cwd()].filter(
-    Boolean,
-) as string[]
-const runtimeRoot =
-    runtimeRoots.find((root) => fs.existsSync(path.join(root, 'static', 'file-manager'))) ||
-    runtimeRoots[0] ||
-    process.cwd()
+/**
+ * 为单次 Bridge 运行实例创建独立的 Express 应用，避免热重载时重复注册路由
+ */
+export const createExpressApp = (adapter: typeof oicqAdapter, options?: ExpressAppOptions): Express => {
+    const targetApp = express()
+    mountAdapterRoutes(targetApp, adapter)
+    mountBaseRoutes(targetApp, options)
+    return targetApp
+}
 
-app.use('/file-manager', express.static(path.join(runtimeRoot, 'static', 'file-manager')))
-app.use('/records', express.static(path.join(require.main ? require.main.path : process.cwd(), 'data', 'records')))
-app.get('/ping', (req, res) => {
-    res.json({
-        code: '200',
-        status: 'success',
-        data: 'pong',
-    })
-})
+// 保留独立模式的默认导出兼容
+export const app = express()
+mountBaseRoutes(app)
+
+export const initExpress = (adapter: typeof oicqAdapter, options?: ExpressAppOptions) => {
+    mountAdapterRoutes(app, adapter)
+    if (options) {
+        mountBaseRoutes(app, options)
+    }
+}

@@ -187,17 +187,11 @@ const sanitizeReplyMessage = (raw: unknown): ScheduledReplyMessage | null => {
     if (!raw || typeof raw !== 'object') return null
     const obj = raw as Record<string, unknown>
     const rawId =
-        typeof obj._id === 'string'
-            ? obj._id.trim()
-            : typeof obj.messageId === 'string'
-              ? obj.messageId.trim()
-              : ''
+        typeof obj._id === 'string' ? obj._id.trim() : typeof obj.messageId === 'string' ? obj.messageId.trim() : ''
     if (!rawId) return null
     const _id = rawId.slice(0, MAX_REPLY_ID_LENGTH)
     const content =
-        typeof obj.content === 'string' && obj.content.length > 0
-            ? obj.content.slice(0, MAX_REPLY_CONTENT_LENGTH)
-            : ''
+        typeof obj.content === 'string' && obj.content.length > 0 ? obj.content.slice(0, MAX_REPLY_CONTENT_LENGTH) : ''
     const senderNum =
         typeof obj.senderId === 'number'
             ? obj.senderId
@@ -206,9 +200,7 @@ const sanitizeReplyMessage = (raw: unknown): ScheduledReplyMessage | null => {
               : 0
     const senderId = Number.isSafeInteger(senderNum) && senderNum > 0 ? senderNum : undefined
     const username =
-        typeof obj.username === 'string' && obj.username.length > 0
-            ? obj.username.slice(0, MAX_USERNAME_LENGTH)
-            : ''
+        typeof obj.username === 'string' && obj.username.length > 0 ? obj.username.slice(0, MAX_USERNAME_LENGTH) : ''
     return {
         _id,
         ...(content ? { content } : {}),
@@ -479,7 +471,8 @@ export class ScheduledMessageManager {
         const at = sanitizeAtList(obj.at, content)
         const replyMessage = sanitizeReplyMessage(obj.replyMessage)
         const sticker = obj.sticker === true ? true : undefined
-        const messageType = typeof obj.messageType === 'string' && obj.messageType.trim() ? obj.messageType.trim() : undefined
+        const messageType =
+            typeof obj.messageType === 'string' && obj.messageType.trim() ? obj.messageType.trim() : undefined
         const imageSummary =
             typeof obj.imageSummary === 'string' && obj.imageSummary.trim()
                 ? obj.imageSummary.trim().slice(0, MAX_SUMMARY_LENGTH)
@@ -500,7 +493,9 @@ export class ScheduledMessageManager {
                     ...(url ? { url } : {}),
                     ...(typeof mo.type === 'string' && mo.type.trim() ? { type: mo.type.trim() } : {}),
                     ...(fid ? { fid } : {}),
-                    ...(typeof mo.order === 'number' && Number.isFinite(mo.order) ? { order: Math.floor(mo.order) } : {}),
+                    ...(typeof mo.order === 'number' && Number.isFinite(mo.order)
+                        ? { order: Math.floor(mo.order) }
+                        : {}),
                     ...(typeof mo.summary === 'string' && mo.summary.trim()
                         ? { summary: mo.summary.trim().slice(0, MAX_SUMMARY_LENGTH) }
                         : {}),
@@ -518,7 +513,8 @@ export class ScheduledMessageManager {
             const storageFile = sanitizeStorageFileName(fo.storageFile)
             const hash = typeof fo.hash === 'string' && isValidUploadHash(fo.hash) ? fo.hash : ''
             const type = typeof fo.type === 'string' ? fo.type.trim() : ''
-            const size = typeof fo.size === 'number' && Number.isFinite(fo.size) && fo.size >= 0 ? Math.floor(fo.size) : 0
+            const size =
+                typeof fo.size === 'number' && Number.isFinite(fo.size) && fo.size >= 0 ? Math.floor(fo.size) : 0
             if (storageFile && hash) {
                 file = {
                     hash,
@@ -727,7 +723,12 @@ export class ScheduledMessageManager {
                 }
 
                 const rawFile = input?.file
-                if (rawFile && typeof rawFile === 'object' && isValidUploadHash(rawFile.path) && persistedMedia.length === 0) {
+                if (
+                    rawFile &&
+                    typeof rawFile === 'object' &&
+                    isValidUploadHash(rawFile.path) &&
+                    persistedMedia.length === 0
+                ) {
                     const acquired = acquireUploadedFile(rawFile.path)
                     if (!acquired) {
                         throw new Error('找不到已上传的文件，请重新上传后再定时发送')
@@ -741,7 +742,10 @@ export class ScheduledMessageManager {
                         persistedFile = {
                             hash: rawFile.path,
                             storageFile,
-                            type: typeof rawFile.type === 'string' && rawFile.type.trim() ? rawFile.type.trim() : 'application/octet-stream',
+                            type:
+                                typeof rawFile.type === 'string' && rawFile.type.trim()
+                                    ? rawFile.type.trim()
+                                    : 'application/octet-stream',
                             size: acquired.size,
                             name:
                                 (typeof rawFile.name === 'string' && rawFile.name.trim()) ||
@@ -751,7 +755,9 @@ export class ScheduledMessageManager {
                             ...(typeof rawFile.width === 'number' && Number.isFinite(rawFile.width) && rawFile.width > 0
                                 ? { width: Math.floor(rawFile.width) }
                                 : {}),
-                            ...(typeof rawFile.height === 'number' && Number.isFinite(rawFile.height) && rawFile.height > 0
+                            ...(typeof rawFile.height === 'number' &&
+                            Number.isFinite(rawFile.height) &&
+                            rawFile.height > 0
                                 ? { height: Math.floor(rawFile.height) }
                                 : {}),
                             ...(typeof rawFile.duration === 'number' &&
@@ -967,11 +973,7 @@ export class ScheduledMessageManager {
         let fileParam: SendMessageParams['file'] | undefined
         if (record.file) {
             const fullPath = path.join(this.mediaDir, record.file.storageFile)
-            const imported = importCompletedUploadFile(
-                record.file.name || 'file',
-                record.file.hash,
-                fullPath,
-            )
+            const imported = importCompletedUploadFile(record.file.name || 'file', record.file.hash, fullPath)
             if (!imported) {
                 throw new Error('定时发送附件文件已丢失或损坏')
             }
@@ -1165,4 +1167,11 @@ export const getScheduledMessageManager = (
         defaultInstance.configurePaths(configuredFile, configuredMediaDir)
     }
     return defaultInstance
+}
+
+export const resetScheduledMessageManager = (): void => {
+    if (defaultInstance) {
+        defaultInstance.stop()
+    }
+    defaultInstance = null
 }

@@ -1,0 +1,91 @@
+{
+  "name": "@clansty/lucky-lillia-plugin-hikaria-bifrost",
+  "version": "2.26.10",
+  "type": "module",
+  "description": "Hikaria-Bifrost / Icalingua++ Bridge adapter plugin for LuckyLilliaBot",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/**/*.js",
+    "lib/**/*.cjs",
+    "lib/static",
+    "README.md"
+  ],
+  "author": "clansty",
+  "license": "AGPL-3.0",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "keywords": [
+    "luckylillia-plugin",
+    "hikaria",
+    "hikaria-bifrost",
+    "icalingua"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "@luckylillia-dev/plugin-nt-protocol": "^1.0.0",
+    "@luckylillia-dev/plugin-sdk": "^1.0.1",
+    "cordis": "4.0.0-rc.11",
+    "cosmokit": "^1.8.1",
+    "react": "^19.0.0",
+    "schemastery": "^3.18.0"
+  },
+  "peerDependenciesMeta": {
+    "@luckylillia-dev/plugin-nt-protocol": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
+  },
+  "llbot": {
+    "category": "adapter",
+    "title": "Hikaria-Bifrost",
+    "description": "将 Hikaria-Bifrost / Icalingua++ Bridge 内嵌为 LLBot 插件，直连 NTQQ 协议提供兼容 Milky 的消息 ID 与完整客户端能力（零原生依赖，支持 node:sqlite FTS5 与 PostgreSQL）。",
+    "dependencies": {
+      "@luckylillia-dev/plugin-nt-protocol": "^1.0.0"
+    },
+    "service": {
+      "implements": [
+        "hikaria-bifrost"
+      ],
+      "required": [
+        "qqProtocol",
+        "app",
+        "store",
+        "ntUserApi",
+        "ntFriendApi",
+        "ntGroupApi",
+        "ntMsgApi",
+        "ntFileApi",
+        "ntSystemApi",
+        "ntWebApi"
+      ],
+      "optional": [
+        "ffmpeg"
+      ],
+      "labels": {
+        "hikaria-bifrost": "Hikaria-Bifrost Bridge",
+        "qqProtocol": "NTQQ 协议",
+        "app": "NTQQ 账号登录",
+        "store": "NTQQ 消息缓存",
+        "ntUserApi": "NTQQ 用户接口",
+        "ntFriendApi": "NTQQ 好友接口",
+        "ntGroupApi": "NTQQ 群接口",
+        "ntMsgApi": "NTQQ 消息接口",
+        "ntFileApi": "NTQQ 文件接口",
+        "ntSystemApi": "NTQQ 系统接口",
+        "ntWebApi": "NTQQ Web 接口",
+        "ffmpeg": "FFmpeg 媒体服务（可选）"
+      }
+    },
+    "webui": "./lib/client/index.js"
+  }
+}

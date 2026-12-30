@@ -982,3 +982,10 @@ export function initVoiceSidecarClient(
 export function getVoiceSidecarClient(): VoiceSidecarClient | null {
     return singleton
 }
+
+export function stopVoiceSidecarClient(): void {
+    if (singleton) {
+        singleton.stop()
+        singleton = null
+    }
+}

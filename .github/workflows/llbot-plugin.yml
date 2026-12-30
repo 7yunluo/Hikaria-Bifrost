@@ -1,0 +1,128 @@
+name: LLBot Plugin
+
+on:
+  push:
+    paths:
+      - "llbot-plugin/**"
+      - "icalingua-bridge-oicq/**"
+      - "packages/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/llbot-plugin.yml"
+  pull_request:
+    paths:
+      - "llbot-plugin/**"
+      - "icalingua-bridge-oicq/**"
+      - "packages/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/llbot-plugin.yml"
+  workflow_dispatch:
+
+jobs:
+  build-llbot-plugin:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js environment
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enable corepack
+        run: corepack enable
+
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: echo "STORE_PATH=$(pnpm store path)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
+          key: ${{ runner.os }}-llbot-pnpm-store-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-llbot-pnpm-store-
+
+      - name: Install bridge dependencies
+        run: pnpm install --frozen-lockfile --filter icalingua-bridge-oicq...
+
+      - name: Typecheck LLBot plugin and adapter files
+        shell: bash
+        run: |
+          node -e '
+          const { spawnSync } = require("node:child_process");
+          const targets = [
+            {
+              cwd: "icalingua-bridge-oicq",
+              include: [
+                "adapters/llbotNtAdapter.ts",
+                "utils/ntSegmentConverter.ts",
+                "utils/llbotFlashTransfer.ts",
+                "utils/oidbPbMini.ts",
+                "tests/llbotNtAdapter.test.ts",
+                "tests/llbotFlashTransfer.test.ts",
+                "tests/oidbPbMini.test.ts",
+              ],
+            },
+          ];
+          const errRe = /^(.+?)\(\d+,\d+\): error (TS\d+):/;
+          let failed = false;
+          for (const t of targets) {
+            const res = spawnSync("npx", ["tsc", "--noEmit"], { cwd: t.cwd, encoding: "utf8" });
+            const lines = `${res.stdout || ""}\n${res.stderr || ""}`.split(/\r?\n/);
+            const hits = [];
+            for (const line of lines) {
+              const m = line.match(errRe);
+              if (!m || m[2] === "TS6305") continue;
+              if (t.include.some((p) => m[1] === p || m[1].startsWith(p))) {
+                hits.push(line);
+              }
+            }
+            if (hits.length) {
+              failed = true;
+              console.error(`[typecheck:${t.cwd}] Found ${hits.length} error(s):\n${hits.join("\n")}`);
+            } else {
+              console.log(`[typecheck:${t.cwd}] OK (0 errors in LLBot plugin files)`);
+            }
+          }
+          if (failed) process.exit(1);
+          '
+
+      - name: Run llbotNtAdapter, llbotFlashTransfer and oidbPbMini tests
+        working-directory: icalingua-bridge-oicq
+        env:
+          ICALINGUA_SQLITE_DRIVER: node:sqlite
+          TS_NODE_TRANSPILE_ONLY: "1"
+        run: node -r ts-node/register --test tests/llbotNtAdapter.test.ts tests/llbotFlashTransfer.test.ts tests/oidbPbMini.test.ts
+
+      - name: Run node:sqlite storage tests
+        working-directory: packages/storageProviders
+        env:
+          ICALINGUA_SQLITE_DRIVER: node:sqlite
+          TS_NODE_TRANSPILE_ONLY: "1"
+        run: node -r ts-node/register --test SQLiteMessageSearchIndex.test.ts SQLStorageProvider.test.ts SQLStorageProviderWorker.test.ts
+
+      - name: Build and pack llbot plugin
+        run: |
+          mkdir -p dist-llbot-plugin
+          cd llbot-plugin
+          npm pack --pack-destination ../dist-llbot-plugin
+
+      - name: Verify tarball excludes sourcemaps
+        run: |
+          if tar -tzf dist-llbot-plugin/*.tgz | grep -q '\.map$'; then
+            echo "Unexpected sourcemap files found in plugin tarball"
+            exit 1
+          fi
+          ls -lh dist-llbot-plugin/*.tgz
+
+      - name: Upload plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llbot-plugin
+          path: dist-llbot-plugin/*.tgz
+          if-no-files-found: error

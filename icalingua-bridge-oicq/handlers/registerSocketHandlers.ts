@@ -850,7 +850,13 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
                 if (result.ok && request.action === 'capabilities')
                     result.data = {
                         ...result.data,
-                        client_upload_version: typeof FlashTransfer?.upload === 'function' ? 2 : 0,
+                        // 优先保留适配器主动声明的版本号，避免无 oicq 实现的插件模式被覆盖为 0
+                        client_upload_version:
+                            typeof result.data?.client_upload_version === 'number'
+                                ? result.data.client_upload_version
+                                : typeof FlashTransfer?.upload === 'function'
+                                  ? 2
+                                  : 0,
                     }
                 if (result.ok && request.action === 'add_files') {
                     state.registered = true

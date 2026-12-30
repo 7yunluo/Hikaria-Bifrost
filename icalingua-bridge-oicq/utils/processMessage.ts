@@ -13,7 +13,7 @@ import sleep from './sleep'
 import { encodeIcalinguaAt } from './icalinguaAt'
 import { isPlaceholderAtText, resolveAtDisplayText } from './mentionDisplay'
 import { decodeNTVideoMsgInfoMeta } from './ntVideoUpload'
-import { normalizeImageSummary } from './oicqProtocolPatches'
+import { normalizeNtImageSummary as normalizeImageSummary } from './ntSegmentConverter'
 
 export { isPlaceholderAtText, resolveAtDisplayText }
 
@@ -40,7 +40,7 @@ const getErrorMessage = (error: unknown) => (error instanceof Error ? error.mess
 
 let silkDecodeCompleter: SilkDecodeCompleter | null = null
 
-export const registerSilkDecodeCompleter = (completer: SilkDecodeCompleter) => {
+export const registerSilkDecodeCompleter = (completer: SilkDecodeCompleter | null) => {
     silkDecodeCompleter = completer
 }
 
@@ -69,9 +69,27 @@ const shiftMediaOrders = (message: Message, removedLength: number) => {
     }
 }
 
+const waitForExistingMessage = async (
+    completer: SilkDecodeCompleter,
+    roomId: number,
+    messageId: string,
+): Promise<Message | null> => {
+    if (!completer.getMessage) {
+        await sleep(50)
+        return null
+    }
+    const deadline = Date.now() + 3000
+    while (Date.now() < deadline) {
+        const existing = await completer.getMessage(roomId, messageId)
+        if (existing) return existing
+        await sleep(20)
+    }
+    return null
+}
+
 /**
  * 后台解码 silk，不阻塞消息入库。
- * 等消息写入 DB 后再 replace + renew，避免与 addMessage 竞态。
+ * 等消息写入 DB 后基于最新记录 replace + renew，避免覆盖并发写入的语音转写文本。
  */
 const scheduleAsyncSilkDecode = (
     roomId: number,
@@ -82,6 +100,7 @@ const scheduleAsyncSilkDecode = (
 ) => {
     const messageId = message._id
     if (messageId === undefined || messageId === null || messageId === '') return
+    const messageIdStr = String(messageId)
 
     const decodeAudio = () => (Buffer.isBuffer(source) ? silkDecodeBuffer(source) : silkDecode(source))
     const errSuffix = Buffer.isBuffer(source) ? '' : '\n' + source
@@ -105,41 +124,60 @@ const scheduleAsyncSilkDecode = (
         try {
             const fileName = await decodeAudio()
             const file = buildAudioFile(fileName, fid)
+            const existing = await waitForExistingMessage(completer, roomId, messageIdStr)
+            const base = existing || message
+            const nextFiles = Array.isArray(base.files) ? [...base.files] : []
+            const target: Message = { ...base, file, files: nextFiles }
 
-            if (completer.getMessage) {
-                const deadline = Date.now() + 3000
-                while (Date.now() < deadline) {
-                    const existing = await completer.getMessage(roomId, String(messageId))
-                    if (existing) break
-                    await sleep(20)
-                }
+            const replaceIdx =
+                fileIndex >= 0 &&
+                fileIndex < nextFiles.length &&
+                (nextFiles[fileIndex]?.url === AUDIO_DECODING_FILE || (fid && nextFiles[fileIndex]?.fid === fid))
+                    ? fileIndex
+                    : nextFiles.findIndex((item) => item?.url === AUDIO_DECODING_FILE)
+            if (replaceIdx >= 0) {
+                nextFiles[replaceIdx] = file
+            } else if (fileIndex >= 0 && fileIndex < nextFiles.length) {
+                nextFiles[fileIndex] = file
             } else {
-                await sleep(50)
+                nextFiles.push(file)
             }
+
+            const prevContent = target.content || ''
+            const nextContent = prevContent.includes(AUDIO_DECODING_PLACEHOLDER)
+                ? clearDecodingPlaceholderContent(prevContent)
+                : prevContent
+            const contentChanged = nextContent !== prevContent
+            target.content = nextContent
 
             message.file = file
-            if (fileIndex >= 0 && fileIndex < message.files.length) {
-                message.files[fileIndex] = file
-            } else {
-                message.files.push(file)
-            }
-            message.content = clearDecodingPlaceholderContent(message.content)
+            message.files = nextFiles
+            message.content = target.content
 
-            await completer.replaceMessage(roomId, messageId, message)
-            completer.renewMessage(roomId, String(messageId), {
+            await completer.replaceMessage(roomId, messageId, target)
+            // 仅在确实清理了占位符时才下发 content，避免乱序覆盖已推送的语音识别结果
+            completer.renewMessage(roomId, messageIdStr, {
                 file,
-                files: message.files,
-                content: message.content,
+                files: target.files,
+                ...(contentChanged ? { content: nextContent } : {}),
             })
         } catch (e) {
             console.error(e)
-            message.content = '[语音转换失败]' + getErrorMessage(e) + errSuffix
+            const errText = '[语音转换失败]' + getErrorMessage(e) + errSuffix
             try {
-                await completer.replaceMessage(roomId, messageId, message)
-                completer.renewMessage(roomId, String(messageId), {
-                    content: message.content,
-                    file: message.file,
-                    files: message.files,
+                const existing = await waitForExistingMessage(completer, roomId, messageIdStr)
+                const base = existing || message
+                const nextFiles = Array.isArray(base.files) ? [...base.files] : []
+                const target: Message = { ...base, files: nextFiles }
+                const prevContent = clearDecodingPlaceholderContent(target.content || '')
+                target.content = prevContent && !prevContent.includes(errText) ? `${errText}\n${prevContent}` : errText
+                message.content = target.content
+
+                await completer.replaceMessage(roomId, messageId, target)
+                completer.renewMessage(roomId, messageIdStr, {
+                    content: target.content,
+                    file: target.file,
+                    files: target.files,
                 })
             } catch (err) {
                 console.error(err)
@@ -219,7 +257,7 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                             lastMessage.content += '[Image]'
                         }
                         url = m.data.url || ''
-                        if (typeof m.data.file !== 'string' && !url) {
+                        if (m.data.file && typeof m.data.file !== 'string' && !url) {
                             const md5 = require('crypto').createHash('md5').update(m.data.file).digest('hex')
                             url = getImageUrlByMd5(md5)
                         }
@@ -354,7 +392,9 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                                     content: '',
                                     files: [],
                                 }
-                                if (milkyReply.segments && milkyReply.segments.length > 0) {
+                                if (Array.isArray(milkyReply.oicqSegments) && milkyReply.oicqSegments.length > 0) {
+                                    await processMessage(milkyReply.oicqSegments, replyMsg, {}, roomId)
+                                } else if (milkyReply.segments && milkyReply.segments.length > 0) {
                                     const { milkySegmentsToOicq } = require('./milkySegmentConverter')
                                     await processMessage(milkySegmentsToOicq(milkyReply.segments), replyMsg, {}, roomId)
                                 }

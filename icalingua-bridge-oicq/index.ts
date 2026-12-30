@@ -1,11 +1,13 @@
 import './utils/oicqProtocolPatches'
 import oicqAdapter from './adapters/oicqAdapter'
-import { config, userConfig } from './providers/configManager'
+import { config, loadStandaloneConfig, userConfig } from './providers/configManager'
 import { init as initSocketIo } from './providers/socketIoProvider'
 import onebotAdapter from './adapters/onebotAdapter'
 import milkyAdapter from './adapters/milkyAdapter'
 import { cleanupOnStartup, configureUploadCache, setTempDir } from './utils/uploadFileManager'
 import { getScheduledMessageManager } from './utils/scheduledMessageManager'
+
+loadStandaloneConfig()
 
 process.on('unhandledRejection', (error) => {
     console.error('UnhandledException: ', error)

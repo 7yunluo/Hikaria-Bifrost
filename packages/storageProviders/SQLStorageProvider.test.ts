@@ -9,6 +9,7 @@ import { MessagePagination } from '@icalingua/types/MessagePage'
 import SQLStorageProvider, { MessageSearchIndexFactory } from './SQLStorageProvider'
 import { SQLiteSearchMessage, SQLiteMessageSearchTimesOptions } from './SQLiteMessageSearchIndex'
 import { createRecentPrivateMessageDeduplicator, getPrivateMessageDedupInfo } from './MessageId'
+import { normalizeNodeSQLiteBinding, openSyncSQLite } from './SQLiteCompat'
 
 test('search cursors preserve equal-time matches and skip newly inserted results above the cursor', async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'icalingua-sql-search-cursor-'))
@@ -1014,5 +1015,35 @@ test('getMessage resolves equivalent group reply IDs even when time/random/sende
     } finally {
         await provider.close()
         fs.rmSync(directory, { recursive: true, force: true })
+    }
+})
+
+test('normalizeNodeSQLiteBinding and openSyncSQLite handle undefined, boolean, and Date bindings', () => {
+    const now = new Date('2026-12-29T00:00:00.000Z')
+    assert.equal(normalizeNodeSQLiteBinding(undefined), null)
+    assert.equal(normalizeNodeSQLiteBinding(true), 1)
+    assert.equal(normalizeNodeSQLiteBinding(false), 0)
+    assert.equal(normalizeNodeSQLiteBinding(now), now.valueOf())
+    assert.equal(normalizeNodeSQLiteBinding('text'), 'text')
+    assert.equal(normalizeNodeSQLiteBinding(42), 42)
+
+    const db = openSyncSQLite(':memory:')
+    try {
+        db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, nullable_col TEXT, flag_col INTEGER, ts_col INTEGER)')
+        db.prepare('INSERT INTO t (id, nullable_col, flag_col, ts_col) VALUES (?, ?, ?, ?)').run(
+            1,
+            undefined,
+            true,
+            now,
+        )
+        const row = db.prepare('SELECT id, nullable_col, flag_col, ts_col FROM t WHERE id = ?').get([1])
+        assert.deepEqual(row, {
+            id: 1,
+            nullable_col: null,
+            flag_col: 1,
+            ts_col: now.valueOf(),
+        })
+    } finally {
+        db.close()
     }
 })

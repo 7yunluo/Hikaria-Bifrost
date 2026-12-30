@@ -13,10 +13,19 @@ const getSilkEncodeChildPath = (): string => {
     return path.join(__dirname, '../static/silkEncodeChild.js')
 }
 
+let externalEncoder: ((audioBuf: Buffer) => Promise<Buffer>) | null = null
+
+export const setSilkExternalEncoder = (encoder: ((audioBuf: Buffer) => Promise<Buffer>) | null): void => {
+    externalEncoder = encoder
+}
+
 export const encodeAudioBufferToSilk = async (audioBuf: Buffer): Promise<Buffer> => {
     const head = audioBuf.subarray(0, 10).toString('latin1')
     if (head.startsWith('#!SILK_V3') || head.startsWith('\x02#!SILK_V3') || head.startsWith('#!AMR')) {
         return audioBuf
+    }
+    if (externalEncoder) {
+        return externalEncoder(audioBuf)
     }
 
     const tempDir = path.join(os.tmpdir(), 'icalingua-bridge-silk')
