@@ -93,13 +93,58 @@ test('AiConfigManager persists BYOK profiles and resolves scene slots with fallb
             },
         })
         assert.equal(saved.profiles.length, 2)
+        assert.equal(saved.providers.length, 2)
         assert.equal(saved.profiles[0].config.baseUrl, 'https://api.example.com/v1')
+        assert.equal(saved.profiles[0].providerId, saved.providers[0].id)
         assert.equal(mgr.resolveProfile('summary')?.id, 'fast')
         assert.equal(mgr.resolveProfile('briefing')?.id, 'main')
 
+        // 相同提供商（v2 平铺）自动归并，并且修改提供商凭据会同步到旗下所有模型
+        const grouped = mgr.saveConfig({
+            version: 2,
+            profiles: [
+                {
+                    id: 'd1',
+                    name: 'deepseek-chat',
+                    apiFormat: 'openai_compatible',
+                    baseUrl: 'https://api.deepseek.com/v1/',
+                    apiKey: 'sk-ds-1',
+                    model: 'deepseek-chat',
+                },
+                {
+                    id: 'd2',
+                    name: 'deepseek-reasoner',
+                    apiFormat: 'openai_compatible',
+                    baseUrl: 'https://api.deepseek.com/v1',
+                    apiKey: 'sk-ds-1',
+                    model: 'deepseek-reasoner',
+                },
+            ],
+            slots: { chatProfileId: 'd1', summaryProfileId: 'd2' },
+        })
+        assert.equal(grouped.providers.length, 1)
+        assert.equal(grouped.providers[0].name, 'DeepSeek')
+        assert.equal(grouped.profiles[0].providerId, grouped.providers[0].id)
+        assert.equal(grouped.profiles[1].providerId, grouped.providers[0].id)
+
+        const rotated = mgr.saveConfig({
+            version: 3,
+            providers: [{ ...grouped.providers[0], apiKey: 'sk-ds-rotated' }],
+            profiles: grouped.profiles.map((p) => ({
+                id: p.id,
+                name: p.name,
+                providerId: p.providerId,
+                model: p.model,
+            })),
+            slots: grouped.slots,
+        })
+        assert.equal(rotated.profiles[0].config.apiKey, 'sk-ds-rotated')
+        assert.equal(rotated.profiles[1].config.apiKey, 'sk-ds-rotated')
+
         const reloaded = new AiConfigManager(file)
         assert.equal(reloaded.isConfigured(), true)
-        assert.equal(reloaded.resolveProfile('chat')?.config.apiKey, 'sk-test-123')
+        assert.equal(reloaded.resolveProfile('chat')?.config.apiKey, 'sk-ds-rotated')
+        assert.equal(reloaded.resolveProfile('summary')?.config.apiKey, 'sk-ds-rotated')
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }

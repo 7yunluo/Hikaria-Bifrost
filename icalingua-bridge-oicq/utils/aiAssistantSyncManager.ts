@@ -657,10 +657,19 @@ export class AiAssistantSyncManager {
         const incoming = sanitizeMessage(raw, nowMs)
         const list = this.store.messagesByAssistant[incoming.assistantId] || []
         const existingIdx = list.findIndex((m) => m.id === incoming.id)
+        let appliedMessage = incoming
         if (existingIdx >= 0) {
             const existing = list[existingIdx]
-            if (incoming.updatedAt >= existing.updatedAt) {
+            if (!sourceSocketId) {
+                appliedMessage = {
+                    ...incoming,
+                    updatedAt: Math.max(incoming.updatedAt, nowMs, existing.updatedAt + 1),
+                }
+                list[existingIdx] = appliedMessage
+            } else if (incoming.updatedAt >= existing.updatedAt) {
                 list[existingIdx] = incoming
+            } else {
+                appliedMessage = existing
             }
         } else {
             list.push(incoming)
@@ -675,8 +684,8 @@ export class AiAssistantSyncManager {
         const event: AiAssistantSyncUpdateEvent = {
             revision: this.store.revision,
             type: 'message',
-            assistantId: incoming.assistantId,
-            message: { ...incoming },
+            assistantId: appliedMessage.assistantId,
+            message: { ...appliedMessage },
         }
         this.broadcastHandler?.(event, sourceSocketId)
         return { ok: true, revision: this.store.revision, message: event.message }

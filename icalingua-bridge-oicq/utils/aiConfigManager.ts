@@ -4,6 +4,14 @@ import crypto from 'crypto'
 
 export type SyncedAiApiFormat = 'openai_compatible' | 'anthropic' | 'gemini'
 
+export type SyncedAiProviderConfig = {
+    id: string
+    name: string
+    apiFormat: SyncedAiApiFormat
+    baseUrl: string
+    apiKey: string
+}
+
 export type SyncedAiModelConfig = {
     apiFormat: SyncedAiApiFormat
     baseUrl: string
@@ -14,6 +22,8 @@ export type SyncedAiModelConfig = {
 export type SyncedAiModelProfile = {
     id: string
     name: string
+    providerId: string
+    model: string
     config: SyncedAiModelConfig
 }
 
@@ -28,6 +38,7 @@ export type SyncedAiModelSlot = 'chat' | 'summary' | 'search' | 'briefing'
 
 export type SyncedAiConfig = {
     version: number
+    providers: SyncedAiProviderConfig[]
     profiles: SyncedAiModelProfile[]
     slots: SyncedAiModelSlots
     updatedAt: number
@@ -35,9 +46,11 @@ export type SyncedAiConfig = {
 
 export type AiConfigBroadcastFn = (config: SyncedAiConfig, sourceSocketId?: string) => void
 
+export const DEFAULT_AI_PROVIDER_ID = 'default_provider'
 export const DEFAULT_AI_MODEL_PROFILE_ID = 'default'
-const AI_CONFIG_VERSION = 2
-const MAX_MODEL_PROFILES = 24
+const AI_CONFIG_VERSION = 3
+const MAX_PROVIDERS = 16
+const MAX_MODEL_PROFILES = 64
 
 const clampString = (raw: unknown, maxLen: number, fallback = ''): string => {
     if (typeof raw !== 'string') return fallback
@@ -49,6 +62,58 @@ const sanitizeApiFormat = (raw: unknown): SyncedAiApiFormat => {
     if (clean === 'anthropic') return 'anthropic'
     if (clean === 'gemini') return 'gemini'
     return 'openai_compatible'
+}
+
+const formatLabel = (fmt: SyncedAiApiFormat): string => {
+    if (fmt === 'anthropic') return 'Anthropic'
+    if (fmt === 'gemini') return 'Gemini'
+    return 'OpenAI 兼容'
+}
+
+const normalizeBaseUrlKey = (rawBaseUrl: string): string => {
+    const trimmed = rawBaseUrl.trim().replace(/\/+$/, '')
+    if (!trimmed) return ''
+    try {
+        const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+        const parsed = new URL(withScheme)
+        return `${parsed.protocol}//${parsed.host}${parsed.pathname}`.replace(/\/+$/, '').toLowerCase()
+    } catch {
+        return trimmed.toLowerCase()
+    }
+}
+
+export const inferAiProviderLabel = (rawBaseUrl: string, apiFormat: SyncedAiApiFormat): string => {
+    const trimmed = rawBaseUrl.trim()
+    if (!trimmed) return formatLabel(apiFormat)
+    let host = ''
+    try {
+        const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+        host = new URL(withScheme).hostname.toLowerCase()
+    } catch {
+        return formatLabel(apiFormat)
+    }
+    if (!host) return formatLabel(apiFormat)
+    if (host === 'api.openai.com') return 'OpenAI'
+    if (host === 'api.anthropic.com') return 'Anthropic'
+    if (host === 'generativelanguage.googleapis.com') return 'Google Gemini'
+    if (host === 'api.deepseek.com') return 'DeepSeek'
+    if (host === 'openrouter.ai' || host.endsWith('.openrouter.ai')) return 'OpenRouter'
+    if (host === 'api.siliconflow.cn' || host === 'api.siliconflow.com') return 'SiliconFlow'
+    if (host === 'open.bigmodel.cn') return '智谱 AI'
+    if (host === 'dashscope.aliyuncs.com') return '阿里云百炼'
+    if (host === 'api.moonshot.cn' || host === 'api.moonshot.ai') return 'Moonshot'
+    if (host === 'api.x.ai') return 'xAI'
+    if (host === 'api.groq.com') return 'Groq'
+    if (
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host === '::1' ||
+        host.startsWith('192.168.') ||
+        host.startsWith('10.')
+    ) {
+        return '本地接口'
+    }
+    return host
 }
 
 export const sanitizeAiModelConfig = (raw: unknown): SyncedAiModelConfig => {
@@ -66,8 +131,92 @@ export const isAiModelConfigConfigured = (cfg: SyncedAiModelConfig | null | unde
 
 export const sanitizeAiConfig = (raw: unknown, fallbackUpdatedAt = 0): SyncedAiConfig => {
     const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+
+    const providers: SyncedAiProviderConfig[] = []
+    const seenProviderIds = new Set<string>()
+    const providerById = new Map<string, SyncedAiProviderConfig>()
+    const providerByKey = new Map<string, SyncedAiProviderConfig>()
+
+    const endpointKey = (fmt: SyncedAiApiFormat, baseUrl: string, apiKey: string): string =>
+        `${fmt}|${normalizeBaseUrlKey(baseUrl)}|${apiKey.trim()}`
+
+    const registerProvider = (candidate: {
+        id: string
+        name: string
+        apiFormat: SyncedAiApiFormat
+        baseUrl: string
+        apiKey: string
+    }): SyncedAiProviderConfig | null => {
+        if (providers.length >= MAX_PROVIDERS) return null
+        const baseId =
+            candidate.id.trim() ||
+            (providers.length === 0 ? DEFAULT_AI_PROVIDER_ID : `provider_${providers.length + 1}`)
+        let uniqueId = baseId
+        let suffix = 2
+        while (seenProviderIds.has(uniqueId)) {
+            uniqueId = `${baseId}_${suffix}`
+            suffix += 1
+        }
+        seenProviderIds.add(uniqueId)
+        const baseUrl = candidate.baseUrl.trim().replace(/\/+$/, '')
+        const apiKey = candidate.apiKey.trim()
+        const name = candidate.name.trim() || inferAiProviderLabel(baseUrl, candidate.apiFormat)
+        const clean: SyncedAiProviderConfig = {
+            id: uniqueId,
+            name,
+            apiFormat: candidate.apiFormat,
+            baseUrl,
+            apiKey,
+        }
+        providers.push(clean)
+        providerById.set(clean.id, clean)
+        if (baseUrl || apiKey) {
+            const key = endpointKey(clean.apiFormat, baseUrl, apiKey)
+            if (!providerByKey.has(key)) providerByKey.set(key, clean)
+        }
+        return clean
+    }
+
+    if (Array.isArray(obj.providers)) {
+        for (const item of obj.providers) {
+            if (providers.length >= MAX_PROVIDERS) break
+            if (!item || typeof item !== 'object') continue
+            const pObj = item as Record<string, unknown>
+            const apiFormat = sanitizeApiFormat(pObj.apiFormat)
+            const baseUrl = clampString(pObj.baseUrl, 512, '').trim().replace(/\/+$/, '')
+            const apiKey = clampString(pObj.apiKey, 512, '').trim()
+            const name = clampString(pObj.name, 64, '').trim()
+            if (!name && !baseUrl && !apiKey && obj.providers.length > 1) continue
+            const id = clampString(pObj.id, 64, '').trim()
+            registerProvider({ id, name, apiFormat, baseUrl, apiKey })
+        }
+    }
+
     const profiles: SyncedAiModelProfile[] = []
-    const seen = new Set<string>()
+    const seenProfileIds = new Set<string>()
+
+    const resolveOrSynthesizeProvider = (
+        rawProviderId: string,
+        fallbackConfig: SyncedAiModelConfig,
+    ): SyncedAiProviderConfig | null => {
+        const cleanPid = rawProviderId.trim()
+        if (cleanPid && providerById.has(cleanPid)) {
+            return providerById.get(cleanPid)!
+        }
+        if (fallbackConfig.baseUrl || fallbackConfig.apiKey) {
+            const key = endpointKey(fallbackConfig.apiFormat, fallbackConfig.baseUrl, fallbackConfig.apiKey)
+            const existing = providerByKey.get(key)
+            if (existing) return existing
+            return registerProvider({
+                id: providers.length === 0 ? DEFAULT_AI_PROVIDER_ID : `provider_${providers.length + 1}`,
+                name: inferAiProviderLabel(fallbackConfig.baseUrl, fallbackConfig.apiFormat),
+                apiFormat: fallbackConfig.apiFormat,
+                baseUrl: fallbackConfig.baseUrl,
+                apiKey: fallbackConfig.apiKey,
+            })
+        }
+        return null
+    }
 
     if (Array.isArray(obj.profiles)) {
         for (const item of obj.profiles) {
@@ -75,23 +224,50 @@ export const sanitizeAiConfig = (raw: unknown, fallbackUpdatedAt = 0): SyncedAiC
             if (!item || typeof item !== 'object') continue
             const pObj = item as Record<string, unknown>
             const id = clampString(pObj.id, 64, '').trim()
-            if (!id || seen.has(id)) continue
-            seen.add(id)
+            if (!id || seenProfileIds.has(id)) continue
+            seenProfileIds.add(id)
             const configSource = pObj.config && typeof pObj.config === 'object' ? pObj.config : pObj
-            const config = sanitizeAiModelConfig(configSource)
-            const name = clampString(pObj.name, 64, '').trim() || config.model || '默认模型'
-            profiles.push({ id, name, config })
+            const rawCfg = sanitizeAiModelConfig(configSource)
+            const model = clampString(pObj.model, 160, '').trim() || rawCfg.model
+            const providerId = clampString(pObj.providerId, 64, '').trim()
+            const provider = resolveOrSynthesizeProvider(providerId, rawCfg)
+            const config: SyncedAiModelConfig = provider
+                ? {
+                      apiFormat: provider.apiFormat,
+                      baseUrl: provider.baseUrl,
+                      apiKey: provider.apiKey,
+                      model,
+                  }
+                : { ...rawCfg, model }
+            const name = clampString(pObj.name, 64, '').trim() || model || '默认模型'
+            profiles.push({
+                id,
+                name,
+                providerId: provider ? provider.id : providerId,
+                model,
+                config,
+            })
         }
     }
 
-    // 兼容 v1 单模型格式
-    if (profiles.length === 0 && obj.defaultModel && typeof obj.defaultModel === 'object') {
+    // 兼容 v1 单模型格式（仅当既无提供商也无模型时生效）
+    if (providers.length === 0 && profiles.length === 0 && obj.defaultModel && typeof obj.defaultModel === 'object') {
         const legacy = sanitizeAiModelConfig(obj.defaultModel)
         if (legacy.baseUrl || legacy.model || legacy.apiKey) {
+            const provider = resolveOrSynthesizeProvider('', legacy)
             profiles.push({
                 id: DEFAULT_AI_MODEL_PROFILE_ID,
                 name: legacy.model || '默认模型',
-                config: legacy,
+                providerId: provider ? provider.id : '',
+                model: legacy.model,
+                config: provider
+                    ? {
+                          apiFormat: provider.apiFormat,
+                          baseUrl: provider.baseUrl,
+                          apiKey: provider.apiKey,
+                          model: legacy.model,
+                      }
+                    : legacy,
             })
         }
     }
@@ -119,6 +295,7 @@ export const sanitizeAiConfig = (raw: unknown, fallbackUpdatedAt = 0): SyncedAiC
 
     return {
         version: AI_CONFIG_VERSION,
+        providers,
         profiles,
         slots,
         updatedAt,
@@ -204,6 +381,7 @@ export class AiConfigManager {
     getConfig(): SyncedAiConfig {
         return {
             version: this.state.version,
+            providers: this.state.providers.map((p) => ({ ...p })),
             profiles: this.state.profiles.map((p) => ({ ...p, config: { ...p.config } })),
             slots: { ...this.state.slots },
             updatedAt: this.state.updatedAt,
