@@ -33,6 +33,7 @@ import {
     encodeBytesField,
     encodeMessageField,
     encodeOidbBase,
+    encodeStringField,
     encodeVarintField,
 } from '../utils/oidbPbMini'
 import { QQ_FRIEND_DND_SNS_FLAG_KEY } from '../utils/qqNotificationSync'
@@ -4204,6 +4205,556 @@ test('llbotNtAdapter sendMessage supports clientMsgId dedup, ack callbacks, stat
         assert.equal(sendMessageDedup.getStatus('llbot-client-2').messageId, encodeGroupMessageId(20001, 10000, 778, 0))
     } finally {
         sendMessageDedup.clear()
+        await adapter.stop().catch(() => {})
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})
+
+test('makeForward preserves reply elements with rawPb srcMsg and monotonic node seqs', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-fwd-reply-send-'))
+    const sentPayloads: any[] = []
+    const getSingleMsgCalls: Array<{ peer: any; seq: number }> = []
+    const groupRawPb = Buffer.from('0a0408880110', 'hex')
+    const dmRawPb = Buffer.from('0a0408990220', 'hex')
+
+    const ctx: LlbotNtContext = {
+        qqProtocol: { selfInfo: { uin: 10000, uid: 'u_self', nick: 'Self' } },
+        app: {
+            async sendMessage(_ctx, peer, elements) {
+                sentPayloads.push({ peer, elements })
+                return {
+                    msgId: '91000',
+                    msgSeq: 900,
+                    msgRandom: 0,
+                    msgTime: 1700004000,
+                    senderUin: 10000,
+                    senderUid: 'u_self',
+                    peerUin: Number(peer.peerUid) || 0,
+                    peerUid: peer.peerUid,
+                    chatType: peer.chatType,
+                    sendNickName: 'Self',
+                    elements,
+                }
+            },
+        },
+        store: {
+            getMsgBySeq(peerUid, msgSeq) {
+                // 群消息命中缓存但缺少 rawPb，验证会回源补拉
+                if (peerUid === '20001' && msgSeq === 101) {
+                    return {
+                        msgId: 'm101',
+                        msgSeq: 101,
+                        msgRandom: 1,
+                        msgTime: 1700003101,
+                        senderUin: 12345,
+                        senderUid: '',
+                        peerUin: 20001,
+                        peerUid: '20001',
+                        chatType: NT_CHAT_TYPE.Group,
+                        sendNickName: 'Alice',
+                        elements: [{ elementType: NT_ELEMENT_TYPE.Text, textElement: { content: '原消息' } }],
+                    }
+                }
+                return undefined
+            },
+        },
+        ntUserApi: {
+            async getUidByUin(targetUin: number) {
+                if (targetUin === 30001) return 'u_30001'
+                return `u_${targetUin}`
+            },
+        },
+        ntFriendApi: {
+            async isFriend() {
+                return true
+            },
+            async getFriends() {
+                return { friends: [], categories: [] }
+            },
+        },
+        ntGroupApi: {
+            async getGroups() {
+                return []
+            },
+        },
+        ntMsgApi: {
+            async getSingleMsg(peer: any, seq: number) {
+                getSingleMsgCalls.push({ peer, seq })
+                if (peer.peerUid === '20001' && seq === 101) {
+                    return {
+                        msgList: [
+                            {
+                                msgId: 'm101',
+                                msgSeq: 101,
+                                msgRandom: 1,
+                                msgTime: 1700003101,
+                                senderUin: 12345,
+                                senderUid: 'u_alice',
+                                peerUin: 20001,
+                                peerUid: '20001',
+                                chatType: NT_CHAT_TYPE.Group,
+                                sendNickName: 'Alice',
+                                elements: [],
+                                rawPb: groupRawPb.toString('hex'),
+                            },
+                        ],
+                    }
+                }
+                if (peer.peerUid === 'u_30001' && seq === 202) {
+                    return {
+                        msgList: [
+                            {
+                                msgId: 'm202',
+                                msgSeq: 202,
+                                clientSeq: 555,
+                                msgRandom: 2,
+                                msgTime: 1700003202,
+                                senderUin: 30001,
+                                senderUid: 'u_30001',
+                                peerUin: 30001,
+                                peerUid: 'u_30001',
+                                chatType: NT_CHAT_TYPE.C2C,
+                                sendNickName: 'Bob',
+                                elements: [],
+                                rawPb: dmRawPb.toString('hex'),
+                            },
+                        ],
+                    }
+                }
+                return { msgList: [] }
+            },
+        },
+        ntFileApi: {},
+        on: () => () => {},
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        loginForm: { storageType: 'sqlite' } as any,
+        dataDir: tmpDir,
+    })
+
+    try {
+        await adapter.start()
+        const groupOrigId = encodeGroupMessageId(20001, 12345, 101, 1700003101)
+        const groupReplyId = encodeGroupMessageId(20001, 67890, 105, 1700003105)
+        const dmOrigId = encodePrivateMessageId(30001, 202, 1700003202, false)
+        const missingId = encodeGroupMessageId(20001, 67890, 999, 1700003999)
+
+        await (adapter as any).makeForward(
+            [
+                {
+                    id: groupOrigId,
+                    user_id: 12345,
+                    nickname: 'Alice',
+                    message: [{ type: 'text', data: { text: '原消息' } }],
+                },
+                {
+                    id: groupReplyId,
+                    user_id: 67890,
+                    nickname: 'Charlie',
+                    message: [
+                        { type: 'reply', data: { id: groupOrigId } },
+                        { type: 'text', data: { text: '回复群消息' } },
+                    ],
+                },
+                {
+                    // 没有显式 id / seq，应按前一条 105 单调递增为 106
+                    user_id: 10000,
+                    nickname: 'Self',
+                    message: [
+                        { type: 'reply', data: { id: dmOrigId } },
+                        { type: 'text', data: { text: '回复私聊消息' } },
+                    ],
+                },
+                {
+                    // 原消息不存在时优雅跳过 reply，不中断整条合并转发
+                    user_id: 10000,
+                    nickname: 'Self',
+                    message: [
+                        { type: 'reply', data: { id: missingId } },
+                        { type: 'text', data: { text: '保留正文' } },
+                    ],
+                },
+            ],
+            false,
+            20001,
+            20002,
+        )
+
+        assert.equal(sentPayloads.length, 1)
+        const fwd = sentPayloads[0].elements[0].multiForwardMsgElement
+        assert.equal(fwd.nodes.length, 4)
+
+        // 节点 msgSeq 保留原始 seq 并单调递增
+        assert.deepEqual(
+            fwd.nodes.map((n: any) => n.msgSeq),
+            [101, 105, 106, 107],
+        )
+
+        // 群回复命中缓存但无 rawPb 时回源补拉，并附带 srcMsg Buffer
+        const groupReplyElem = fwd.nodes[1].elements.find((e: any) => e.elementType === NT_ELEMENT_TYPE.Reply)
+        assert.ok(groupReplyElem)
+        assert.equal(groupReplyElem.replyElement.replyMsgSeq, 101)
+        assert.equal(groupReplyElem.replyElement.senderUin, 12345)
+        assert.equal(groupReplyElem.replyElement.senderUid, 'u_alice')
+        assert.equal(groupReplyElem.replyElement.replyMsgTime, 1700003101)
+        assert.ok(Buffer.isBuffer(groupReplyElem.replyElement.srcMsg))
+        assert.equal(groupReplyElem.replyElement.srcMsg.toString('hex'), groupRawPb.toString('hex'))
+
+        // 私聊回复通过 decodeMessageId 定位原私聊 peer 并附带 srcMsg
+        const dmReplyElem = fwd.nodes[2].elements.find((e: any) => e.elementType === NT_ELEMENT_TYPE.Reply)
+        assert.ok(dmReplyElem)
+        assert.equal(dmReplyElem.replyElement.replyMsgSeq, 202)
+        assert.equal(dmReplyElem.replyElement.senderUin, 30001)
+        assert.equal(dmReplyElem.replyElement.senderUid, 'u_30001')
+        assert.equal(dmReplyElem.replyElement.replyMsgTime, 1700003202)
+        assert.equal(dmReplyElem.replyElement.replyMsgClientSeq, 555)
+        assert.equal(dmReplyElem.replyElement.srcMsg.toString('hex'), dmRawPb.toString('hex'))
+
+        // 原消息缺失时只保留正文文本
+        assert.equal(fwd.nodes[3].elements.length, 1)
+        assert.equal(fwd.nodes[3].elements[0].textElement.content, '保留正文')
+
+        assert.equal(getSingleMsgCalls.length, 3)
+        assert.equal(getSingleMsgCalls[0].peer.peerUid, '20001')
+        assert.equal(getSingleMsgCalls[0].seq, 101)
+        assert.equal(getSingleMsgCalls[1].peer.peerUid, 'u_30001')
+        assert.equal(getSingleMsgCalls[1].seq, 202)
+        assert.equal(getSingleMsgCalls[2].peer.peerUid, '20001')
+        assert.equal(getSingleMsgCalls[2].seq, 999)
+    } finally {
+        await adapter.stop().catch(() => {})
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})
+
+test('getForwardMsg resolves reply sources from sibling nodes, embedded srcMsg (field 9), and legacy elems (field 5)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-fwd-reply-recv-'))
+    const getSingleMsgCalls: number[] = []
+
+    const buildTextElemPb = (text: string, attr6Buf?: Buffer, pbReserve?: Buffer) => {
+        const textParts = [encodeStringField(1, text)]
+        if (attr6Buf) textParts.push(encodeBytesField(3, attr6Buf))
+        if (pbReserve) textParts.push(encodeBytesField(12, pbReserve))
+        return encodeMessageField(1, textParts)
+    }
+    const buildHiddenReplyAtElemPb = (targetUin: number) => {
+        const attr6Buf = Buffer.alloc(20)
+        attr6Buf.writeUInt16BE(0x0001, 0)
+        attr6Buf.writeUInt16BE(0x0000, 2)
+        attr6Buf.writeUInt16BE(1, 4)
+        attr6Buf.writeUInt8(0x00, 6)
+        attr6Buf.writeUInt32BE(targetUin, 7)
+        const pbReserve = Buffer.concat([encodeVarintField(3, 2), encodeVarintField(4, 0)])
+        return buildTextElemPb('@', attr6Buf, pbReserve)
+    }
+    const buildFaceElemPb = (faceId: number) => encodeMessageField(2, [encodeVarintField(1, faceId)])
+    const buildMsgInfoPicElemPb = (fileUuid: string, summary: string) => {
+        const fileType = encodeVarintField(2, 1001)
+        const fileInfo = Buffer.concat([
+            encodeVarintField(1, 4096),
+            encodeStringField(2, 'abcd1234'),
+            encodeStringField(4, 'pic.png'),
+            encodeBytesField(5, fileType),
+            encodeVarintField(6, 200),
+            encodeVarintField(7, 100),
+        ])
+        const indexNode = Buffer.concat([encodeBytesField(1, fileInfo), encodeStringField(2, fileUuid)])
+        const picInfo = Buffer.concat([
+            encodeStringField(1, '/download?appid=1407&fileid=' + fileUuid),
+            encodeMessageField(2, [encodeStringField(1, '&spec=0')]),
+        ])
+        const body = Buffer.concat([encodeBytesField(1, indexNode), encodeBytesField(2, picInfo)])
+        const extBiz = encodeMessageField(1, [encodeVarintField(1, 0), encodeStringField(2, summary)])
+        const msgInfo = Buffer.concat([encodeBytesField(1, body), encodeBytesField(2, extBiz)])
+        return encodeMessageField(53, [
+            encodeVarintField(1, 48),
+            encodeBytesField(2, msgInfo),
+            encodeVarintField(3, 20),
+        ])
+    }
+    const buildMsgPb = (
+        opts: {
+            fromUin: number
+            fromUid: string
+            groupCode: number
+            groupCard: string
+            groupCardType: number
+            msgSeq: number
+            msgTime: number
+        },
+        elems: Buffer[],
+    ) => {
+        const routingHead = Buffer.concat([
+            encodeVarintField(1, opts.fromUin),
+            encodeStringField(2, opts.fromUid),
+            encodeMessageField(8, [
+                encodeVarintField(1, opts.groupCode),
+                encodeStringField(4, opts.groupCard),
+                encodeVarintField(5, opts.groupCardType),
+            ]),
+        ])
+        const contentHead = Buffer.concat([
+            encodeVarintField(1, 82),
+            encodeVarintField(4, 12345),
+            encodeVarintField(5, opts.msgSeq),
+            encodeVarintField(6, opts.msgTime),
+        ])
+        const body = encodeMessageField(
+            1,
+            elems.map((e) => encodeBytesField(2, e)),
+        )
+        return Buffer.concat([
+            encodeBytesField(1, routingHead),
+            encodeBytesField(2, contentHead),
+            encodeBytesField(3, body),
+        ])
+    }
+
+    // 场景 B 的内嵌原消息：包含隐藏 @ + 空格（应被过滤）+ 正文 + 表情 + serviceType=48 图片
+    const embeddedOrigMsgPb = buildMsgPb(
+        {
+            fromUin: 22222,
+            fromUid: 'u_embedded',
+            groupCode: 284840486,
+            groupCard: 'EmbeddedNick',
+            groupCardType: 1,
+            msgSeq: 300,
+            msgTime: 1700005000,
+        },
+        [
+            buildHiddenReplyAtElemPb(99999),
+            buildTextElemPb(' '),
+            buildTextElemPb('内嵌引用文本'),
+            buildFaceElemPb(14),
+            buildMsgInfoPicElemPb('uuid-embed-pic', '[嵌入图]'),
+        ],
+    )
+    const sceneBNodeRawPb = buildMsgPb(
+        {
+            fromUin: 33333,
+            fromUid: 'u_b',
+            groupCode: 284840486,
+            groupCard: 'NodeB',
+            groupCardType: 1,
+            msgSeq: 301,
+            msgTime: 1700005001,
+        },
+        [
+            encodeMessageField(45, [
+                encodeVarintField(1, 300),
+                encodeVarintField(2, 22222),
+                encodeVarintField(3, 1700005000),
+                encodeMessageField(8, [encodeStringField(6, 'u_embedded')]),
+                encodeBytesField(9, embeddedOrigMsgPb),
+            ]),
+            buildTextElemPb('回复 B'),
+        ],
+    )
+
+    // 场景 C：无 field 9，仅有 field 5 elems
+    const sceneCNodeRawPb = buildMsgPb(
+        {
+            fromUin: 44444,
+            fromUid: 'u_c',
+            groupCode: 284840486,
+            groupCard: 'NodeC',
+            groupCardType: 1,
+            msgSeq: 401,
+            msgTime: 1700005101,
+        },
+        [
+            encodeMessageField(45, [
+                encodeVarintField(1, 400),
+                encodeVarintField(2, 22222),
+                encodeVarintField(3, 1700005100),
+                encodeBytesField(5, buildTextElemPb('旧格式预览')),
+            ]),
+            buildTextElemPb('回复 C'),
+        ],
+    )
+
+    const ctx: LlbotNtContext = {
+        qqProtocol: { selfInfo: { uin: 10000, uid: 'u_self', nick: 'Self' } },
+        app: {
+            async sendMessage() {
+                throw new Error('unexpected sendMessage')
+            },
+        },
+        store: {
+            getMsgBySeq: () => undefined,
+        },
+        ntUserApi: {
+            async getUidByUin(targetUin: number) {
+                return `u_${targetUin}`
+            },
+        },
+        ntFriendApi: {
+            async getFriends() {
+                return { friends: [], categories: [] }
+            },
+        },
+        ntGroupApi: {
+            async getGroups() {
+                return []
+            },
+        },
+        ntMsgApi: {
+            async getSingleMsg(_peer: any, seq: number) {
+                getSingleMsgCalls.push(seq)
+                return { msgList: [] }
+            },
+            async getForwardedMsgs() {
+                return {
+                    msgList: [
+                        // 场景 A：同包原消息 + 回复消息
+                        {
+                            msgId: 's1',
+                            msgSeq: 10,
+                            msgRandom: 1,
+                            msgTime: 1700004900,
+                            senderUin: 11111,
+                            senderUid: 'u_a',
+                            peerUin: 284840486,
+                            peerUid: '284840486',
+                            sendMemberName: 'SiblingAlice',
+                            sendNickName: 'Alice',
+                            chatType: NT_CHAT_TYPE.Group,
+                            elements: [{ elementType: NT_ELEMENT_TYPE.Text, textElement: { content: '同包原消息' } }],
+                        },
+                        {
+                            msgId: 's2',
+                            msgSeq: 11,
+                            msgRandom: 2,
+                            msgTime: 1700004901,
+                            senderUin: 12222,
+                            senderUid: 'u_a2',
+                            peerUin: 284840486,
+                            peerUid: '284840486',
+                            sendMemberName: 'Bob',
+                            sendNickName: 'Bob',
+                            chatType: NT_CHAT_TYPE.Group,
+                            elements: [
+                                {
+                                    elementType: NT_ELEMENT_TYPE.Reply,
+                                    replyElement: {
+                                        replyMsgSeq: 10,
+                                        senderUin: 11111,
+                                        senderUid: 'u_a',
+                                        replyMsgTime: 1700004900,
+                                        replyMsgClientSeq: 0,
+                                    },
+                                },
+                                { elementType: NT_ELEMENT_TYPE.Text, textElement: { content: '回复 A' } },
+                            ],
+                        },
+                        // 场景 B：跨群转发，仅 rawPb field 9 含原消息
+                        {
+                            msgId: 's3',
+                            msgSeq: 301,
+                            msgRandom: 3,
+                            msgTime: 1700005001,
+                            senderUin: 33333,
+                            senderUid: 'u_b',
+                            peerUin: 284840486,
+                            peerUid: '284840486',
+                            sendMemberName: 'NodeB',
+                            sendNickName: 'NodeB',
+                            chatType: NT_CHAT_TYPE.Group,
+                            rawPb: sceneBNodeRawPb.toString('hex'),
+                            elements: [
+                                {
+                                    elementType: NT_ELEMENT_TYPE.Reply,
+                                    replyElement: {
+                                        replyMsgSeq: 300,
+                                        senderUin: 22222,
+                                        senderUid: 'u_embedded',
+                                        replyMsgTime: 1700005000,
+                                        replyMsgClientSeq: 0,
+                                    },
+                                },
+                                { elementType: NT_ELEMENT_TYPE.Text, textElement: { content: '回复 B' } },
+                            ],
+                        },
+                        // 场景 C：无 field 9，仅有 field 5 elems
+                        {
+                            msgId: 's4',
+                            msgSeq: 401,
+                            msgRandom: 4,
+                            msgTime: 1700005101,
+                            senderUin: 44444,
+                            senderUid: 'u_c',
+                            peerUin: 284840486,
+                            peerUid: '284840486',
+                            sendMemberName: 'NodeC',
+                            sendNickName: 'NodeC',
+                            chatType: NT_CHAT_TYPE.Group,
+                            rawPb: sceneCNodeRawPb.toString('hex'),
+                            elements: [
+                                {
+                                    elementType: NT_ELEMENT_TYPE.Reply,
+                                    replyElement: {
+                                        replyMsgSeq: 400,
+                                        senderUin: 22222,
+                                        senderUid: '',
+                                        replyMsgTime: 1700005100,
+                                        replyMsgClientSeq: 0,
+                                    },
+                                },
+                                { elementType: NT_ELEMENT_TYPE.Text, textElement: { content: '回复 C' } },
+                            ],
+                        },
+                    ],
+                }
+            },
+        },
+        ntFileApi: {
+            async getImageUrl(_orig: string, _md5: string, opts: any) {
+                return `https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=${opts.fileUuid}&rkey=old`
+            },
+            async getRKey() {
+                return {
+                    privateRKey: 'priv-new',
+                    groupRKey: 'grp-new',
+                    expiredTime: Math.floor(Date.now() / 1000) + 3600,
+                }
+            },
+        },
+        on: () => () => {},
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        loginForm: { storageType: 'sqlite' } as any,
+        dataDir: tmpDir,
+    })
+
+    try {
+        await adapter.start()
+        const msgs: any[] = await new Promise((r) => (adapter as any).getForwardMsg('res-reply-test', '', r))
+        assert.equal(msgs.length, 4)
+
+        // 场景 A：命中同包消息
+        assert.equal(msgs[1].replyMessage?.username, 'SiblingAlice')
+        assert.equal(msgs[1].replyMessage?.content, '同包原消息')
+
+        // 场景 B：从 rawPb field 9 解码内嵌原消息，隐藏 @ 被跳过，图片 rkey 已刷新
+        assert.equal(msgs[2].replyMessage?.username, 'EmbeddedNick')
+        assert.ok(msgs[2].replyMessage?.content?.includes('内嵌引用文本'), msgs[2].replyMessage?.content)
+        assert.ok(!msgs[2].replyMessage?.content?.includes('@ '), msgs[2].replyMessage?.content)
+        assert.ok(msgs[2].replyMessage?.content?.includes('[Face: 14]'), msgs[2].replyMessage?.content)
+        assert.equal(
+            msgs[2].replyMessage?.files?.[0]?.url,
+            'https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=uuid-embed-pic&rkey=grp-new',
+        )
+
+        // 场景 C：无 field 9 时兜底从 field 5 解码文本预览
+        assert.equal(msgs[3].replyMessage?.content, '旧格式预览')
+
+        // 合并转发假群号 284840486 下不应触发 getSingleMsg 回源
+        assert.deepEqual(getSingleMsgCalls, [])
+    } finally {
         await adapter.stop().catch(() => {})
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }

@@ -57,6 +57,7 @@ export interface NtMessageLike {
     memberRole?: number
     forwardAvatar?: string
     msgStyle?: { bubbleId?: number }
+    rawPb?: string
 }
 
 export interface NtSegmentResolverDeps {
@@ -224,10 +225,11 @@ export async function ntElementsToOicqSegments(
                     }
                 }
                 const replySegments = replyMsg ? await ntElementsToOicqSegments(replyMsg, deps, depth + 1) : []
+                const replyIdSeq = Number(re.replyMsgSeq || replyMsg?.msgSeq || re.replyMsgClientSeq || 0)
                 out.push({
                     type: 'reply',
                     data: {
-                        id: String(re.replyMsgSeq),
+                        id: String(replyIdSeq),
                         _milkyReply: {
                             senderId: Number(re.senderUin || replyMsg?.senderUin || 0),
                             senderName: replyMsg?.sendMemberName || replyMsg?.sendNickName || null,
@@ -721,4 +723,27 @@ export const groupMsgMaskToNotifyMode = (mask: number | undefined): 1 | 2 | 3 | 
 export const notifyModeToGroupMsgMask = (mode: number): 1 | 2 | 3 | 4 => {
     if (mode === 1 || mode === 2 || mode === 3 || mode === 4) return mode
     return 1
+}
+
+/**
+ * 为合并转发节点生成单调递增的 msgSeq，优先保留原始正整数 seq
+ */
+export const assignForwardNodeSeqs = (rawSeqs: Array<number | undefined>): number[] => {
+    const isValidSeq = (value: number | undefined): value is number =>
+        value !== undefined && Number.isFinite(value) && value > 0
+
+    const firstDefinedIndex = rawSeqs.findIndex(isValidSeq)
+    if (firstDefinedIndex === -1) {
+        const initSeq = Math.trunc(Math.random() * 65430)
+        return rawSeqs.map((_, index) => initSeq + index)
+    }
+
+    const firstDefinedSeq = Math.trunc(rawSeqs[firstDefinedIndex] as number)
+    let nextSeq = Math.max(1, firstDefinedSeq - firstDefinedIndex)
+
+    return rawSeqs.map((seq) => {
+        const assigned = isValidSeq(seq) ? Math.max(Math.trunc(seq), nextSeq) : nextSeq
+        nextSeq = assigned + 1
+        return assigned
+    })
 }

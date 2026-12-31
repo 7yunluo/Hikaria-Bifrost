@@ -90,6 +90,7 @@ import {
     NtMessageLike,
     NtSendElementBuilders,
     applyPcmVolumeGain,
+    assignForwardNodeSeqs,
     defaultNtSendElementBuilders,
     groupMsgMaskToNotifyMode,
     normalizeNtImageSummary,
@@ -97,6 +98,7 @@ import {
     ntElementsToOicqSegments,
     parseTextContentToNtElements,
 } from '../utils/ntSegmentConverter'
+import { extractReplySourceFromRawPb } from '../utils/ntForwardReplyPb'
 
 export interface LlbotFFmpegApi {
     version(): string
@@ -894,7 +896,25 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         }
     }
 
-    const segmentDeps = {
+    const FORWARD_PLACEHOLDER_GROUP_CODE = 284840486
+
+    const resolveReplySourceFromStoreOrServer = async (replyElement: any, message: NtMessageLike) => {
+        const replySeq = Number(replyElement.replyMsgSeq)
+        if (!Number.isFinite(replySeq) || replySeq <= 0) return null
+        const cached = ctx.store.getMsgBySeq(message.peerUid, replySeq)
+        if (cached) return cached
+        try {
+            const { msgList } = await ctx.ntMsgApi.getSingleMsg(
+                { chatType: message.chatType, peerUid: message.peerUid },
+                replySeq,
+            )
+            return msgList?.[0] || null
+        } catch {
+            return null
+        }
+    }
+
+    const createSegmentDeps = (forwardSiblingMsgs?: NtMessageLike[]) => ({
         getImageUrl: async (picElement: any, message: NtMessageLike) => {
             const isGroup = message.chatType === NT_CHAT_TYPE.Group
             const url = await ctx.ntFileApi.getImageUrl(picElement.originImageUrl || '', picElement.md5HexStr || '', {
@@ -921,21 +941,66 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             return await ctx.ntFileApi.getVideoUrl(videoElement.fileUuid, message.chatType === NT_CHAT_TYPE.Group)
         },
         getReplySourceMessage: async (replyElement: any, message: NtMessageLike) => {
-            const replySeq = Number(replyElement.replyMsgSeq)
-            if (!Number.isFinite(replySeq) || replySeq <= 0) return null
-            const cached = ctx.store.getMsgBySeq(message.peerUid, replySeq)
-            if (cached) return cached
-            try {
-                const { msgList } = await ctx.ntMsgApi.getSingleMsg(
-                    { chatType: message.chatType, peerUid: message.peerUid },
-                    replySeq,
-                )
-                return msgList?.[0] || null
-            } catch {
+            const replySeq = Number(replyElement.replyMsgSeq || 0)
+            const replyClientSeq = Number(replyElement.replyMsgClientSeq || 0)
+            const replySenderUin = Number(replyElement.senderUin || 0)
+
+            // 1. 查看合并转发时优先在同包消息里匹配被引用原消息
+            if (Array.isArray(forwardSiblingMsgs) && forwardSiblingMsgs.length > 0) {
+                const candidates = forwardSiblingMsgs.filter((candidate) => {
+                    if (!candidate || candidate === message) return false
+                    if (message.chatType === NT_CHAT_TYPE.Group) {
+                        return replySeq > 0 && Number(candidate.msgSeq) === replySeq
+                    }
+                    return (
+                        (replyClientSeq > 0 && Number(candidate.clientSeq) === replyClientSeq) ||
+                        (replySeq > 0 && Number(candidate.msgSeq) === replySeq)
+                    )
+                })
+                if (candidates.length > 0) {
+                    const matched =
+                        (replySenderUin > 0 && candidates.find((c) => Number(c.senderUin) === replySenderUin)) ||
+                        candidates[0]
+                    return matched
+                }
+            }
+
+            // 2. 尝试从节点 rawPb / replyElement.srcMsg 解码内嵌原消息
+            if (message.rawPb || replyElement.srcMsg) {
+                const embedded = extractReplySourceFromRawPb(message.rawPb || '', replyElement, {
+                    chatType: message.chatType,
+                    peerUid: message.peerUid,
+                    peerUin: message.peerUin,
+                })
+                if (embedded) {
+                    if (
+                        !embedded.sendMemberName &&
+                        !embedded.sendNickName &&
+                        embedded.senderUin > 0 &&
+                        Array.isArray(forwardSiblingMsgs)
+                    ) {
+                        const sameSender = forwardSiblingMsgs.find(
+                            (m) =>
+                                m && Number(m.senderUin) === embedded.senderUin && (m.sendMemberName || m.sendNickName),
+                        )
+                        if (sameSender) {
+                            embedded.sendMemberName = sameSender.sendMemberName || ''
+                            embedded.sendNickName = sameSender.sendNickName || ''
+                        }
+                    }
+                    return embedded
+                }
+            }
+
+            // 3. 回退缓存/服务端查询（跳过合并转发协议占位假群号 284840486）
+            if (Number(message.peerUin) === FORWARD_PLACEHOLDER_GROUP_CODE && message.chatType === NT_CHAT_TYPE.Group) {
                 return null
             }
+            return await resolveReplySourceFromStoreOrServer(replyElement, message)
         },
-    }
+    })
+
+    const segmentDeps = createSegmentDeps()
 
     const groupMembersFetcher = createGroupMembersFetcher<any>({
         fetchOnce: async (groupId, attempt) => {
@@ -960,6 +1025,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         ntMsg: NtMessageLike,
         roomId: number,
         isHistory = false,
+        forwardSiblingMsgs?: NtMessageLike[],
     ): Promise<{ message: Message; lastMessage: { content?: string } }> => {
         const isGroup = ntMsg.chatType === NT_CHAT_TYPE.Group
         const senderId = Number(ntMsg.senderUin)
@@ -986,7 +1052,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             bubble_id: ntMsg.msgStyle?.bubbleId || 0,
         }
 
-        const oicqElems = await ntElementsToOicqSegments(ntMsg, segmentDeps)
+        const deps = forwardSiblingMsgs ? createSegmentDeps(forwardSiblingMsgs) : segmentDeps
+        const oicqElems = await ntElementsToOicqSegments(ntMsg, deps)
         // 将 reply 段的原始 seq 编码为 Milky 消息 ID，确保能命中本地存储并支持客户端跳转
         for (const seg of oicqElems as any[]) {
             if (seg?.type === 'reply' && seg.data) {
@@ -1965,7 +2032,93 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             const isGroup = roomId < 0
             const cleanupFiles: string[] = []
             const tmpPicDir = path.join(os.tmpdir(), 'hikaria-llbot-pic')
-            let seq = Math.trunc(Math.random() * 65430)
+
+            const resolveReplyElementForForward = async (elem: any): Promise<any | null> => {
+                const rawId = String(elem.data?.id ?? elem.id ?? '').trim()
+                if (!rawId) return null
+
+                const decoded = decodeMessageId(rawId)
+                let srcPeer: { chatType: number; peerUid: string; guildId?: string } | null = null
+                let replySeq = 0
+
+                if (decoded && decoded.type === 'group' && decoded.groupId > 0 && decoded.messageSeq > 0) {
+                    srcPeer = { chatType: NT_CHAT_TYPE.Group, peerUid: String(decoded.groupId), guildId: '' }
+                    replySeq = decoded.messageSeq
+                } else if (decoded && decoded.type === 'private' && decoded.peerId > 0 && decoded.messageSeq > 0) {
+                    try {
+                        srcPeer = await getPeerForRoom(decoded.peerId)
+                        replySeq = decoded.messageSeq
+                    } catch {
+                        srcPeer = null
+                    }
+                } else if (/^\d+$/.test(rawId) && Number(rawId) > 0) {
+                    replySeq = Number(rawId)
+                    if (origin && Number(origin) > 0) {
+                        srcPeer = {
+                            chatType: NT_CHAT_TYPE.Group,
+                            peerUid: String(Math.abs(Number(origin))),
+                            guildId: '',
+                        }
+                    } else {
+                        try {
+                            srcPeer = await getPeerForRoom(roomId)
+                        } catch {
+                            srcPeer = null
+                        }
+                    }
+                }
+
+                if (!srcPeer || replySeq <= 0) {
+                    logger.warn?.(`[llbot-nt] makeForward skip invalid reply id: ${rawId}`)
+                    return null
+                }
+
+                let origMsg: any = ctx.store?.getMsgBySeq?.(srcPeer.peerUid, replySeq)
+                let fetchedFromServer = false
+                if (!origMsg && typeof ctx.ntMsgApi?.getSingleMsg === 'function') {
+                    try {
+                        const res = await ctx.ntMsgApi.getSingleMsg(srcPeer, replySeq)
+                        origMsg = res?.msgList?.[0]
+                        fetchedFromServer = true
+                    } catch {
+                        origMsg = undefined
+                    }
+                }
+                if (!origMsg) {
+                    logger.warn?.(
+                        `[llbot-nt] makeForward reply source not found: peer=${srcPeer.peerUid} seq=${replySeq}`,
+                    )
+                    return null
+                }
+
+                // 合并转发节点脱离原会话上下文，必须附带原消息 rawPb（srcMsg）官方客户端才能渲染引用预览
+                let rawPb = typeof origMsg.rawPb === 'string' ? origMsg.rawPb.trim() : ''
+                if (!rawPb && !fetchedFromServer && typeof ctx.ntMsgApi?.getSingleMsg === 'function') {
+                    try {
+                        const res = await ctx.ntMsgApi.getSingleMsg(srcPeer, replySeq)
+                        const fresh = res?.msgList?.[0]
+                        if (fresh) {
+                            rawPb = typeof fresh.rawPb === 'string' ? fresh.rawPb.trim() : ''
+                            if (!origMsg.senderUid && fresh.senderUid) origMsg.senderUid = fresh.senderUid
+                            if (!origMsg.clientSeq && fresh.clientSeq) origMsg.clientSeq = fresh.clientSeq
+                            if (!origMsg.msgTime && fresh.msgTime) origMsg.msgTime = fresh.msgTime
+                            if (!origMsg.senderUin && fresh.senderUin) origMsg.senderUin = fresh.senderUin
+                        }
+                    } catch {
+                        // 补拉 rawPb 失败时退回不带 srcMsg 的 replyElement
+                    }
+                }
+
+                const srcMsg = rawPb ? Buffer.from(rawPb, 'hex') : undefined
+                return builders.reply(
+                    Number(origMsg.msgSeq || replySeq),
+                    Number(origMsg.senderUin || 0),
+                    String(origMsg.senderUid || ''),
+                    Number(origMsg.msgTime || 0),
+                    Number(origMsg.clientSeq || 0),
+                    srcMsg,
+                )
+            }
 
             const convertFakeElemToNt = async (elem: any): Promise<any | null> => {
                 if (!elem) return null
@@ -1977,6 +2130,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         const text = elem.data?.text ?? elem.text ?? ''
                         return text ? builders.text(String(text)) : null
                     }
+                    case 'reply':
+                        return await resolveReplyElementForForward(elem)
                     case 'at': {
                         const qq = elem.data?.qq ?? elem.qq
                         if (qq === 'all' || qq == 0) {
@@ -2052,7 +2207,13 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             }
 
             try {
-                const nodes: NtForwardNodeInput[] = []
+                const rawNodes: Array<{
+                    senderUin: number
+                    senderName: string
+                    elements: any[]
+                    msgTime?: number
+                    rawSeq?: number
+                }> = []
                 for (const fake of rawList) {
                     const elems: any[] = []
                     if (Array.isArray(fake?.message)) {
@@ -2067,18 +2228,34 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         if (converted) elems.push(converted)
                     }
                     if (elems.length === 0) continue
-                    nodes.push({
+                    const explicitSeq = Number(fake?.seq)
+                    const idSeq = fake?.id ? decodeMessageId(String(fake.id))?.messageSeq : undefined
+                    const rawSeq =
+                        Number.isFinite(explicitSeq) && explicitSeq > 0
+                            ? explicitSeq
+                            : idSeq && Number.isFinite(idSeq) && idSeq > 0
+                              ? idSeq
+                              : undefined
+                    rawNodes.push({
                         senderUin: Number(fake.user_id || origin || uin),
                         senderName: String(fake.nickname || fake.sender_name || fake.user_id || ''),
                         elements: elems,
-                        msgSeq: seq++,
                         msgTime: fake.time ? Number(fake.time) : undefined,
+                        rawSeq,
                     })
                 }
-                if (nodes.length === 0) {
+                if (rawNodes.length === 0) {
                     clients.messageError('没有可发送的合并转发节点')
                     return
                 }
+                const assignedSeqs = assignForwardNodeSeqs(rawNodes.map((n) => n.rawSeq))
+                const nodes: NtForwardNodeInput[] = rawNodes.map((node, index) => ({
+                    senderUin: node.senderUin,
+                    senderName: node.senderName,
+                    elements: node.elements,
+                    msgSeq: assignedSeqs[index],
+                    msgTime: node.msgTime,
+                }))
                 const peer = await getPeerForRoom(roomId)
                 const forwardElement = builders.forward(nodes)
                 await ctx.app.sendMessage(ctx, peer, [forwardElement], cleanupFiles)
@@ -4019,7 +4196,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         : []
                 const out: any[] = []
                 for (const m of list) {
-                    const { message } = await convertNtMessageToIca(m, 0, true)
+                    const { message } = await convertNtMessageToIca(m, 0, true, list)
+                    await processMessageRkey(message)
                     out.push(message)
                 }
                 safeCall(resolve, out)
