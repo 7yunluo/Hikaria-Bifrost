@@ -657,12 +657,14 @@ const buildEnabledTools = (
                     {
                         name: 'count',
                         type: 'number',
-                        description: '可选：返回条数（1~20，默认使用配置值）',
+                        description:
+                            '可选：返回条数（1~20，由你根据问题复杂度自行决定：简单事实查证建议 3~5，综合调研/多方比对建议 8~15，默认 8）',
                     },
                     {
                         name: 'need_content',
                         type: 'boolean',
-                        description: '可选：是否尝试直接返回网页正文内容（会消耗更多上下文，默认 false）',
+                        description:
+                            '可选：是否直接返回网页正文（由你按需决定：通常先保持 false 拿摘要，需要精读某网页时优先调用 web_fetch，或设为 true）',
                     },
                 ],
             },
