@@ -13,6 +13,7 @@ import type {
 import { PRIMARY_AI_ASSISTANT_ID, PRIMARY_AI_ASSISTANT_ROOM_ID } from './aiAssistantSyncManager'
 import type { AiWorkspaceManager } from './aiWorkspaceManager'
 import { detectWorkspaceTools, getAiWorkspaceTerminal } from './aiWorkspaceTerminal'
+import { executeWebFetch, executeWebSearch, isWebSearchAvailable } from './aiWebSearchClient'
 import {
     AiToolsUnsupportedError,
     streamAgentTurn,
@@ -150,6 +151,7 @@ const defaultProfile = (): SyncedAiAssistantProfile => ({
     allowSummarizeTool: true,
     allowWorkspaceFilesTool: true,
     allowWorkspaceShellTool: true,
+    allowWebSearchTool: true,
     excludedRoomIds: [],
     preferredModelId: '',
     lastReadTime: 0,
@@ -369,12 +371,26 @@ const describeToolCall = (name: string, argsJson: string): string => {
         const cmd = typeof args.command === 'string' ? args.command.trim().replace(/\s+/g, ' ') : ''
         return cmd ? `终端执行：${cmd.slice(0, 32)}` : '终端执行命令'
     }
+    if (name === 'web_search') {
+        const q = typeof args.query === 'string' ? args.query.trim() : ''
+        return q ? `联网搜索「${q.slice(0, 24)}」` : '联网搜索'
+    }
+    if (name === 'web_fetch') {
+        const rawUrl = typeof args.url === 'string' ? args.url.trim() : ''
+        let host = rawUrl.slice(0, 28)
+        try {
+            host = new URL(rawUrl).hostname || host
+        } catch {
+            // keep slice
+        }
+        return host ? `读取网页「${host}」` : '读取网页内容'
+    }
     return `调用工具 ${name}`
 }
 
 const buildEnabledTools = (
     profile: SyncedAiAssistantProfile,
-    options: { hasStorage: boolean; hasWorkspace: boolean },
+    options: { hasStorage: boolean; hasWorkspace: boolean; hasWebSearch: boolean },
 ): LlmToolDefinition[] => {
     const tools: LlmToolDefinition[] = []
     if (options.hasStorage) {
@@ -625,12 +641,57 @@ const buildEnabledTools = (
             })
         }
     }
+    if (options.hasWebSearch && profile.allowWebSearchTool) {
+        tools.push(
+            {
+                name: 'web_search',
+                description:
+                    '通过用户配置的联网搜索接口（如 v1/tools/search、Tavily、博查、Exa、Serper、SearXNG）实时检索互联网公开网页信息。遇到时效性问题、新闻动态、版本发布、官方文档或需要外部查证的事实时请主动调用。',
+                parameters: [
+                    {
+                        name: 'query',
+                        type: 'string',
+                        description: '搜索关键词或检索表达式（支持 site:、引号精确匹配等）',
+                        required: true,
+                    },
+                    {
+                        name: 'count',
+                        type: 'number',
+                        description: '可选：返回条数（1~20，默认使用配置值）',
+                    },
+                    {
+                        name: 'need_content',
+                        type: 'boolean',
+                        description: '可选：是否尝试直接返回网页正文内容（会消耗更多上下文，默认 false）',
+                    },
+                ],
+            },
+            {
+                name: 'web_fetch',
+                description:
+                    '读取指定 http/https 网页链接的正文内容（优先调用 v1/tools/fetch 返回干净 Markdown）。当搜索摘要不足或用户直接给出网页链接要求阅读总结时调用。',
+                parameters: [
+                    {
+                        name: 'url',
+                        type: 'string',
+                        description: '要读取的完整 http/https 网页链接',
+                        required: true,
+                    },
+                ],
+            },
+        )
+    }
     return tools
 }
 
 const buildAgentSystemPrompt = (
     profile: SyncedAiAssistantProfile,
-    options: { hasChatTools: boolean; hasWorkspaceTools: boolean; hasWorkspaceShellTool: boolean },
+    options: {
+        hasChatTools: boolean
+        hasWorkspaceTools: boolean
+        hasWorkspaceShellTool: boolean
+        hasWebSearchTool: boolean
+    },
     nowMs: number,
 ): string => {
     const parts: string[] = [`你的名字是「${profile.name}」。当前本地时间：${formatLocalNow(nowMs)}。`]
@@ -661,6 +722,14 @@ const buildAgentSystemPrompt = (
                 `- **专属沙盒终端**：你还可以使用 \`workspace_exec\` 在工作区内用 Bash 执行或组合执行命令（如管道、\`&&\`、Python/Node 脚本、\`jq\`、\`ffmpeg\`、\`zip\` 等${avail.length > 0 ? `；当前可用：${avail.join(' / ')}` : ''}）。通过终端生成或修改完目标文件后，同样调用 \`workspace_send_file\` 发送给用户。`,
             )
         }
+    }
+    if (options.hasWebSearchTool) {
+        parts.push(
+            '',
+            '你还拥有实时联网搜索与网页阅读技能（`web_search` / `web_fetch`）：',
+            '- 当用户询问近期新闻、最新软件版本、天气/赛果、技术文档或需要实时查证的外部事实时，请主动调用 `web_search` 获取最新来源，必要时对关键链接调用 `web_fetch` 精读全文。',
+            '- 引用联网搜索结论时，请在正文关键处使用可点击 Markdown 链接标明来源（例如 `[来源标题](https://...)`），不编造链接。',
+        )
     }
     return parts.join('\n')
 }
@@ -1510,9 +1579,12 @@ export class AiAssistantRuntime {
         const isCurrent = () => this.genSeq === seq && !signal.aborted
         const storage = this.handlers?.getStorage() || null
         const hasWorkspace = Boolean(this.workspaceManager)
+        const fullAiConfig = this.configManager.getConfig()
+        const hasWebSearchConfigured = isWebSearchAvailable(fullAiConfig, profile.preferredModelId)
         const enabledTools = buildEnabledTools(profile, {
             hasStorage: Boolean(storage),
             hasWorkspace,
+            hasWebSearch: hasWebSearchConfigured,
         })
         const hasChatTools =
             Boolean(storage) &&
@@ -1522,10 +1594,11 @@ export class AiAssistantRuntime {
                 profile.allowSummarizeTool)
         const hasWorkspaceTools = hasWorkspace && profile.allowWorkspaceFilesTool
         const hasWorkspaceShellTool = hasWorkspaceTools && profile.allowWorkspaceShellTool
+        const hasWebSearchTool = hasWebSearchConfigured && profile.allowWebSearchTool
         const nowMs = Date.now()
         const systemPrompt = buildAgentSystemPrompt(
             profile,
-            { hasChatTools, hasWorkspaceTools, hasWorkspaceShellTool },
+            { hasChatTools, hasWorkspaceTools, hasWorkspaceShellTool, hasWebSearchTool },
             nowMs,
         )
         const systemTokens = estimateTextTokens(systemPrompt)
@@ -1675,6 +1748,7 @@ export class AiAssistantRuntime {
                         call,
                         profile,
                         modelConfig,
+                        userQuestion: params.userText,
                         storage,
                         excludedRoomIds: excluded,
                         knownJumpRefs,
@@ -1794,6 +1868,7 @@ export class AiAssistantRuntime {
         call: LlmToolCall
         profile: SyncedAiAssistantProfile
         modelConfig: SyncedAiModelConfig
+        userQuestion?: string
         storage: StorageProvider | null
         excludedRoomIds: Set<number>
         knownJumpRefs: Map<string, SyncedAiJumpRef>
@@ -1806,6 +1881,76 @@ export class AiAssistantRuntime {
             args = JSON.parse(call.argumentsJson || '{}')
         } catch {
             args = {}
+        }
+
+        // =====================================================================
+        // 联网搜索与网页阅读技能（BYOK：v1/tools/search、v1/tools/fetch 等）
+        // =====================================================================
+        if (call.name === 'web_search' || call.name === 'web_fetch') {
+            if (!profile.allowWebSearchTool) {
+                throw new Error('用户已关闭 AI 助手的「联网搜索与网页抓取」权限')
+            }
+            const cfg = this.configManager.getConfig()
+            if (!cfg.webSearch.enabled) {
+                throw new Error('尚未开启联网搜索技能，请前往「设置 → AI → 联网搜索技能」启用')
+            }
+            const activeChatProfile = this.configManager.resolveProfile('chat', profile.preferredModelId)
+            const activeChatProviderId = activeChatProfile?.providerId || ''
+
+            if (call.name === 'web_search') {
+                const query = typeof args.query === 'string' ? args.query.trim() : ''
+                if (!query) throw new Error('缺少必需参数 query')
+                const count = typeof args.count === 'number' && Number.isFinite(args.count) ? args.count : undefined
+                const needContent = typeof args.need_content === 'boolean' ? args.need_content : undefined
+                const res = await executeWebSearch({
+                    webSearch: cfg.webSearch,
+                    providers: cfg.providers,
+                    activeChatProviderId,
+                    query,
+                    oriQuestion: params.userQuestion,
+                    count,
+                    needContent,
+                    signal,
+                })
+                return {
+                    shortSummary: `命中 ${res.results.length} 条网页结果`,
+                    payloadJson: JSON.stringify({
+                        ok: true,
+                        query: res.query,
+                        resultCount: res.results.length,
+                        results: res.results,
+                    }),
+                }
+            }
+
+            if (call.name === 'web_fetch') {
+                const url = typeof args.url === 'string' ? args.url.trim() : ''
+                if (!url) throw new Error('缺少必需参数 url')
+                const res = await executeWebFetch({
+                    webSearch: cfg.webSearch,
+                    providers: cfg.providers,
+                    activeChatProviderId,
+                    url,
+                    signal,
+                })
+                const lenLabel =
+                    res.content.length >= 1000
+                        ? `${(res.content.length / 1000).toFixed(1)}K 字`
+                        : `${res.content.length} 字`
+                return {
+                    shortSummary: res.title
+                        ? `已读取「${res.title.slice(0, 22)}」（${lenLabel}）`
+                        : `已读取网页（${lenLabel}）`,
+                    payloadJson: JSON.stringify({
+                        ok: true,
+                        url: res.url,
+                        title: res.title,
+                        via: res.via,
+                        truncated: res.truncated,
+                        content: res.content,
+                    }),
+                }
+            }
         }
 
         // =====================================================================

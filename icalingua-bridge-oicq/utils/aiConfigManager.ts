@@ -36,11 +36,25 @@ export type SyncedAiModelSlots = {
 
 export type SyncedAiModelSlot = 'chat' | 'summary' | 'search' | 'briefing'
 
+export type SyncedAiWebSearchFormat = 'tools_search' | 'tavily' | 'bocha' | 'exa' | 'serper' | 'searxng'
+
+export type SyncedAiWebSearchConfig = {
+    enabled: boolean
+    format: SyncedAiWebSearchFormat
+    providerId: string
+    searchEndpointUrl: string
+    fetchEndpointUrl: string
+    apiKey: string
+    maxResults: number
+    includeContent: boolean
+}
+
 export type SyncedAiConfig = {
     version: number
     providers: SyncedAiProviderConfig[]
     profiles: SyncedAiModelProfile[]
     slots: SyncedAiModelSlots
+    webSearch: SyncedAiWebSearchConfig
     updatedAt: number
 }
 
@@ -123,6 +137,45 @@ export const sanitizeAiModelConfig = (raw: unknown): SyncedAiModelConfig => {
         baseUrl: clampString(obj.baseUrl, 512, '').trim().replace(/\/+$/, ''),
         apiKey: clampString(obj.apiKey, 512, '').trim(),
         model: clampString(obj.model, 160, '').trim(),
+    }
+}
+
+export const sanitizeAiWebSearchFormat = (raw: unknown): SyncedAiWebSearchFormat => {
+    const clean = clampString(raw, 32, 'tools_search').trim().toLowerCase()
+    if (clean === 'tavily') return 'tavily'
+    if (clean === 'bocha') return 'bocha'
+    if (clean === 'exa') return 'exa'
+    if (clean === 'serper') return 'serper'
+    if (clean === 'searxng') return 'searxng'
+    return 'tools_search'
+}
+
+export const defaultAiWebSearchConfig = (): SyncedAiWebSearchConfig => ({
+    enabled: false,
+    format: 'tools_search',
+    providerId: '',
+    searchEndpointUrl: '',
+    fetchEndpointUrl: '',
+    apiKey: '',
+    maxResults: 8,
+    includeContent: false,
+})
+
+export const sanitizeAiWebSearchConfig = (raw: unknown, validProviderIds?: Set<string>): SyncedAiWebSearchConfig => {
+    const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+    const rawProviderId = clampString(obj.providerId, 64, '').trim()
+    const providerId = rawProviderId && (!validProviderIds || validProviderIds.has(rawProviderId)) ? rawProviderId : ''
+    const maxRaw = typeof obj.maxResults === 'number' ? obj.maxResults : Number(obj.maxResults)
+    const maxResults = Number.isFinite(maxRaw) ? Math.min(20, Math.max(1, Math.round(maxRaw))) : 8
+    return {
+        enabled: obj.enabled === true,
+        format: sanitizeAiWebSearchFormat(obj.format),
+        providerId,
+        searchEndpointUrl: clampString(obj.searchEndpointUrl, 512, '').trim().replace(/\/+$/, ''),
+        fetchEndpointUrl: clampString(obj.fetchEndpointUrl, 512, '').trim().replace(/\/+$/, ''),
+        apiKey: clampString(obj.apiKey, 512, '').trim(),
+        maxResults,
+        includeContent: obj.includeContent === true,
     }
 }
 
@@ -292,12 +345,15 @@ export const sanitizeAiConfig = (raw: unknown, fallbackUpdatedAt = 0): SyncedAiC
         Number.isFinite(updatedRaw) && updatedRaw > 0
             ? Math.round(updatedRaw)
             : Math.max(0, Math.round(fallbackUpdatedAt))
+    const validProviderIds = new Set(providers.map((p) => p.id))
+    const webSearch = sanitizeAiWebSearchConfig(obj.webSearch, validProviderIds)
 
     return {
         version: AI_CONFIG_VERSION,
         providers,
         profiles,
         slots,
+        webSearch,
         updatedAt,
     }
 }
@@ -384,6 +440,7 @@ export class AiConfigManager {
             providers: this.state.providers.map((p) => ({ ...p })),
             profiles: this.state.profiles.map((p) => ({ ...p, config: { ...p.config } })),
             slots: { ...this.state.slots },
+            webSearch: { ...this.state.webSearch },
             updatedAt: this.state.updatedAt,
         }
     }

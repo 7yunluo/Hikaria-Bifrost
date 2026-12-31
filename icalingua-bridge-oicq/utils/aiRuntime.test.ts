@@ -7,6 +7,7 @@ import type Message from '@icalingua/types/Message'
 import type Room from '@icalingua/types/Room'
 import type StorageProvider from '@icalingua/types/StorageProvider'
 import { AiConfigManager } from './aiConfigManager'
+import { executeWebFetch, executeWebSearch, resolveWebSearchEndpoints } from './aiWebSearchClient'
 import { AiAssistantSyncManager } from './aiAssistantSyncManager'
 import { AiAssistantRuntime, findDueBriefingSlot } from './aiAssistantRuntime'
 import {
@@ -348,4 +349,135 @@ test('AiAssistantRuntime executes tools, drains queue, and runs scheduled briefi
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
+})
+
+test('aiWebSearchClient resolves v1/tools/search + v1/tools/fetch from provider and executes multi-format search', async () => {
+    const providers = [
+        {
+            id: 'p_77',
+            name: '77API',
+            apiFormat: 'openai_compatible' as const,
+            baseUrl: 'http://10.10.1.8:3001/v1',
+            apiKey: 'sk-test-77',
+        },
+    ]
+
+    // Auto-derive /v1/tools/search and /v1/tools/fetch from provider baseUrl
+    const resolved = resolveWebSearchEndpoints(
+        {
+            enabled: true,
+            format: 'tools_search',
+            providerId: 'p_77',
+            searchEndpointUrl: '',
+            fetchEndpointUrl: '',
+            apiKey: '',
+            maxResults: 6,
+            includeContent: false,
+        },
+        providers,
+    )
+    assert.ok(resolved)
+    assert.equal(resolved.searchUrl, 'http://10.10.1.8:3001/v1/tools/search')
+    assert.equal(resolved.fetchUrl, 'http://10.10.1.8:3001/v1/tools/fetch')
+    assert.equal(resolved.apiKey, 'sk-test-77')
+
+    const calls: Array<{ url: string; body: string; auth: string }> = []
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input)
+        const headers = (init?.headers || {}) as Record<string, string>
+        calls.push({ url, body: String(init?.body || ''), auth: headers.Authorization || '' })
+        if (url.endsWith('/tools/search')) {
+            return new Response(
+                JSON.stringify({
+                    results: [
+                        {
+                            title: 'DeepSeek V4 Release Notes',
+                            url: 'https://api-docs.deepseek.com/v4',
+                            snippet: 'DeepSeek V4 search API overview',
+                            summary: 'Full overview of /v1/tools/search and /v1/tools/fetch.',
+                            content: '',
+                            date: '2026-10-17',
+                            rerank_score: 2.6,
+                        },
+                    ],
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+            )
+        }
+        if (url.endsWith('/tools/fetch')) {
+            return new Response(
+                JSON.stringify({
+                    title: 'DeepSeek V4 Release Notes',
+                    content: '# DeepSeek V4\n\nSupports `/v1/tools/search` and `/v1/tools/fetch`.',
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } },
+            )
+        }
+        return new Response('not found', { status: 404 })
+    }) as typeof fetch
+
+    const searchRes = await executeWebSearch({
+        webSearch: {
+            enabled: true,
+            format: 'tools_search',
+            providerId: 'p_77',
+            searchEndpointUrl: '',
+            fetchEndpointUrl: '',
+            apiKey: '',
+            maxResults: 5,
+            includeContent: false,
+        },
+        providers,
+        query: 'DeepSeek V4 tools/search',
+        oriQuestion: 'DeepSeek V4 怎么用 search API？',
+        fetchFn: mockFetch,
+    })
+    assert.equal(searchRes.results.length, 1)
+    assert.equal(searchRes.results[0].title, 'DeepSeek V4 Release Notes')
+    assert.equal(calls[0].url, 'http://10.10.1.8:3001/v1/tools/search')
+    assert.equal(calls[0].auth, 'Bearer sk-test-77')
+    const sentPayload = JSON.parse(calls[0].body)
+    assert.equal(sentPayload.query, 'DeepSeek V4 tools/search')
+    assert.equal(sentPayload.ori_question, 'DeepSeek V4 怎么用 search API？')
+    assert.equal(sentPayload.count, 5)
+
+    const fetchRes = await executeWebFetch({
+        webSearch: {
+            enabled: true,
+            format: 'tools_search',
+            providerId: 'p_77',
+            searchEndpointUrl: '',
+            fetchEndpointUrl: '',
+            apiKey: '',
+            maxResults: 5,
+            includeContent: false,
+        },
+        providers,
+        url: 'https://api-docs.deepseek.com/v4',
+        fetchFn: mockFetch,
+    })
+    assert.equal(fetchRes.via, 'tools_fetch')
+    assert.equal(fetchRes.title, 'DeepSeek V4 Release Notes')
+    assert.match(fetchRes.content, /\/v1\/tools\/search/)
+
+    // Direct fallback SSRF guard blocks private/loopback IPs when no tools/fetch endpoint is configured
+    await assert.rejects(
+        () =>
+            executeWebFetch({
+                webSearch: {
+                    enabled: true,
+                    format: 'tavily',
+                    providerId: '',
+                    searchEndpointUrl: 'https://api.tavily.com/search',
+                    fetchEndpointUrl: '',
+                    apiKey: 'tvly-test',
+                    maxResults: 5,
+                    includeContent: false,
+                },
+                providers: [],
+                url: 'http://127.0.0.1:6789/ping',
+                fetchFn: mockFetch,
+            }),
+        /禁止直接抓取/,
+    )
 })

@@ -29,7 +29,8 @@ import {
     type ScheduledMessageUpdateInput,
 } from '../utils/scheduledMessageManager'
 import { getAiAssistantSyncManager } from '../utils/aiAssistantSyncManager'
-import { getAiConfigManager, sanitizeAiModelConfig } from '../utils/aiConfigManager'
+import { getAiConfigManager, sanitizeAiModelConfig, sanitizeAiWebSearchConfig } from '../utils/aiConfigManager'
+import { testWebSearchConfig } from '../utils/aiWebSearchClient'
 import { getAiAssistantRuntime } from '../utils/aiAssistantRuntime'
 import { getAiWorkspaceManager } from '../utils/aiWorkspaceManager'
 import { getAiWorkspaceTerminal } from '../utils/aiWorkspaceTerminal'
@@ -1036,6 +1037,41 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
             resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
         }
     })
+    socket.on(
+        'aiWebSearchTest',
+        async (payload: { webSearch?: unknown; query?: unknown } | undefined, resolve?: (res: unknown) => void) => {
+            if (typeof resolve !== 'function') return
+            try {
+                const cfg = getAiConfigManager(config.aiConfigFile).getConfig()
+                const validProviderIds = new Set(cfg.providers.map((p) => p.id))
+                const candidate =
+                    payload && typeof payload === 'object' && payload.webSearch !== undefined
+                        ? sanitizeAiWebSearchConfig(payload.webSearch, validProviderIds)
+                        : payload && typeof payload === 'object'
+                          ? sanitizeAiWebSearchConfig(payload, validProviderIds)
+                          : cfg.webSearch
+                const activeChat = getAiConfigManager(config.aiConfigFile).resolveProfile('chat')
+                const query = typeof payload?.query === 'string' ? payload.query : ''
+                const result = await testWebSearchConfig({
+                    webSearch: candidate,
+                    providers: cfg.providers,
+                    activeChatProviderId: activeChat?.providerId || '',
+                    query,
+                })
+                resolve(result)
+            } catch (error) {
+                resolve({
+                    ok: false,
+                    message: error instanceof Error ? error.message : String(error),
+                    resolvedSearchUrl: '',
+                    resolvedFetchUrl: '',
+                    resultCount: 0,
+                    topTitle: '',
+                    durationMs: 0,
+                })
+            }
+        },
+    )
 
     socket.on('aiAssistantRuntimeGetState', (resolve?: (res: unknown) => void) => {
         if (typeof resolve !== 'function') return
