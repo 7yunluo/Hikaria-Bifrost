@@ -1,15 +1,19 @@
 {
-  "name": "icalingua-plus-plus",
+  "name": "hikaria-bifrost",
+  "license": "AGPL-3.0",
+  "repository": "https://github.com/7yunluo/Hikaria-Bifrost.git",
+  "author": "The Icalingua++ Authors <Icalinguaplusplus@protonmail.com>",
+  "contributors": [
+    "7Yunluo <62724475+7yunluo@users.noreply.github.com>",
+    "Clansty <i@gao4.pw>"
+  ],
   "workspaces": [
-    "icalingua",
     "icalingua-bridge-oicq",
     "packages/*"
   ],
   "dependencies": {
-    "@actions/core": "1.11.1",
     "@icalingua/storage-providers": "workspace:*",
     "@icalingua/types": "workspace:*",
-    "icalingua": "workspace:*",
     "icalingua-bridge-oicq": "workspace:*"
   },
   "packageManager": "pnpm@10.34.4",
@@ -22,9 +26,6 @@
     "prepare": "husky install"
   },
   "lint-staged": {
-    "icalingua/**/*": [
-      "prettier --write"
-    ],
     "icalingua-bridge-oicq/**/*": [
       "prettier --write"
     ],

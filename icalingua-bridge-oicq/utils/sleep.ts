@@ -1,1 +1,1 @@
-../../icalingua/src/utils/sleep.ts
+export default (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))

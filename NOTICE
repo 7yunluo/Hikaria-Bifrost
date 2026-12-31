@@ -1,0 +1,69 @@
+Hikaria-Bifröst
+Copyright and Attribution Notice
+
+This project (Hikaria-Bifröst) is a derivative work based on
+Icalingua-plus-plus (https://github.com/Icalingua-plus-plus/Icalingua-plus-plus),
+specifically branched from upstream commit:
+  c1e09d446cb9ae420d305c75a2402b19da87ca76 (2026-11-26)
+
+LICENSE
+-------
+Hikaria-Bifröst is licensed under the GNU Affero General Public License v3.0
+(AGPL-3.0). See the accompanying LICENSE file for the complete license text.
+In accordance with AGPL-3.0, modified versions, redistributions, and network
+services based on this software must make the complete corresponding source
+code available under AGPL-3.0.
+
+ORIGINAL AUTHORS
+----------------
+- Icalingua++ / icalingua-bridge-oicq / @icalingua/types / @icalingua/storage-providers:
+  The Icalingua++ Authors <Icalinguaplusplus@protonmail.com>
+  https://github.com/Icalingua-plus-plus/Icalingua-plus-plus
+
+DERIVATIVE WORK MAINTAINERS & CONTRIBUTORS
+------------------------------------------
+- 7Yunluo <62724475+7yunluo@users.noreply.github.com>
+  Hikaria-Bifröst customization, Bridge extensions, server-side AI runtime,
+  multi-keyword search, scheduled messages, send deduplication, QSign controls,
+  and Hikaria-Voice-Sidecar.
+- Clansty <i@gao4.pw>
+  LuckyLilliaBot plugin packaging (llbot-plugin), llbotNtAdapter (NTQQ direct
+  adapter), node:sqlite compatibility, sticker/draft/notification sync,
+  Milky SSE auth fixes, server identity naming, and PRs #1–#5.
+
+PROMINENT NOTICE OF MODIFICATIONS (AGPL-3.0 Section 5a)
+-------------------------------------------------------
+Modified and extended between 2026-11 and 2026-12-31 by 7Yunluo and contributors:
+- Added capability negotiation (authSucceed), server identity reporting
+  ("Hikaria-Bifrost"), and local Ed25519 keygen script (keygen.mjs).
+- Added server-side AI runtime, BYOK multi-model configuration, cross-device
+  assistant sync, message queueing, 24x7 briefing scheduling, group summaries,
+  and AI global search.
+- Added multi-keyword clustered search (searchMessagesMulti), persistent
+  scheduled messages, clientMsgId send deduplication & status query, QSign
+  priority/timeout controls, and group reaction member tracking.
+- Added cross-device sticker & draft sync, room notification mode & SQL schema
+  migrations up to v27, message calendar indexing, history sync progress/cancel,
+  removeMessages, self-recall replacement, and profile/group/social APIs.
+- Added SHA-256 upload deduplication cache, QQNT native video/group file
+  Highway uploads, custom image preview text, PCM WAV direct SILK encoding,
+  and optional Hikaria-Voice-Sidecar (1v1 & group voice calls).
+- Added llbot-plugin (LuckyLilliaBot embedded plugin) with llbotNtAdapter,
+  node:sqlite FTS5 support, QQ Flash Transfer v2, makeForward, and automatic
+  voice transcription.
+- Removed the upstream Electron desktop client (icalingua/), art-src/, pkgres/,
+  icalingua-noctalia-plugin/, and desktop-only CI/configuration files to
+  maintain Hikaria-Bifröst as a standalone Bridge repository.
+- Migrated parseForwardCard helper into icalingua-bridge-oicq/tests/helpers/
+  forwardMessage.ts and materialized 9 former symlinks (registerFileMgrHandler,
+  createRoom, formatDate, getAvatarUrl, getImageUrlByMd5, gfsTokenManager, mime,
+  sleep, streamToBuffer) into standalone files under icalingua-bridge-oicq/.
+
+THIRD-PARTY NOTICES
+-------------------
+- External dependencies retain their respective licenses (e.g.,
+  oicq-icalingua-plus-plus, silk-ilpp, @noble/ed25519, socket.io, etc.).
+- Bundled third-party copyright notices inside
+  icalingua-bridge-oicq/static/file-manager/assets/vendor.8788b689.js
+  (including React / Facebook, Inc. and classnames / Jed Watson) are
+  preserved verbatim.

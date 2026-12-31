@@ -3,8 +3,12 @@
     "version": "2.26.10",
     "protocolVersion": "2.26.10",
     "main": "index.ts",
-    "repository": "https://github.com/Icalingua-plus-plus/Icalingua-plus-plus.git",
+    "repository": "https://github.com/7yunluo/Hikaria-Bifrost.git",
     "author": "The Icalingua++ Authors <Icalinguaplusplus@protonmail.com>",
+    "contributors": [
+        "7Yunluo <62724475+7yunluo@users.noreply.github.com>",
+        "Clansty <i@gao4.pw>"
+    ],
     "license": "AGPL-3.0",
     "scripts": {
         "start": "node build",

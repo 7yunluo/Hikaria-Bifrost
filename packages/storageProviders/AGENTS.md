@@ -2,20 +2,19 @@
 
 ## OVERVIEW
 
-`@icalingua/storage-providers` implements the `StorageProvider` interface for persisting chat data across multiple database backends.
+`@icalingua/storage-providers` implements the `StorageProvider` interface for persisting chat data across multiple database backends in Hikaria-Bifröst.
 
 ## IMPLEMENTATIONS
 
 | File | Database | Notes |
-|------|----------|-------|
-| `SQLStorageProvider.ts` | SQLite (default), MySQL, PostgreSQL | Uses knex query builder. Most complex implementation. |
-| `MongoStorageProvider.ts` | MongoDB | Native driver. Used by Bridge deployments. |
-| `RedisStorageProvider.ts` | Redis | ioredis client. Minimal/legacy support. |
+| --- | --- | --- |
+| `SQLStorageProvider.ts` | SQLite (default, `better-sqlite3` or `node:sqlite`), MySQL, PostgreSQL | Uses knex query builder and optional worker + FTS5 search index (`SQLiteMessageSearchIndex.ts`). |
+| `MongoStorageProvider.ts` | MongoDB | Native driver. |
+| `RedisStorageProvider.ts` | Redis | ioredis client. |
 
 ## NOTES
 
-- SQLite is the default and most common choice for desktop clients
-- SQL schema migrations live in `SQLUpgradeScript/` (17 migration files, v0 to v17)
-- This package uses TypeScript composite builds with a reference to `../types`
-- Consumed by both `icalingua` (main process) and `icalingua-bridge-oicq`
-- When modifying SQL schema, add a new migration script following the `NtoN+1.ts` naming convention
+- SQL schema migrations live in `SQLUpgradeScript/` (27 migration files, v0 to v27).
+- Uses TypeScript composite builds referencing `../types`.
+- Consumed by `icalingua-bridge-oicq` and `llbot-plugin`.
+- When modifying SQL schema, add a new migration script following the `NtoN+1.ts` naming convention.

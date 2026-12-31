@@ -1,10 +1,8 @@
 # Hikaria-Bifröst Bridge（`icalingua-bridge-oicq`）
 
-[![GitHub package.json dependency version (prod)](https://img.shields.io/github/package-json/dependency-version/Icalingua-plus-plus/Icalingua-plus-plus/oicq-icalingua-plus-plus?filename=icalingua-bridge-oicq%2Fpackage.json)](https://github.com/takayama-lily/oicq)
+基于 [Icalingua-plus-plus](https://github.com/Icalingua-plus-plus/Icalingua-plus-plus)（基线 `c1e09d44`）的 **Hikaria-Bifröst** 定制 Bridge 服务，用于连接 **Hikaria**（Android / Desktop）及兼容 Icalingua Socket.IO 协议的客户端与 QQ 上游协议（内置 `oicq`、可选 `milky` / `onebot`，以及用于 `llbot-plugin` 的 `llbotNtAdapter`）。
 
-基于 [Icalingua-plus-plus](https://github.com/Icalingua-plus-plus/Icalingua-plus-plus) 的 **Hikaria-Bifröst** 定制 Bridge 服务，用于连接 **Hikaria**（Android / Desktop）及兼容 Icalingua Socket.IO 协议的客户端与 QQ 上游协议（内置 `oicq` 或可选 `milky` / `onebot`）。
-
-相比上游，本分支新增了能力协商、表情包与草稿跨设备同步、按日消息日历索引、群管理/精华/荣誉/好友/个人资料接口、SHA-256 秒传缓存与 QQNT 视频/群文件 Highway 上传、SILK 语音编码、通知模式同步以及可选的 **Hikaria-Voice**（私聊 + 群语音）实时通话模块。完整差异清单见根目录 [../README.md](../README.md)。
+相比上游，本服务新增了服务端能力协商、服务端 AI 运行时与跨端同步、多关键词聚类检索、持久化定时消息、`clientMsgId` 发送幂等去重与 QSign 调度、表情回应成员查询、表情包与草稿跨设备同步、按日消息日历索引、群管理/精华/荣誉/好友/个人资料接口、SHA-256 秒传缓存与 QQNT 视频/群文件 Highway 上传、PCM WAV 直通 SILK 编码、通知模式同步以及可选的 **Hikaria-Voice**（私聊 + 群语音）实时通话模块。完整差异与开源署名清单见根目录 [../README.md](../README.md) 与 [../NOTICE](../NOTICE)。
 
 > [!CAUTION]
 > **警告**：若需在公网或不可信网络中连接 Bridge，**请务必使用 HTTPS 反向代理**（否则聊天记录、凭据等流量将以明文传输）。  
@@ -62,7 +60,7 @@
 ### Docker 部署（从本仓库构建）
 
 > [!IMPORTANT]
-> 仓库内的 `docker-compose.yml` 默认仍指向未包含 Hikaria-Bifröst 定制功能的上游镜像标签。部署时请先在**仓库根目录**构建本地镜像，再将 `docker-compose.yml` 的 `image:` 改为 `hikaria-bifrost:local`。
+> 仓库内的 `docker-compose.yml` 默认使用本地构建的镜像标签 `hikaria-bifrost:local`（也可取消其中 `build: ..` 注释直接构建），避免误拉取未包含 Hikaria-Bifröst 定制功能的上游镜像。
 
 1. 在**仓库根目录**构建镜像：
 
@@ -72,7 +70,7 @@
 
 2. 准备部署目录，复制本目录下的 `docker-compose.yml` 和 `config.yaml`：
 
-    - 将 `docker-compose.yml` 中的 `image:` 改为 `hikaria-bifrost:local`（可按需修改容器名、映射端口与网络）。
+    - 可按需调整 `docker-compose.yml` 中的容器名、映射端口与网络。
     - 生成 Ed25519 密钥对并写入 `config.yaml`：
 
         ```bash
@@ -122,6 +120,10 @@
 | `uploadCacheTtlMs` | `number?` | 可选；秒传缓存过期时间（默认 `86400000` ms，即 24 小时） |
 | `stickerSyncDir` | `string?` | 可选；跨设备表情包同步目录（默认 `data/stickers`） |
 | `draftSyncFile` | `string?` | 可选；跨设备草稿同步文件路径（默认 `data/drafts.json`） |
+| `scheduledMessagesFile` | `string?` | 可选；定时消息持久化文件路径（默认 `data/scheduled_messages.json`） |
+| `scheduledMediaDir` | `string?` | 可选；定时消息附件持久化目录（默认 `data/scheduled_media`） |
+| `aiAssistantSyncFile` | `string?` | 可选；AI 助手跨端同步持久化文件路径（默认 `data/ai_assistant.json`） |
+| `aiConfigFile` | `string?` | 可选；服务端 BYOK AI 模型配置文件路径（默认 `data/ai_config.json`，权限 `0600`） |
 | `autoSyncNotificationSettings` | `boolean?` | `false`（是否在上线时自动全量同步已有会话的 QQ 通知设置，避免覆盖本地自定义配置；新群聊/私聊首次出现时始终会即时获取 QQ 免打扰设置） |
 | `voiceSidecar` | `object?` | 可选；**Hikaria-Voice** Sidecar 接入配置（详见下方章节） |
 
@@ -197,7 +199,8 @@ privateKey: '<对应的 Ed25519 私钥>'
 | 方法 / 路径 | 说明 |
 | --- | --- |
 | `GET /ping` | 健康检查，返回 `{"code":"200","status":"success","data":"pong"}` |
-| `POST /api/:token/sendMessage` | 基于临时令牌的消息发送接口（JSON 上限 `100mb`） |
+| `POST /api/:token/sendMessage` | 基于临时令牌的消息发送接口（JSON 上限 `100mb`，支持 `clientMsgId` 幂等去重） |
+| `POST /api/:token/scheduledMessages` | 基于临时令牌创建持久化定时消息（JSON 上限 `100mb`） |
 | `GET / PUT /api/sticker-sync/file` | 表情包同步文件读写（需 `X-Sticker-Token` 请求头，PUT 上限 `16mb`） |
 | `GET /file-manager` | 群文件管理器静态资源入口 |
 | `GET /records` | 语音文件静态访问路径 |

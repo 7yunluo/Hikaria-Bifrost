@@ -2,7 +2,7 @@ const assert = require('node:assert/strict')
 
 const { milkyToOicqSegment } = require('../utils/milkySegmentConverter')
 const createProcessMessage = require('../utils/processMessage').default
-const { parseForwardCard } = require('../../icalingua/src/renderer/components/vac-mod/utils/forwardMessage')
+const { parseForwardCard } = require('./helpers/forwardMessage')
 
 async function run() {
     const segment = {
