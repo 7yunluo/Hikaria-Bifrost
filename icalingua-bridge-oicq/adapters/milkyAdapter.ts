@@ -14,6 +14,7 @@ import { inferNotifyMode, normalizeNotifyMode, notifyModeToPriority, priorityToN
 import { cleanProfileText } from '../utils/cleanProfileText'
 import axios from 'axios'
 import ChatGroup from '@icalingua/types/ChatGroup'
+import { executeMultiKeywordSearch, type MultiKeywordSearchRequest } from '../utils/multiKeywordSearch'
 import clients from '../utils/clients'
 import { removeMessagesFromStorage } from '../utils/removeMessagesHelper'
 import { createSelfRecallTracker, handleSelfRecalledMessage, isRecalledBySelf } from '../utils/selfRecallHelper'
@@ -2418,6 +2419,9 @@ const adapter: typeof oicqAdapter = {
             )) || []
         await processMessagesRkey(messages)
         callback(messages)
+    },
+    async searchMessagesMulti(request: MultiKeywordSearchRequest) {
+        return executeMultiKeywordSearch(storage, request)
     },
     addRoom(room: Room) {
         return storage.addRoom(room)

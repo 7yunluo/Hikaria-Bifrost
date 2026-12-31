@@ -184,6 +184,7 @@ export const startBridgeServer = async (
                             registerSocketHandlers(io, socket, adapter)
                             socket.emit('authSucceed', {
                                 searchCursor: true,
+                                multiKeywordSearch: true,
                                 historyCursor: true,
                                 stickerSync: true,
                                 draftSync: true,

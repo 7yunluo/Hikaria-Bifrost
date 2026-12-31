@@ -39,6 +39,7 @@ import {
 import type { SendMessageAck, SendMessageStatusResult } from '@icalingua/types/SendMessageParams'
 import type SendMessageParams from '@icalingua/types/SendMessageParams'
 import { sendMessageDedup } from '../utils/sendMessageDedup'
+import type { MultiKeywordSearchRequest, MultiKeywordSearchResponse } from '../utils/multiKeywordSearch'
 import registerVoiceHandlers from './registerVoiceHandlers'
 
 const isMessagePaginationValid = (page: MessagePagination): boolean =>
@@ -208,6 +209,38 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
                 socket,
                 resolve,
             )
+        },
+    )
+    socket.on(
+        'searchMessagesMulti',
+        async (
+            request: MultiKeywordSearchRequest | undefined,
+            resolve?: (value: MultiKeywordSearchResponse) => void,
+        ) => {
+            if (typeof resolve !== 'function') return
+            try {
+                if (typeof adapter.searchMessagesMulti !== 'function') {
+                    resolve({
+                        ok: false,
+                        indexReady: false,
+                        totalHits: 0,
+                        elapsedMs: 0,
+                        clusters: [],
+                        error: '当前 Bridge 适配器不支持多关键词批量检索',
+                    })
+                    return
+                }
+                resolve(await adapter.searchMessagesMulti(request || {}))
+            } catch (error) {
+                resolve({
+                    ok: false,
+                    indexReady: false,
+                    totalHits: 0,
+                    elapsedMs: 0,
+                    clusters: [],
+                    error: error instanceof Error ? error.message : String(error),
+                })
+            }
         },
     )
     socket.on('getFirstUnreadRoom', adapter.getFirstUnreadRoom)

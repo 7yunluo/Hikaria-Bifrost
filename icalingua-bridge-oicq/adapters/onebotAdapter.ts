@@ -15,6 +15,7 @@ import { cleanProfileText } from '../utils/cleanProfileText'
 import ChatGroup from '@icalingua/types/ChatGroup'
 import { FavoriteRequest, FavoriteResponse } from '@icalingua/types/Favorites'
 import { SelfProfileActionResult, SelfProfileResponse } from '@icalingua/types/SelfProfile'
+import { executeMultiKeywordSearch, type MultiKeywordSearchRequest } from '../utils/multiKeywordSearch'
 import clients from '../utils/clients'
 import { removeMessagesFromStorage } from '../utils/removeMessagesHelper'
 import { createSelfRecallTracker, handleSelfRecalledMessage, isRecalledBySelf } from '../utils/selfRecallHelper'
@@ -2223,6 +2224,9 @@ const adapter: typeof oicqAdapter = {
             }
         }
         callback(messages)
+    },
+    async searchMessagesMulti(request: MultiKeywordSearchRequest) {
+        return executeMultiKeywordSearch(storage, request)
     },
     addRoom(room: Room) {
         return storage.addRoom(room)

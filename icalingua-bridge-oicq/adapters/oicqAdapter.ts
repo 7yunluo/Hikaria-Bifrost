@@ -99,6 +99,7 @@ import path from 'path'
 import { Socket } from 'socket.io'
 import { config, saveUserConfig, userConfig } from '../providers/configManager'
 import { broadcast, broadcastDatabaseUpgradeProgress } from '../providers/socketIoProvider'
+import { executeMultiKeywordSearch, type MultiKeywordSearchRequest } from '../utils/multiKeywordSearch'
 import clients from '../utils/clients'
 import createRoom from '../utils/createRoom'
 import formatDate from '../utils/formatDate'
@@ -2965,6 +2966,9 @@ const adapter = {
         // 替换消息中的 rkey
         await processMessagesRkey(messages)
         callback(messages)
+    },
+    async searchMessagesMulti(request: MultiKeywordSearchRequest) {
+        return executeMultiKeywordSearch(storage, request)
     },
     reLogin() {
         if (!bot || !botLifecycle.isCurrentBot(bot)) {

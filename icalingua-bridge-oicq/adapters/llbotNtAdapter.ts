@@ -30,6 +30,7 @@ import type {
 } from '@icalingua/types/Message'
 import type MessagePageOptions from '@icalingua/types/MessagePage'
 import type { MessagePagination, MessageSearchPagination } from '@icalingua/types/MessagePage'
+import { executeMultiKeywordSearch, type MultiKeywordSearchRequest } from '../utils/multiKeywordSearch'
 
 type GroupEssenceActionResult = { ok: boolean; error?: string }
 type GroupEssenceListResult = { ok: boolean; messages?: any[]; isEnd?: boolean; error?: string }
@@ -3975,6 +3976,9 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 )) || []
             await processMessagesRkey(messages)
             safeCall(callback, messages)
+        },
+        async searchMessagesMulti(request: MultiKeywordSearchRequest) {
+            return executeMultiKeywordSearch(storage, request)
         },
         updateMessage(roomId: number, messageId: string, message: object) {
             return storage?.updateMessage(roomId, messageId, message)
