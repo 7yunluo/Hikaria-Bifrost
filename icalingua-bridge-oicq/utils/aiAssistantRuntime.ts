@@ -140,6 +140,7 @@ const defaultProfile = (): SyncedAiAssistantProfile => ({
     maxContextMessages: 20,
     customPersonas: [],
     followUpMode: 'queue',
+    displayStyle: 'bubble',
     pinned: true,
     muted: false,
     allowListChatsTool: true,
@@ -317,6 +318,7 @@ const describeToolCall = (name: string, argsJson: string): string => {
         return q ? `检索「${q.slice(0, 20)}」` : '检索聊天记录'
     }
     if (name === 'get_message_context') return '展开消息上下文'
+    if (name === 'view_chat_images') return '查看聊天图片'
     const shortPath = (p: unknown): string => {
         if (typeof p !== 'string') return ''
         const clean = p.trim().replace(/\\/g, '/')
@@ -356,6 +358,10 @@ const describeToolCall = (name: string, argsJson: string): string => {
     if (name === 'workspace_send_file') {
         const p = shortPath(args.path)
         return p ? `发送文件「${p}」` : '发送工作区文件'
+    }
+    if (name === 'workspace_view_image') {
+        const p = shortPath(args.path)
+        return p ? `查看图片「${p}」` : '查看工作区图片'
     }
     return `调用工具 ${name}`
 }
@@ -415,6 +421,11 @@ const buildEnabledTools = (
                         description: '总结详略程度：concise 或 detailed',
                         enumValues: ['concise', 'detailed'],
                     },
+                    {
+                        name: 'include_images',
+                        type: 'boolean',
+                        description: '可选：是否附带聊天中的图片一起多模态总结（需要当前模型支持看图），默认 false',
+                    },
                 ],
             })
         }
@@ -435,16 +446,33 @@ const buildEnabledTools = (
             })
         }
         if (profile.allowReadMessagesTool) {
-            tools.push({
-                name: 'get_message_context',
-                description: '展开某条已定位消息的前后若干条对话上下文。',
-                parameters: [
-                    { name: 'room_id', type: 'integer', description: '会话 roomId', required: true },
-                    { name: 'message_id', type: 'string', description: '锚点消息 messageId', required: true },
-                    { name: 'before', type: 'integer', description: '向前读取条数，默认 8' },
-                    { name: 'after', type: 'integer', description: '向后读取条数，默认 8' },
-                ],
-            })
+            tools.push(
+                {
+                    name: 'get_message_context',
+                    description: '展开某条已定位消息的前后若干条对话上下文。',
+                    parameters: [
+                        { name: 'room_id', type: 'integer', description: '会话 roomId', required: true },
+                        { name: 'message_id', type: 'string', description: '锚点消息 messageId', required: true },
+                        { name: 'before', type: 'integer', description: '向前读取条数，默认 8' },
+                        { name: 'after', type: 'integer', description: '向后读取条数，默认 8' },
+                    ],
+                },
+                {
+                    name: 'view_chat_images',
+                    description:
+                        '查看指定群聊或私聊消息中包含的图片画面（单次最多查看 4 张）。当 get_chat_messages 或 get_message_context 返回的消息带有 imageCount > 0 且用户想了解图片内容时调用。',
+                    parameters: [
+                        { name: 'room_id', type: 'integer', description: '会话 roomId', required: true },
+                        {
+                            name: 'message_ids',
+                            type: 'array',
+                            description: '包含图片的 messageId 列表（最多 4 条）',
+                            arrayItemType: 'string',
+                            required: true,
+                        },
+                    ],
+                },
+            )
         }
     }
 
@@ -555,6 +583,14 @@ const buildEnabledTools = (
                     { name: 'caption', type: 'string', description: '可选：文件简短说明' },
                 ],
             },
+            {
+                name: 'workspace_view_image',
+                description: '直接查看助手工作区中的图片文件（PNG/JPEG/WebP/GIF，或 ZIP 压缩包内的图片）画面内容。',
+                parameters: [
+                    { name: 'path', type: 'string', description: '工作区图片或 ZIP 相对路径', required: true },
+                    { name: 'zip_entry', type: 'string', description: '可选：当 path 为 .zip 时，指定包内图片路径' },
+                ],
+            },
         )
     }
     return tools
@@ -574,7 +610,7 @@ const buildAgentSystemPrompt = (
             '',
             '你可以使用内置只读工具访问用户的 Hikaria 聊天记录（绝不能也不会代发任何 QQ 消息）：',
             '- 当用户询问某个群/好友聊了什么、要总结聊天、或模糊查找历史消息时，请主动调用对应工具查证后再回答，不要凭空猜测。',
-            '- 不确定群聊的 room_id 时，先调用 list_chats 查找。',
+            '- 不确定群聊的 room_id 时，先调用 list_chats 查找；当消息记录中出现 `imageCount > 0` 且用户询问图片内容时，可调用 `view_chat_images` 查看图片画面。',
             '- 当你在最终回复中提及具体聊天记录或关键结论时，使用工具返回的 jumpUrl 生成可点击 Markdown 链接，例如 [群名·关键点](hikaria://jump/-123456/msgId)，仅保留关键节点链接，避免每句话都堆满链接。',
             '- 使用清晰易读的中文 Markdown 回复。',
         )
@@ -618,13 +654,34 @@ const buildContextTurns = (
 
     const selectedRev: LlmChatTurn[] = []
     let used = 0
+    let remainingHistoryImages = Math.max(0, 4 - latestUserImages.length)
     for (let i = afterDivider.length - 1; i >= 0; i--) {
         const msg = afterDivider[i]
         let cand: LlmChatTurn | null = null
         if (msg.role === 'user') {
             const hasFiles = Array.isArray(msg.fileAttachments) && msg.fileAttachments.length > 0
-            if (msg.content.trim() || msg.imagePreviews.length > 0 || hasFiles) {
-                cand = { role: 'user', text: appendFilesContext(msg.content, msg.fileAttachments) }
+            const hasImgs = Array.isArray(msg.imagePreviews) && msg.imagePreviews.length > 0
+            if (msg.content.trim() || hasImgs || hasFiles) {
+                let histImgs: LlmImageAttachment[] | undefined = undefined
+                if (hasImgs && remainingHistoryImages > 0) {
+                    const take = msg.imagePreviews.slice(0, remainingHistoryImages)
+                    histImgs = take.map((p) => ({
+                        label: p.label,
+                        mimeType: p.mimeType,
+                        base64Data: p.base64Data,
+                    }))
+                    remainingHistoryImages -= histImgs.length
+                }
+                const baseText =
+                    msg.content.trim() ||
+                    (hasImgs && (!histImgs || histImgs.length === 0)
+                        ? `[用户曾发送 ${msg.imagePreviews.length} 张图片]`
+                        : '')
+                cand = {
+                    role: 'user',
+                    text: appendFilesContext(baseText, msg.fileAttachments),
+                    ...(histImgs && histImgs.length > 0 ? { images: histImgs } : {}),
+                }
             }
         } else if (msg.role === 'assistant' || msg.role === 'briefing') {
             const hasFiles = Array.isArray(msg.fileAttachments) && msg.fileAttachments.length > 0
@@ -797,15 +854,21 @@ export class AiAssistantRuntime {
         if (!Array.isArray(raw)) return []
         const out: LlmImageAttachment[] = []
         for (const item of raw) {
-            if (out.length >= 4) break
+            if (out.length >= 6) break
             if (!item || typeof item !== 'object') continue
             const obj = item as Record<string, unknown>
             const b64 = typeof obj.base64Data === 'string' ? obj.base64Data.trim() : ''
-            if (!b64) continue
+            if (!b64 || b64.length > 1_200_000) continue
+            const wRaw = typeof obj.width === 'number' ? obj.width : Number(obj.width)
+            const hRaw = typeof obj.height === 'number' ? obj.height : Number(obj.height)
+            const width = Number.isFinite(wRaw) && wRaw > 0 ? Math.min(16384, Math.round(wRaw)) : undefined
+            const height = Number.isFinite(hRaw) && hRaw > 0 ? Math.min(16384, Math.round(hRaw)) : undefined
             out.push({
                 label: typeof obj.label === 'string' ? obj.label.slice(0, 80) : `图片 ${out.length + 1}`,
                 mimeType: typeof obj.mimeType === 'string' && obj.mimeType.trim() ? obj.mimeType.trim() : 'image/jpeg',
                 base64Data: b64,
+                ...(width ? { width } : {}),
+                ...(height ? { height } : {}),
             })
         }
         return out
@@ -1048,6 +1111,8 @@ export class AiAssistantRuntime {
             label: p.label,
             mimeType: p.mimeType,
             base64Data: p.base64Data,
+            ...(p.width ? { width: p.width } : {}),
+            ...(p.height ? { height: p.height } : {}),
         }))
 
         this.launchAgentRun({
@@ -1061,7 +1126,7 @@ export class AiAssistantRuntime {
                 userMsg.content ||
                 (userMsg.fileAttachments?.length
                     ? '请查看并处理我发送的文件，先说明内容概要或询问需要如何处理'
-                    : '请分析我发送的图片'),
+                    : '请仔细查看我发送的图片并描述或解答其中的内容。'),
             userImages: images,
             userFiles: userMsg.fileAttachments || [],
             initialHint: '正在重新生成…',
@@ -1145,7 +1210,7 @@ export class AiAssistantRuntime {
         const assistantMsgId = `ai_a_${now + 1}_${Math.floor(Math.random() * 10000)}`
         const historyBeforeUser = this.getMessages()
 
-        const displayContent = text || (files.length > 0 ? '' : '[图片]')
+        const displayContent = text || ''
         const userMsg: SyncedAiAssistantMessage = {
             id: userMsgId,
             assistantId: profile.assistantId,
@@ -1154,10 +1219,12 @@ export class AiAssistantRuntime {
             reasoningSummary: '',
             toolTraces: [],
             jumpRefs: [],
-            imagePreviews: images.slice(0, 4).map((img) => ({
+            imagePreviews: images.slice(0, 6).map((img) => ({
                 label: img.label || '图片',
                 mimeType: img.mimeType,
                 base64Data: img.base64Data,
+                ...(img.width ? { width: img.width } : {}),
+                ...(img.height ? { height: img.height } : {}),
             })),
             fileAttachments: files.slice(0, 12),
             briefingTaskId: '',
@@ -1178,7 +1245,7 @@ export class AiAssistantRuntime {
             text ||
             (files.length > 0
                 ? '用户发送了文件，请先读取并查看这些文件，总结核心内容并询问用户希望如何整理或修改。'
-                : '请分析我发送的图片')
+                : '请仔细查看我发送的图片并描述或解答其中的内容。')
 
         this.launchAgentRun({
             assistantMsgId,
@@ -1190,7 +1257,7 @@ export class AiAssistantRuntime {
             userText: promptText,
             userImages: images,
             userFiles: files,
-            initialHint: files.length > 0 ? '正在查看文件…' : '正在思考…',
+            initialHint: files.length > 0 ? '正在查看文件…' : images.length > 0 ? '正在查看图片…' : '正在思考…',
         })
         return userMsgId
     }
@@ -1247,14 +1314,16 @@ export class AiAssistantRuntime {
                                 id: `ai_u_steer_${ts}_${Math.floor(Math.random() * 10000)}`,
                                 assistantId: params.profile.assistantId,
                                 role: 'user',
-                                content: item.text || (item.files.length > 0 ? '' : '[图片]'),
+                                content: item.text || '',
                                 reasoningSummary: '',
                                 toolTraces: [],
                                 jumpRefs: [],
-                                imagePreviews: item.images.slice(0, 4).map((img) => ({
+                                imagePreviews: item.images.slice(0, 6).map((img) => ({
                                     label: img.label || '图片',
                                     mimeType: img.mimeType,
                                     base64Data: img.base64Data,
+                                    ...(img.width ? { width: img.width } : {}),
+                                    ...(img.height ? { height: img.height } : {}),
                                 })),
                                 fileAttachments: item.files.slice(0, 12),
                                 briefingTaskId: '',
@@ -1304,7 +1373,18 @@ export class AiAssistantRuntime {
                 this.finishRunAndMaybeDrainQueue(seq, finalMsg)
             } catch (error) {
                 if (!isCurrent() || abort.signal.aborted) return
-                const errText = error instanceof Error && error.message ? error.message : '生成失败，请检查 AI 模型配置'
+                const rawErrText =
+                    error instanceof Error && error.message ? error.message : '生成失败，请检查 AI 模型配置'
+                const hadImages =
+                    params.userImages.length > 0 ||
+                    params.historyBeforeUser.some((m) => !m.deleted && m.imagePreviews.length > 0)
+                const looksLikeVisionReject =
+                    hadImages &&
+                    (/HTTP\s*(400|422)/i.test(rawErrText) ||
+                        /image|vision|multimodal|media_type|image_url/i.test(rawErrText))
+                const errText = looksLikeVisionReject
+                    ? `${rawErrText}\n\n> 提示：当前对话包含图片，所选模型可能不支持视觉看图，可在助手设置中切换支持多模态看图的模型（如 GPT-4o / Claude / Gemini / Qwen-VL 等）。`
+                    : rawErrText
                 const finishNow = Date.now()
                 const errMsg: SyncedAiAssistantMessage = {
                     id: params.assistantMsgId,
@@ -1530,6 +1610,7 @@ export class AiAssistantRuntime {
             this.executingTools = true
 
             const excluded = new Set(profile.excludedRoomIds)
+            const roundToolImages: LlmImageAttachment[] = []
             for (const call of output.toolCalls) {
                 if (!isCurrent()) break
                 const trace: SyncedAiToolTrace = {
@@ -1566,6 +1647,12 @@ export class AiAssistantRuntime {
                         toolCallId: call.id,
                         toolName: call.name,
                     })
+                    if (outcome.attachedImages && outcome.attachedImages.length > 0) {
+                        for (const img of outcome.attachedImages) {
+                            if (roundToolImages.length >= 4) break
+                            roundToolImages.push(img)
+                        }
+                    }
                 } catch (err) {
                     if (signal.aborted) throw err
                     const errMsg = (err instanceof Error ? err.message : String(err)).slice(0, 180)
@@ -1581,6 +1668,14 @@ export class AiAssistantRuntime {
                 }
                 this.toolTraces = allTraces.map((t) => ({ ...t }))
                 this.emitRuntimeState(true)
+            }
+
+            if (roundToolImages.length > 0) {
+                turns.push({
+                    role: 'user',
+                    text: '[系统附带：以上工具调用获取到的图片画面，请直接结合图片内容回答用户]',
+                    images: roundToolImages,
+                })
             }
 
             const midSteer = this.drainSteerInbox()
@@ -1661,7 +1756,7 @@ export class AiAssistantRuntime {
         knownJumpRefs: Map<string, SyncedAiJumpRef>
         sentFiles: SyncedAiFileAttachment[]
         signal: AbortSignal
-    }): Promise<{ shortSummary: string; payloadJson: string }> {
+    }): Promise<{ shortSummary: string; payloadJson: string; attachedImages?: LlmImageAttachment[] }> {
         const { call, profile, storage, excludedRoomIds, knownJumpRefs, sentFiles, signal } = params
         let args: Record<string, unknown> = {}
         try {
@@ -1817,6 +1912,31 @@ export class AiAssistantRuntime {
                 }
             }
 
+            if (call.name === 'workspace_view_image') {
+                const relPath = typeof args.path === 'string' ? args.path.trim() : ''
+                if (!relPath) throw new Error('缺少必需参数 path')
+                const zipEntry = typeof args.zip_entry === 'string' ? args.zip_entry.trim() : undefined
+                const img = await ws.readImageForVision(aid, relPath, zipEntry)
+                return {
+                    shortSummary: `已加载工作区图片「${img.name}」（${formatByteSizeShort(img.size)}）`,
+                    payloadJson: JSON.stringify({
+                        ok: true,
+                        path: img.path,
+                        name: img.name,
+                        mimeType: img.mimeType,
+                        size: img.size,
+                        note: '图片画面已附加在随后的消息中，可直接进行视觉分析。',
+                    }),
+                    attachedImages: [
+                        {
+                            label: `[工作区图片: ${img.path}]`,
+                            mimeType: img.mimeType,
+                            base64Data: img.base64Data,
+                        },
+                    ],
+                }
+            }
+
             throw new Error(`未知工作区工具：${call.name}`)
         }
 
@@ -1897,11 +2017,20 @@ export class AiAssistantRuntime {
                     label: `${target.roomName} · ${m.username || ''}`,
                     preview: snippet.slice(0, 80),
                 })
+                const msgFiles = Array.isArray(m.files) ? m.files : m.file ? [m.file] : []
+                const imgCount = msgFiles.filter(
+                    (f) =>
+                        f &&
+                        (f.type || '').toLowerCase().startsWith('image') &&
+                        !f.isFace &&
+                        /^https?:\/\//i.test((f.url || '').trim()),
+                ).length
                 return {
                     messageId: msgId,
                     sender: m.username || String(m.senderId || ''),
                     time: t ? formatShortTime(t) : '',
                     content: snippet,
+                    ...(imgCount > 0 ? { imageCount: imgCount } : {}),
                     jumpUrl,
                 }
             })
@@ -1954,7 +2083,7 @@ export class AiAssistantRuntime {
                 room: target,
                 prepared,
                 detailLevel: detail,
-                includeImages: false,
+                includeImages: args.include_images === true,
                 focusHint: focus,
                 signal,
             })
@@ -2050,17 +2179,103 @@ export class AiAssistantRuntime {
                         label: `${rName} · ${m.username || ''}`,
                         preview: formatMessageSnippet(m).slice(0, 80),
                     })
+                    const msgFiles = Array.isArray(m.files) ? m.files : m.file ? [m.file] : []
+                    const imgCount = msgFiles.filter(
+                        (f) =>
+                            f &&
+                            (f.type || '').toLowerCase().startsWith('image') &&
+                            !f.isFace &&
+                            /^https?:\/\//i.test((f.url || '').trim()),
+                    ).length
                     return {
                         messageId: id,
                         sender: m.username || String(m.senderId || ''),
                         time: t ? formatShortTime(t) : '',
                         content: formatMessageSnippet(m).slice(0, 260),
+                        ...(imgCount > 0 ? { imageCount: imgCount } : {}),
                         jumpUrl,
                     }
                 })
             return {
                 shortSummary: `已展开 ${serialized.length} 条上下文`,
                 payloadJson: JSON.stringify({ roomId: rid, roomName: rName, messages: serialized }),
+            }
+        }
+
+        if (call.name === 'view_chat_images') {
+            if (!profile.allowReadMessagesTool) throw new Error('用户已关闭「读取聊天记录」工具权限')
+            const rid = Number(args.room_id || 0)
+            if (!Number.isSafeInteger(rid) || rid === 0) throw new Error('缺少有效的 room_id')
+            if (excludedRoomIds.has(rid)) throw new Error('该会话已在隐私排除列表中，禁止助手访问')
+            const rawIds = Array.isArray(args.message_ids)
+                ? args.message_ids.map((v) => String(v || '').trim()).filter((v) => v.length > 0)
+                : typeof args.message_id === 'string' && args.message_id.trim()
+                  ? [args.message_id.trim()]
+                  : []
+            if (rawIds.length === 0) throw new Error('请提供至少一个 message_ids')
+            const targetIds = Array.from(new Set(rawIds)).slice(0, 4)
+            const rName = roomById.get(rid)?.roomName || String(rid)
+            const attached: LlmImageAttachment[] = []
+            const loadedMeta: Array<{ messageId: string; sender: string; mimeType: string; size: number }> = []
+            for (const msgId of targetIds) {
+                if (attached.length >= 4 || signal.aborted) break
+                const m = await storage.getMessage(rid, msgId).catch(() => null)
+                if (!m || m.deleted) continue
+                const files = Array.isArray(m.files) ? m.files : m.file ? [m.file] : []
+                for (const f of files) {
+                    if (attached.length >= 4 || signal.aborted) break
+                    const fType = (f?.type || '').toLowerCase()
+                    const fUrl = (f?.url || '').trim()
+                    if (!fType.startsWith('image') || f.isFace || !/^https?:\/\//i.test(fUrl)) continue
+                    try {
+                        const ctrl = new AbortController()
+                        const timer = setTimeout(() => ctrl.abort(), 10_000)
+                        const onOuterAbort = () => ctrl.abort()
+                        signal.addEventListener('abort', onOuterAbort, { once: true })
+                        try {
+                            const res = await fetch(fUrl, { signal: ctrl.signal })
+                            if (!res.ok) continue
+                            const buf = Buffer.from(await res.arrayBuffer())
+                            if (buf.length === 0 || buf.length > 3 * 1024 * 1024) continue
+                            const ct = (res.headers.get('content-type') || fType || 'image/jpeg').split(';')[0].trim()
+                            if (!ct.startsWith('image/')) continue
+                            const sender = m.username || String(m.senderId || '')
+                            attached.push({
+                                label: `[聊天图片 · ${rName} · ${sender}]`,
+                                mimeType: ct,
+                                base64Data: buf.toString('base64'),
+                            })
+                            loadedMeta.push({ messageId: msgId, sender, mimeType: ct, size: buf.length })
+                        } finally {
+                            clearTimeout(timer)
+                            signal.removeEventListener('abort', onOuterAbort)
+                        }
+                    } catch {
+                        // 忽略单张过期或拉取失败的聊天图片
+                    }
+                }
+            }
+            if (attached.length === 0) {
+                return {
+                    shortSummary: '未能加载到可用的聊天图片（可能已过期或消息不含图片）',
+                    payloadJson: JSON.stringify({
+                        ok: false,
+                        roomId: rid,
+                        loadedCount: 0,
+                        note: '未找到可下载的聊天图片，或图片链接已过期。',
+                    }),
+                }
+            }
+            return {
+                shortSummary: `已加载「${rName}」${attached.length} 张图片`,
+                payloadJson: JSON.stringify({
+                    ok: true,
+                    roomId: rid,
+                    roomName: rName,
+                    loadedCount: attached.length,
+                    images: loadedMeta,
+                }),
+                attachedImages: attached,
             }
         }
 

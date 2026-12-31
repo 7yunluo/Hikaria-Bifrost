@@ -321,3 +321,117 @@ test('AiAssistantRuntime executes sandboxed workspace tools and attaches sent fi
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
+
+test('AiAssistantRuntime supports image-only/multimodal chat, multi-turn image memory, and workspace_view_image', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hikaria-ws-vis-'))
+    try {
+        const syncMgr = new AiAssistantSyncManager(path.join(tmpDir, 'ai_assistant.json'))
+        const cfgMgr = new AiConfigManager(path.join(tmpDir, 'ai_config.json'))
+        const wsMgr = new AiWorkspaceManager(path.join(tmpDir, 'workspace'))
+        cfgMgr.saveConfig({
+            version: 2,
+            profiles: [
+                {
+                    id: 'main',
+                    name: 'VisionModel',
+                    config: {
+                        apiFormat: 'openai_compatible',
+                        baseUrl: 'https://api.example.com/v1',
+                        apiKey: 'sk-1',
+                        model: 'gpt-4o',
+                    },
+                },
+            ],
+            slots: { chatProfileId: 'main' },
+        })
+
+        // 1x1 valid PNG
+        const pngBuf = Buffer.from(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+            'base64',
+        )
+        const savedImg = wsMgr.saveUploadedFile('primary', 'chart.png', pngBuf)
+
+        const seenTurnImages: number[] = []
+        let callIdx = 0
+        const mockRunner = async (req: {
+            turns: Array<{ role: string; text?: string; images?: unknown[] }>
+        }): Promise<LlmAgentTurnResult> => {
+            callIdx++
+            const imgTotal = req.turns.reduce((acc, t) => acc + (t.images?.length || 0), 0)
+            seenTurnImages.push(imgTotal)
+            if (callIdx === 1) {
+                return {
+                    text: '这是一张 1x1 像素的测试图片。',
+                    reasoningText: '',
+                    toolCalls: [],
+                    inputTokens: 100,
+                    outputTokens: 20,
+                    durationMs: 20,
+                    generationDurationMs: 15,
+                }
+            }
+            if (callIdx === 2) {
+                // Follow-up turn should still include the previous image from history, and invoke workspace_view_image
+                return {
+                    text: '',
+                    reasoningText: '',
+                    toolCalls: [
+                        {
+                            id: 'call_view',
+                            name: 'workspace_view_image',
+                            argumentsJson: JSON.stringify({ path: savedImg.path }),
+                        },
+                    ],
+                    inputTokens: 120,
+                    outputTokens: 20,
+                    durationMs: 20,
+                    generationDurationMs: 15,
+                }
+            }
+            return {
+                text: '已结合上一轮图片和工作区图片完成分析。',
+                reasoningText: '',
+                toolCalls: [],
+                inputTokens: 150,
+                outputTokens: 25,
+                durationMs: 20,
+                generationDurationMs: 15,
+            }
+        }
+
+        const runtime = new AiAssistantRuntime(syncMgr, cfgMgr, mockRunner as any, wsMgr)
+        runtime.setHandlers({ getStorage: () => null, emitToAll: () => {} })
+
+        // Turn 1: image-only message
+        const r1 = runtime.sendMessage({
+            text: '',
+            images: [
+                {
+                    label: 'photo.png',
+                    mimeType: 'image/png',
+                    base64Data: pngBuf.toString('base64'),
+                    width: 800,
+                    height: 600,
+                },
+            ],
+        })
+        assert.equal(r1.ok, true)
+        await waitUntil(() => !runtime.getRuntimeState().generating && runtime.getMessages().length >= 2)
+        const firstUser = runtime.getMessages().find((m) => m.role === 'user')!
+        assert.equal(firstUser.content, '')
+        assert.equal(firstUser.imagePreviews.length, 1)
+        assert.equal(firstUser.imagePreviews[0].width, 800)
+        assert.equal(firstUser.imagePreviews[0].height, 600)
+
+        // Turn 2: text follow-up referencing previous image + workspace_view_image
+        const r2 = runtime.sendMessage({ text: '再看看工作区里的 chart.png 和刚才那张图对比一下' })
+        assert.equal(r2.ok, true)
+        await waitUntil(() => !runtime.getRuntimeState().generating && runtime.getMessages().length >= 4)
+
+        // Call 1 saw 1 image (direct); Call 2 saw 1 image (multi-turn history memory); Call 3 saw 2 images (history + workspace_view_image)!
+        assert.deepEqual(seenTurnImages, [1, 1, 2])
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})

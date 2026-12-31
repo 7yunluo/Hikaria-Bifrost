@@ -5,6 +5,8 @@ export type LlmImageAttachment = {
     label?: string
     mimeType: string
     base64Data: string
+    width?: number
+    height?: number
 }
 
 export type LlmToolCall = {

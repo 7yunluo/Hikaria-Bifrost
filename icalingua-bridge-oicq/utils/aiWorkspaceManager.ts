@@ -1457,12 +1457,12 @@ export class AiWorkspaceManager {
                 size: buf.length,
                 mimeType,
                 category: 'image',
-                formatNote: '图片文件（如需视觉分析，请让用户直接以图片形式发送）',
+                formatNote: '图片文件，可调用 workspace_view_image 查看图片视觉内容',
                 totalLines: 0,
                 startLine: 1,
                 endLine: 1,
                 truncated: false,
-                content: `[图片文件: ${relPath}, ${buf.length} bytes, ${mimeType}]`,
+                content: `[图片文件: ${relPath}, ${buf.length} bytes, ${mimeType}；可调用 workspace_view_image 查看画面]`,
             }
         }
 
@@ -1521,6 +1521,65 @@ export class AiWorkspaceManager {
             sheet: options?.sheet,
             zipEntry: options?.zipEntry,
         })
+    }
+
+    async readImageForVision(
+        assistantId: string | undefined,
+        rawRelPath: string,
+        zipEntry?: string,
+    ): Promise<{ path: string; name: string; mimeType: string; size: number; base64Data: string }> {
+        const MAX_VISION_IMAGE_BYTES = 4 * 1024 * 1024
+        const { relPath, absPath } = this.resolveSafePath(assistantId, rawRelPath, false)
+        if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
+            throw new Error(`文件不存在：${relPath}`)
+        }
+        let targetName = path.basename(relPath)
+        let effectivePath = relPath
+        let buf: Buffer
+        if (zipEntry && zipEntry.trim() && path.extname(relPath).toLowerCase() === '.zip') {
+            const zip = await JSZip.loadAsync(fs.readFileSync(absPath))
+            const entryClean = zipEntry.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+            const found = zip.file(entryClean)
+            if (!found) throw new Error(`ZIP 压缩包内未找到图片：${entryClean}`)
+            buf = await found.async('nodebuffer')
+            targetName = path.basename(entryClean)
+            effectivePath = `${relPath}!/${entryClean}`
+        } else {
+            buf = fs.readFileSync(absPath)
+        }
+        if (buf.length === 0) throw new Error(`图片文件为空：${effectivePath}`)
+        if (buf.length > MAX_VISION_IMAGE_BYTES) {
+            throw new Error(
+                `图片体积过大（${Math.round((buf.length / (1024 * 1024)) * 10) / 10} MB，单张视觉查看上限 4 MB）`,
+            )
+        }
+        const ext = path.extname(targetName).toLowerCase()
+        let mimeType = inferMimeTypeFromFileName(targetName)
+        if (!mimeType.startsWith('image/') || ext === '.svg') {
+            // Sniff magic bytes (PNG / JPEG / GIF / WEBP)
+            if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+                mimeType = 'image/png'
+            } else if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+                mimeType = 'image/jpeg'
+            } else if (buf.length >= 4 && buf.slice(0, 4).toString('ascii') === 'GIF8') {
+                mimeType = 'image/gif'
+            } else if (
+                buf.length >= 12 &&
+                buf.slice(0, 4).toString('ascii') === 'RIFF' &&
+                buf.slice(8, 12).toString('ascii') === 'WEBP'
+            ) {
+                mimeType = 'image/webp'
+            } else {
+                throw new Error(`文件不是支持视觉查看的位图图片（PNG/JPEG/WebP/GIF）：${effectivePath}`)
+            }
+        }
+        return {
+            path: effectivePath,
+            name: targetName,
+            mimeType,
+            size: buf.length,
+            base64Data: buf.toString('base64'),
+        }
     }
 
     async writeFile(

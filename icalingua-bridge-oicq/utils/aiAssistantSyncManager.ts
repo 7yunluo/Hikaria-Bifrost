@@ -28,6 +28,8 @@ export type SyncedAiImagePreview = {
     label: string
     mimeType: string
     base64Data: string
+    width?: number
+    height?: number
 }
 
 export type SyncedAiFileAttachment = {
@@ -47,6 +49,7 @@ export type SyncedAiPersonaPreset = {
 }
 
 export type SyncedAiFollowUpMode = 'queue' | 'steer'
+export type SyncedAiDisplayStyle = 'bubble' | 'fullscreen'
 
 export type SyncedAiAssistantProfile = {
     assistantId: string
@@ -61,6 +64,7 @@ export type SyncedAiAssistantProfile = {
     maxContextMessages: number
     customPersonas: SyncedAiPersonaPreset[]
     followUpMode: SyncedAiFollowUpMode
+    displayStyle: SyncedAiDisplayStyle
     pinned: boolean
     muted: boolean
     allowListChatsTool: boolean
@@ -195,8 +199,8 @@ const MAX_AVATAR_BASE64_LENGTH = 360_000
 const MAX_SYSTEM_PROMPT_LENGTH = 16_000
 const MAX_CONTENT_LENGTH = 120_000
 const MAX_REASONING_LENGTH = 8_000
-const MAX_IMAGE_PREVIEWS = 4
-const MAX_IMAGE_PREVIEW_BASE64_LENGTH = 260_000
+const MAX_IMAGE_PREVIEWS = 6
+const MAX_IMAGE_PREVIEW_BASE64_LENGTH = 1_200_000
 const MAX_FILE_ATTACHMENTS = 12
 const MAX_EXCLUDED_ROOMS = 500
 const CLAIM_TTL_MS = 14 * 24 * 60 * 60 * 1000
@@ -300,10 +304,16 @@ const sanitizeImagePreviews = (raw: unknown): SyncedAiImagePreview[] => {
         const obj = item as Record<string, unknown>
         const base64Data = clampString(obj.base64Data, MAX_IMAGE_PREVIEW_BASE64_LENGTH, '').trim()
         if (!base64Data) continue
+        const wRaw = typeof obj.width === 'number' ? obj.width : Number(obj.width)
+        const hRaw = typeof obj.height === 'number' ? obj.height : Number(obj.height)
+        const width = Number.isFinite(wRaw) && wRaw > 0 ? Math.min(16384, Math.round(wRaw)) : undefined
+        const height = Number.isFinite(hRaw) && hRaw > 0 ? Math.min(16384, Math.round(hRaw)) : undefined
         out.push({
             label: clampString(obj.label, 80, `图片 ${out.length + 1}`),
             mimeType: clampString(obj.mimeType, 64, 'image/jpeg') || 'image/jpeg',
             base64Data,
+            ...(width ? { width } : {}),
+            ...(height ? { height } : {}),
         })
     }
     return out
@@ -388,6 +398,14 @@ const sanitizeProfile = (raw: unknown, nowMs: number): SyncedAiAssistantProfile 
     const followUpRaw = clampString(obj.followUpMode, 16, 'queue').trim().toLowerCase()
     const followUpMode: SyncedAiFollowUpMode =
         followUpRaw === 'steer' || followUpRaw === 'interrupt' || followUpRaw === 'immediate' ? 'steer' : 'queue'
+    const displayStyleRaw = clampString(obj.displayStyle, 24, 'bubble').trim().toLowerCase()
+    const displayStyle: SyncedAiDisplayStyle =
+        displayStyleRaw === 'fullscreen' ||
+        displayStyleRaw === 'full' ||
+        displayStyleRaw === 'document' ||
+        displayStyleRaw === 'immersive'
+            ? 'fullscreen'
+            : 'bubble'
     return {
         assistantId,
         roomId,
@@ -401,6 +419,7 @@ const sanitizeProfile = (raw: unknown, nowMs: number): SyncedAiAssistantProfile 
         maxContextMessages,
         customPersonas: sanitizeCustomPersonas(obj.customPersonas),
         followUpMode,
+        displayStyle,
         pinned: obj.pinned !== false,
         muted: obj.muted === true,
         allowListChatsTool: obj.allowListChatsTool !== false,
@@ -633,6 +652,7 @@ export class AiAssistantSyncManager {
                 .filter((m) => !m.deleted)
                 .map((m) => ({
                     ...m,
+                    imagePreviews: (m.imagePreviews || []).map((img) => ({ ...img })),
                     fileAttachments: (m.fileAttachments || []).map((f) => ({ ...f })),
                 }))
         }
