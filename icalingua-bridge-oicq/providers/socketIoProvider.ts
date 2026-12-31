@@ -89,6 +89,10 @@ export const startBridgeServer = async (
         recordsDir: options?.recordsDir,
     })
     const httpServer = createServer(expressApp)
+    // Node.js 默认 keepAliveTimeout 为 5s，短于 OkHttp 4.x 对空闲 <10s 复用连接的免检窗口，
+    // 在 5~10s 窗口内复用连接会触发 "unexpected end of stream"；调高至 65s 并保证 headersTimeout 更大。
+    httpServer.keepAliveTimeout = 65_000
+    httpServer.headersTimeout = 66_000
     const io = new Server(httpServer, {
         // 512 KiB 的上传分片以 JSON 字节数组发送时最多约 2 MiB，预留参数及封包余量。
         maxHttpBufferSize: 4 * 1024 * 1024,
