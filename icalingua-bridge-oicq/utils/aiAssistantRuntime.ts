@@ -968,7 +968,7 @@ export class AiAssistantRuntime {
 
         const resolvedModel = this.configManager.resolveProfile('chat', profile.preferredModelId)
         if (!resolvedModel) {
-            return { ok: false, error: '请先前往「设置 → 更多功能 → AI 配置」填写 API 信息' }
+            return { ok: false, error: '请先前往「设置 → AI」填写 API 信息' }
         }
 
         if (this.generating) {
@@ -1103,7 +1103,7 @@ export class AiAssistantRuntime {
         const profile = this.getProfile()
         const resolvedModel = this.configManager.resolveProfile('chat', profile.preferredModelId)
         if (!resolvedModel) {
-            return { ok: false, error: '请先前往「设置 → 更多功能 → AI 配置」填写 API 信息' }
+            return { ok: false, error: '请先前往「设置 → AI」填写 API 信息' }
         }
 
         const historyBeforeUser = messages.slice(0, userIdx)
@@ -1203,7 +1203,7 @@ export class AiAssistantRuntime {
         const profile = this.getProfile()
         const resolvedModel = this.configManager.resolveProfile('chat', profile.preferredModelId)
         if (!resolvedModel) {
-            throw new Error('请先前往「设置 → 更多功能 → AI 配置」填写 API 信息')
+            throw new Error('请先前往「设置 → AI」填写 API 信息')
         }
         const now = Date.now()
         const userMsgId = `ai_u_${now}_${Math.floor(Math.random() * 10000)}`
@@ -2295,7 +2295,7 @@ export class AiAssistantRuntime {
         }
         const resolved = this.configManager.resolveProfile('briefing')
         if (!resolved) {
-            return { ok: false, error: '请先前往「设置 → 更多功能 → AI 配置」填写 API 信息' }
+            return { ok: false, error: '请先前往「设置 → AI」填写 API 信息' }
         }
         void this.executeBriefingTask({
             task,
@@ -2706,7 +2706,7 @@ export class AiAssistantRuntime {
         }
         const resolved = this.configManager.resolveProfile('summary')
         if (!resolved) {
-            return { ok: false, error: '请先前往「设置 → 更多功能 → AI 配置」填写 API 信息' }
+            return { ok: false, error: '请先前往「设置 → AI」填写 API 信息' }
         }
         const storage = this.handlers?.getStorage() || null
         if (!storage) {
@@ -2902,7 +2902,7 @@ export class AiAssistantRuntime {
         const searchId = (input.searchId || `s_${Date.now()}`).trim()
         const resolved = this.configManager.resolveProfile('search')
         if (!resolved) {
-            return { ok: false, error: '尚未配置 AI 接口，请先前往「设置 → 更多功能 → AI 配置」填写 API 信息' }
+            return { ok: false, error: '尚未配置 AI 接口，请先前往「设置 → AI」填写 API 信息' }
         }
         const storage = this.handlers?.getStorage() || null
         if (!storage) {
