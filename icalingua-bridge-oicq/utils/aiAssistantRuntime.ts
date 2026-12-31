@@ -6,10 +6,12 @@ import type {
     SyncedAiAssistantMessage,
     SyncedAiAssistantProfile,
     SyncedAiBriefingTask,
+    SyncedAiFileAttachment,
     SyncedAiJumpRef,
     SyncedAiToolTrace,
 } from './aiAssistantSyncManager'
 import { PRIMARY_AI_ASSISTANT_ID, PRIMARY_AI_ASSISTANT_ROOM_ID } from './aiAssistantSyncManager'
+import type { AiWorkspaceManager } from './aiWorkspaceManager'
 import {
     AiToolsUnsupportedError,
     streamAgentTurn,
@@ -42,6 +44,7 @@ export type RuntimePendingFollowUp = {
     id: string
     text: string
     images: LlmImageAttachment[]
+    files: SyncedAiFileAttachment[]
     createdAt: number
 }
 
@@ -54,8 +57,8 @@ export type RuntimeStateSnapshot = {
     streamingCreatedAt: number
     statusHint: string
     toolTraces: SyncedAiToolTrace[]
-    queuedMessages: Array<{ id: string; text: string; imageCount: number; createdAt: number }>
-    pendingSteerMessages: Array<{ id: string; text: string; imageCount: number; createdAt: number }>
+    queuedMessages: Array<{ id: string; text: string; imageCount: number; fileCount: number; createdAt: number }>
+    pendingSteerMessages: Array<{ id: string; text: string; imageCount: number; fileCount: number; createdAt: number }>
     runningBriefingTaskIds: string[]
     briefingProgressByTaskId: Record<string, string>
 }
@@ -116,7 +119,7 @@ export type AiRuntimeEventHandlers = {
 
 type LlmRunnerFn = typeof streamAgentTurn
 
-const MAX_TOOL_ROUNDS = 5
+const MAX_TOOL_ROUNDS = 10
 const ON_TIME_POLL_GRACE_MS = 5 * 60 * 1000
 const MAX_SINCE_LAST_SPAN_MS = 7 * 24 * 3600 * 1000
 const DEFAULT_FIRST_RUN_SPAN_MS = 24 * 3600 * 1000
@@ -143,6 +146,7 @@ const defaultProfile = (): SyncedAiAssistantProfile => ({
     allowReadMessagesTool: true,
     allowSearchHistoryTool: true,
     allowSummarizeTool: true,
+    allowWorkspaceFilesTool: true,
     excludedRoomIds: [],
     preferredModelId: '',
     lastReadTime: 0,
@@ -267,6 +271,28 @@ const extractJumpRefsFromMarkdown = (markdown: string, knownRefs: Map<string, Sy
     return Array.from(out.values())
 }
 
+const formatByteSizeShort = (bytes: number): string => {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+    if (bytes < 1024) return `${bytes} B`
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+const formatFileAttachmentsBlock = (files: SyncedAiFileAttachment[] | undefined): string => {
+    if (!files || files.length === 0) return ''
+    const lines = files.map(
+        (f) => `- ${f.path}（${formatByteSizeShort(f.size)}，${f.mimeType || 'application/octet-stream'}）`,
+    )
+    return `[附件文件（已存放在助手工作区中，可用 workspace_read_file 读取）]\n${lines.join('\n')}`
+}
+
+const appendFilesContext = (text: string, files: SyncedAiFileAttachment[] | undefined): string => {
+    const block = formatFileAttachmentsBlock(files)
+    if (!block) return text
+    const trimmed = text.trim()
+    return trimmed ? `${trimmed}\n\n${block}` : block
+}
+
 const describeToolCall = (name: string, argsJson: string): string => {
     let args: Record<string, unknown> = {}
     try {
@@ -291,99 +317,259 @@ const describeToolCall = (name: string, argsJson: string): string => {
         return q ? `检索「${q.slice(0, 20)}」` : '检索聊天记录'
     }
     if (name === 'get_message_context') return '展开消息上下文'
+    const shortPath = (p: unknown): string => {
+        if (typeof p !== 'string') return ''
+        const clean = p.trim().replace(/\\/g, '/')
+        const base = clean.split('/').pop() || clean
+        return base.slice(0, 28)
+    }
+    if (name === 'workspace_list_files') {
+        const dir = typeof args.dir === 'string' ? args.dir.trim() : ''
+        return dir ? `查看目录「${dir.slice(0, 24)}」` : '查看工作区文件'
+    }
+    if (name === 'workspace_read_file') {
+        const p = shortPath(args.path)
+        return p ? `读取「${p}」` : '读取工作区文件'
+    }
+    if (name === 'workspace_search_files') {
+        const q = typeof args.query === 'string' ? args.query.trim() : ''
+        return q ? `搜索工作区「${q.slice(0, 18)}」` : '搜索工作区文件'
+    }
+    if (name === 'workspace_write_file') {
+        const p = shortPath(args.path)
+        return p ? `写入「${p}」` : '写入工作区文件'
+    }
+    if (name === 'workspace_edit_file') {
+        const p = shortPath(args.path)
+        return p ? `编辑「${p}」` : '编辑工作区文件'
+    }
+    if (name === 'workspace_manage_files') {
+        const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : ''
+        const p = shortPath(args.path)
+        if (action === 'zip') return p ? `打包「${p}」` : '打包 ZIP 文件'
+        if (action === 'mkdir') return p ? `新建目录「${p}」` : '新建目录'
+        if (action === 'move') return p ? `移动「${p}」` : '移动/重命名文件'
+        if (action === 'copy') return p ? `复制「${p}」` : '复制文件'
+        if (action === 'delete') return p ? `删除「${p}」` : '删除文件'
+        return '整理工作区文件'
+    }
+    if (name === 'workspace_send_file') {
+        const p = shortPath(args.path)
+        return p ? `发送文件「${p}」` : '发送工作区文件'
+    }
     return `调用工具 ${name}`
 }
 
-const buildEnabledTools = (profile: SyncedAiAssistantProfile): LlmToolDefinition[] => {
+const buildEnabledTools = (
+    profile: SyncedAiAssistantProfile,
+    options: { hasStorage: boolean; hasWorkspace: boolean },
+): LlmToolDefinition[] => {
     const tools: LlmToolDefinition[] = []
-    if (profile.allowListChatsTool) {
-        tools.push({
-            name: 'list_chats',
-            description:
-                '列出用户的 QQ 群聊与私聊会话列表（含 roomId、名称、未读数、最后活跃时间），用于定位目标会话。',
-            parameters: [
-                { name: 'query', type: 'string', description: '可选：按会话名称模糊过滤' },
-                { name: 'only_unread', type: 'boolean', description: '可选：是否只列出有未读消息的会话' },
-                { name: 'limit', type: 'integer', description: '可选：返回数量上限，默认 30' },
-            ],
-        })
+    if (options.hasStorage) {
+        if (profile.allowListChatsTool) {
+            tools.push({
+                name: 'list_chats',
+                description:
+                    '列出用户的 QQ 群聊与私聊会话列表（含 roomId、名称、未读数、最后活跃时间），用于定位目标会话。',
+                parameters: [
+                    { name: 'query', type: 'string', description: '可选：按会话名称模糊过滤' },
+                    { name: 'only_unread', type: 'boolean', description: '可选：是否只列出有未读消息的会话' },
+                    { name: 'limit', type: 'integer', description: '可选：返回数量上限，默认 30' },
+                ],
+            })
+        }
+        if (profile.allowReadMessagesTool) {
+            tools.push({
+                name: 'get_chat_messages',
+                description: '读取指定群聊或私聊的近期消息原文，每条消息附带可跳转 jumpUrl。',
+                parameters: [
+                    { name: 'room_id', type: 'integer', description: '会话数字 ID（群聊为负数，私聊为正数）' },
+                    { name: 'room_name', type: 'string', description: '若未提供 room_id，可按会话名称匹配' },
+                    {
+                        name: 'time_range',
+                        type: 'string',
+                        description: '时间范围预设：recent / today / last_12h / last_24h / last_7d',
+                        enumValues: ['recent', 'today', 'last_12h', 'last_24h', 'last_7d'],
+                    },
+                    { name: 'limit', type: 'integer', description: '最多读取条数，默认 60，上限 160' },
+                ],
+            })
+        }
+        if (profile.allowSummarizeTool) {
+            tools.push({
+                name: 'summarize_chat',
+                description: '对指定群聊或私聊进行结构化消息总结（自动处理大消息量分块），并返回带可跳转链接的总结。',
+                parameters: [
+                    { name: 'room_id', type: 'integer', description: '会话数字 ID（群聊为负数，私聊为正数）' },
+                    { name: 'room_name', type: 'string', description: '若未提供 room_id，可按会话名称匹配' },
+                    {
+                        name: 'time_range',
+                        type: 'string',
+                        description: '总结时间范围：unread / today / last_24h / this_week',
+                        enumValues: ['unread', 'today', 'last_24h', 'this_week'],
+                    },
+                    { name: 'focus', type: 'string', description: '可选：用户的特别关注点' },
+                    {
+                        name: 'detail_level',
+                        type: 'string',
+                        description: '总结详略程度：concise 或 detailed',
+                        enumValues: ['concise', 'detailed'],
+                    },
+                ],
+            })
+        }
+        if (profile.allowSearchHistoryTool) {
+            tools.push({
+                name: 'search_chat_history',
+                description:
+                    '在全部或指定聊天记录中按模糊话题、事件、关键词进行语义搜索，返回匹配的消息片段与 jumpUrl。',
+                parameters: [
+                    { name: 'query', type: 'string', description: '要检索的模糊描述、事件或关键词', required: true },
+                    {
+                        name: 'room_ids',
+                        type: 'array',
+                        description: '可选：限定检索的会话 roomId 列表',
+                        arrayItemType: 'integer',
+                    },
+                ],
+            })
+        }
+        if (profile.allowReadMessagesTool) {
+            tools.push({
+                name: 'get_message_context',
+                description: '展开某条已定位消息的前后若干条对话上下文。',
+                parameters: [
+                    { name: 'room_id', type: 'integer', description: '会话 roomId', required: true },
+                    { name: 'message_id', type: 'string', description: '锚点消息 messageId', required: true },
+                    { name: 'before', type: 'integer', description: '向前读取条数，默认 8' },
+                    { name: 'after', type: 'integer', description: '向后读取条数，默认 8' },
+                ],
+            })
+        }
     }
-    if (profile.allowReadMessagesTool) {
-        tools.push({
-            name: 'get_chat_messages',
-            description: '读取指定群聊或私聊的近期消息原文，每条消息附带可跳转 jumpUrl。',
-            parameters: [
-                { name: 'room_id', type: 'integer', description: '会话数字 ID（群聊为负数，私聊为正数）' },
-                { name: 'room_name', type: 'string', description: '若未提供 room_id，可按会话名称匹配' },
-                {
-                    name: 'time_range',
-                    type: 'string',
-                    description: '时间范围预设：recent / today / last_12h / last_24h / last_7d',
-                    enumValues: ['recent', 'today', 'last_12h', 'last_24h', 'last_7d'],
-                },
-                { name: 'limit', type: 'integer', description: '最多读取条数，默认 60，上限 160' },
-            ],
-        })
-    }
-    if (profile.allowSummarizeTool) {
-        tools.push({
-            name: 'summarize_chat',
-            description: '对指定群聊或私聊进行结构化消息总结（自动处理大消息量分块），并返回带可跳转链接的总结。',
-            parameters: [
-                { name: 'room_id', type: 'integer', description: '会话数字 ID（群聊为负数，私聊为正数）' },
-                { name: 'room_name', type: 'string', description: '若未提供 room_id，可按会话名称匹配' },
-                {
-                    name: 'time_range',
-                    type: 'string',
-                    description: '总结时间范围：unread / today / last_24h / this_week',
-                    enumValues: ['unread', 'today', 'last_24h', 'this_week'],
-                },
-                { name: 'focus', type: 'string', description: '可选：用户的特别关注点' },
-                {
-                    name: 'detail_level',
-                    type: 'string',
-                    description: '总结详略程度：concise 或 detailed',
-                    enumValues: ['concise', 'detailed'],
-                },
-            ],
-        })
-    }
-    if (profile.allowSearchHistoryTool) {
-        tools.push({
-            name: 'search_chat_history',
-            description: '在全部或指定聊天记录中按模糊话题、事件、关键词进行语义搜索，返回匹配的消息片段与 jumpUrl。',
-            parameters: [
-                { name: 'query', type: 'string', description: '要检索的模糊描述、事件或关键词', required: true },
-                {
-                    name: 'room_ids',
-                    type: 'array',
-                    description: '可选：限定检索的会话 roomId 列表',
-                    arrayItemType: 'integer',
-                },
-            ],
-        })
-    }
-    if (profile.allowReadMessagesTool) {
-        tools.push({
-            name: 'get_message_context',
-            description: '展开某条已定位消息的前后若干条对话上下文。',
-            parameters: [
-                { name: 'room_id', type: 'integer', description: '会话 roomId', required: true },
-                { name: 'message_id', type: 'string', description: '锚点消息 messageId', required: true },
-                { name: 'before', type: 'integer', description: '向前读取条数，默认 8' },
-                { name: 'after', type: 'integer', description: '向后读取条数，默认 8' },
-            ],
-        })
+
+    if (options.hasWorkspace && profile.allowWorkspaceFilesTool) {
+        tools.push(
+            {
+                name: 'workspace_list_files',
+                description:
+                    '列出助手云端工作区中的文件与目录（含相对路径、大小、类型、更新时间）。用户上传的文件默认位于 inbox/ 目录。',
+                parameters: [{ name: 'dir', type: 'string', description: '可选：子目录相对路径，留空查看全部' }],
+            },
+            {
+                name: 'workspace_read_file',
+                description:
+                    '读取助手工作区中的文件内容（支持纯文本/代码/JSON/CSV 自动识别 UTF-8/UTF-16/GBK，以及 Word .docx、Excel .xlsx/.xlsm、PDF .pdf、PPT .pptx 与 ZIP 压缩包目录/内部文件）。大文件可按行号分页读取。',
+                parameters: [
+                    {
+                        name: 'path',
+                        type: 'string',
+                        description: '工作区相对路径，例如 inbox/report.docx',
+                        required: true,
+                    },
+                    { name: 'start_line', type: 'integer', description: '可选：起始行号（1 开始），默认 1' },
+                    { name: 'end_line', type: 'integer', description: '可选：结束行号，默认读取约 250 行' },
+                    { name: 'sheet', type: 'string', description: '可选：读取 Excel 时指定工作表名称' },
+                    { name: 'zip_entry', type: 'string', description: '可选：读取 .zip 压缩包内的指定子文件路径' },
+                ],
+            },
+            {
+                name: 'workspace_search_files',
+                description: '按文件名或文本/办公文档正文内容搜索助手工作区中的文件。',
+                parameters: [
+                    { name: 'query', type: 'string', description: '要搜索的关键词或正则', required: true },
+                    { name: 'dir', type: 'string', description: '可选：限定子目录' },
+                    { name: 'regex', type: 'boolean', description: '可选：是否按正则表达式匹配，默认 false' },
+                    { name: 'limit', type: 'integer', description: '可选：最多返回命中数，默认 30' },
+                ],
+            },
+            {
+                name: 'workspace_write_file',
+                description:
+                    '在助手工作区创建或覆盖写入文件（推荐输出到 output/ 目录）。支持文本/Markdown/JSON/CSV/代码（UTF-8 或 GBK），并且：写入 .docx 时传入标准 Markdown 会自动排版生成 Word 文档（支持标题、列表、粗体、表格）；写入 .xlsx 时传入 JSON（{"sheets":[{"name":"Sheet1","headers":[...],"rows":[...]}]}）或 Markdown 表格/CSV 会自动生成带样式的 Excel 工作簿。',
+                parameters: [
+                    {
+                        name: 'path',
+                        type: 'string',
+                        description: '目标相对路径，例如 output/整理版.docx',
+                        required: true,
+                    },
+                    {
+                        name: 'content',
+                        type: 'string',
+                        description: '要写入的内容（.docx 传 Markdown；.xlsx 传 JSON/表格/CSV）',
+                        required: true,
+                    },
+                    {
+                        name: 'encoding',
+                        type: 'string',
+                        description: '仅文本文件有效：utf-8（默认）或 gbk',
+                        enumValues: ['utf-8', 'gbk'],
+                    },
+                    { name: 'overwrite', type: 'boolean', description: '若目标已存在是否覆盖，默认 true' },
+                ],
+            },
+            {
+                name: 'workspace_edit_file',
+                description: '对助手工作区中的文本/代码/Markdown/JSON/CSV 文件执行精确局部搜索替换，无需重写整个文件。',
+                parameters: [
+                    { name: 'path', type: 'string', description: '要修改的文本文件相对路径', required: true },
+                    { name: 'old_text', type: 'string', description: '要被替换的原始精确文本片段', required: true },
+                    { name: 'new_text', type: 'string', description: '替换后的新文本', required: true },
+                    { name: 'replace_all', type: 'boolean', description: '是否替换全部匹配项，默认 false' },
+                ],
+            },
+            {
+                name: 'workspace_manage_files',
+                description: '在助手工作区中创建目录、移动/重命名、复制、删除文件或将多个文件/目录打包为 .zip 压缩包。',
+                parameters: [
+                    {
+                        name: 'action',
+                        type: 'string',
+                        description: '操作类型：mkdir / move / copy / delete / zip',
+                        enumValues: ['mkdir', 'move', 'copy', 'delete', 'zip'],
+                        required: true,
+                    },
+                    {
+                        name: 'path',
+                        type: 'string',
+                        description:
+                            '目标路径（mkdir/delete 为目录或文件；move/copy 为源路径；zip 为输出的 .zip 路径）',
+                        required: true,
+                    },
+                    { name: 'target_path', type: 'string', description: '仅 move/copy 使用：目标相对路径' },
+                    {
+                        name: 'source_paths',
+                        type: 'array',
+                        description: '仅 zip 使用：要打包的源文件或目录相对路径列表',
+                        arrayItemType: 'string',
+                    },
+                ],
+            },
+            {
+                name: 'workspace_send_file',
+                description:
+                    '将助手工作区中已创建、整理或修改好的文件作为聊天附件卡片直接发送给用户，用户可在聊天中点击下载、打开或转发。',
+                parameters: [
+                    { name: 'path', type: 'string', description: '要发送给用户的工作区文件相对路径', required: true },
+                    { name: 'caption', type: 'string', description: '可选：文件简短说明' },
+                ],
+            },
+        )
     }
     return tools
 }
 
-const buildAgentSystemPrompt = (profile: SyncedAiAssistantProfile, hasTools: boolean, nowMs: number): string => {
+const buildAgentSystemPrompt = (
+    profile: SyncedAiAssistantProfile,
+    options: { hasChatTools: boolean; hasWorkspaceTools: boolean },
+    nowMs: number,
+): string => {
     const parts: string[] = [`你的名字是「${profile.name}」。当前本地时间：${formatLocalNow(nowMs)}。`]
     if (profile.systemPrompt.trim()) {
         parts.push('', profile.systemPrompt.trim())
     }
-    if (hasTools) {
+    if (options.hasChatTools) {
         parts.push(
             '',
             '你可以使用内置只读工具访问用户的 Hikaria 聊天记录（绝不能也不会代发任何 QQ 消息）：',
@@ -391,6 +577,15 @@ const buildAgentSystemPrompt = (profile: SyncedAiAssistantProfile, hasTools: boo
             '- 不确定群聊的 room_id 时，先调用 list_chats 查找。',
             '- 当你在最终回复中提及具体聊天记录或关键结论时，使用工具返回的 jumpUrl 生成可点击 Markdown 链接，例如 [群名·关键点](hikaria://jump/-123456/msgId)，仅保留关键节点链接，避免每句话都堆满链接。',
             '- 使用清晰易读的中文 Markdown 回复。',
+        )
+    }
+    if (options.hasWorkspaceTools) {
+        parts.push(
+            '',
+            '你还拥有独立的云端沙盒工作区（跨桌面端与手机端共享），具备完整的文件读写、整理与交付能力：',
+            '- 用户发送给你的文件会自动保存在工作区 `inbox/` 目录中，并在消息的 `[附件文件]` 区块给出精确路径。处理前请先调用 `workspace_read_file` 真实读取内容（不要仅凭文件名猜测）。',
+            '- 你新建、整理或导出的文件推荐放到 `output/` 目录。修改纯文本/代码/Markdown/CSV 优先使用 `workspace_edit_file`；生成 Word (`.docx`) 请向 `workspace_write_file` 传标准 Markdown，生成 Excel (`.xlsx`) 请传 JSON（`{"sheets":[{"name":"...","headers":[...],"rows":[...]}]}`）或 Markdown 表格/CSV；多文件交付可用 `workspace_manage_files(action="zip", ...)` 打包。',
+            '- **交付规范**：每当你为用户整理、修改、转换或新建了文件，**必须调用 `workspace_send_file(path)`** 把成品文件发回聊天窗口，这样用户才能直接在聊天中一键下载、打开或转发给 QQ 好友/群聊。',
         )
     }
     return parts.join('\n')
@@ -401,6 +596,7 @@ const buildContextTurns = (
     maxContextTokens: number,
     latestUserText: string,
     latestUserImages: LlmImageAttachment[],
+    latestUserFiles: SyncedAiFileAttachment[],
     systemPromptTokens: number,
 ): LlmChatTurn[] => {
     const clean = historyMessages.filter((m) => !m.deleted)
@@ -412,7 +608,11 @@ const buildContextTurns = (
         }
     }
     const afterDivider = lastDividerIdx >= 0 ? clean.slice(lastDividerIdx + 1) : clean
-    const latestTurn: LlmChatTurn = { role: 'user', text: latestUserText, images: latestUserImages }
+    const latestTurn: LlmChatTurn = {
+        role: 'user',
+        text: appendFilesContext(latestUserText, latestUserFiles),
+        images: latestUserImages,
+    }
     const totalBudget = Math.min(512_000, Math.max(1_000, Math.round(maxContextTokens || 16_000)))
     const historyBudget = Math.max(0, totalBudget - Math.max(0, systemPromptTokens) - estimateTurnTokens(latestTurn))
 
@@ -422,12 +622,17 @@ const buildContextTurns = (
         const msg = afterDivider[i]
         let cand: LlmChatTurn | null = null
         if (msg.role === 'user') {
-            if (msg.content.trim() || msg.imagePreviews.length > 0) {
-                cand = { role: 'user', text: msg.content }
+            const hasFiles = Array.isArray(msg.fileAttachments) && msg.fileAttachments.length > 0
+            if (msg.content.trim() || msg.imagePreviews.length > 0 || hasFiles) {
+                cand = { role: 'user', text: appendFilesContext(msg.content, msg.fileAttachments) }
             }
         } else if (msg.role === 'assistant' || msg.role === 'briefing') {
-            if (msg.content.trim()) {
-                cand = { role: 'assistant', text: msg.content.slice(0, 12_000) }
+            const hasFiles = Array.isArray(msg.fileAttachments) && msg.fileAttachments.length > 0
+            if (msg.content.trim() || hasFiles) {
+                cand = {
+                    role: 'assistant',
+                    text: appendFilesContext(msg.content.slice(0, 12_000), msg.fileAttachments),
+                }
             }
         }
         if (!cand) continue
@@ -462,6 +667,7 @@ export class AiAssistantRuntime {
     private readonly syncManager: AiAssistantSyncManager
     private readonly configManager: AiConfigManager
     private readonly llmRunner: LlmRunnerFn
+    private workspaceManager: AiWorkspaceManager | null
     private handlers: AiRuntimeEventHandlers | null = null
 
     private genSeq = 0
@@ -492,10 +698,16 @@ export class AiAssistantRuntime {
         syncManager: AiAssistantSyncManager,
         configManager: AiConfigManager,
         llmRunner: LlmRunnerFn = streamAgentTurn,
+        workspaceManager: AiWorkspaceManager | null = null,
     ) {
         this.syncManager = syncManager
         this.configManager = configManager
         this.llmRunner = llmRunner
+        this.workspaceManager = workspaceManager
+    }
+
+    setWorkspaceManager(workspaceManager: AiWorkspaceManager | null) {
+        this.workspaceManager = workspaceManager
     }
 
     setHandlers(handlers: AiRuntimeEventHandlers | null) {
@@ -559,12 +771,14 @@ export class AiAssistantRuntime {
                 id: q.id,
                 text: q.text,
                 imageCount: q.images.length,
+                fileCount: q.files.length,
                 createdAt: q.createdAt,
             })),
             pendingSteerMessages: this.steerInbox.map((s) => ({
                 id: s.id,
                 text: s.text,
                 imageCount: s.images.length,
+                fileCount: s.files.length,
                 createdAt: s.createdAt,
             })),
             runningBriefingTaskIds: Array.from(this.runningBriefingTaskIds),
@@ -597,6 +811,39 @@ export class AiAssistantRuntime {
         return out
     }
 
+    private sanitizeFiles(raw: unknown, assistantId: string): SyncedAiFileAttachment[] {
+        if (!Array.isArray(raw)) return []
+        const out: SyncedAiFileAttachment[] = []
+        const seen = new Set<string>()
+        for (const item of raw) {
+            if (out.length >= 12) break
+            if (!item || typeof item !== 'object') continue
+            const obj = item as Record<string, unknown>
+            const relPath = typeof obj.path === 'string' ? obj.path.replace(/\\/g, '/').replace(/^\/+/, '').trim() : ''
+            if (!relPath || relPath.includes('..') || seen.has(relPath)) continue
+            seen.add(relPath)
+            if (this.workspaceManager) {
+                try {
+                    const verified = this.workspaceManager.getFileMeta(assistantId, relPath)
+                    out.push(verified)
+                    continue
+                } catch {
+                    // Fall through to sanitized metadata if file was removed or virtual
+                }
+            }
+            const fallbackName = relPath.split('/').pop() || 'file'
+            const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 200) : fallbackName
+            const sizeRaw = typeof obj.size === 'number' ? obj.size : Number(obj.size)
+            const size = Number.isFinite(sizeRaw) && sizeRaw >= 0 ? Math.round(sizeRaw) : 0
+            const mimeType =
+                typeof obj.mimeType === 'string' && obj.mimeType.trim()
+                    ? obj.mimeType.trim().slice(0, 128)
+                    : 'application/octet-stream'
+            out.push({ path: relPath, name, size, mimeType })
+        }
+        return out
+    }
+
     handleProfileUpdated(profile: SyncedAiAssistantProfile) {
         if (!profile.enabled && this.generating) {
             this.stopGeneration()
@@ -609,21 +856,23 @@ export class AiAssistantRuntime {
         this.emitRuntimeState(true)
     }
 
-    sendMessage(input: { text?: unknown; images?: unknown }): {
+    sendMessage(input: { text?: unknown; images?: unknown; files?: unknown }): {
         ok: boolean
         id?: string
         queued?: boolean
         steered?: boolean
         error?: string
     } {
+        const profile = this.getProfile()
         const text = typeof input.text === 'string' ? input.text.trim() : ''
         const images = this.sanitizeImages(input.images)
-        if (!text && images.length === 0) {
+        const files = this.sanitizeFiles(input.files, profile.assistantId)
+        if (!text && images.length === 0 && files.length === 0) {
             return { ok: false, error: '消息内容为空' }
         }
-        const profile = this.getProfile()
         if (
             images.length === 0 &&
+            files.length === 0 &&
             (text.toLowerCase() === '/new' || text === '/新对话' || text.toLowerCase() === '/clear')
         ) {
             if (this.generating) this.stopGeneration()
@@ -637,6 +886,7 @@ export class AiAssistantRuntime {
                 toolTraces: [],
                 jumpRefs: [],
                 imagePreviews: [],
+                fileAttachments: [],
                 briefingTaskId: '',
                 briefingTitle: '',
                 modelLabel: '',
@@ -663,10 +913,11 @@ export class AiAssistantRuntime {
                 id: `ai_q_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
                 text,
                 images,
+                files,
                 createdAt: Date.now(),
             }
             if (profile.followUpMode === 'steer') {
-                this.steerNow(text, images)
+                this.steerNow(text, images, files)
                 return { ok: true, id: pending.id, steered: true }
             }
             this.queuedMessages.push(pending)
@@ -674,7 +925,7 @@ export class AiAssistantRuntime {
             return { ok: true, id: pending.id, queued: true }
         }
 
-        const userMsgId = this.dispatchTurn(text, images)
+        const userMsgId = this.dispatchTurn(text, images, files)
         return { ok: true, id: userMsgId }
     }
 
@@ -695,14 +946,14 @@ export class AiAssistantRuntime {
             const target = this.queuedMessages.find((q) => q.id === id)
             if (!target) return { ok: false, error: '队列中未找到该消息' }
             this.queuedMessages = this.queuedMessages.filter((q) => q.id !== id)
-            this.steerNow(target.text, target.images)
+            this.steerNow(target.text, target.images, target.files)
             return { ok: true }
         }
         if (action === 'send_next') {
             if (this.generating) return { ok: true }
             const next = this.queuedMessages.shift()
             if (next) {
-                this.dispatchTurn(next.text, next.images)
+                this.dispatchTurn(next.text, next.images, next.files)
             } else {
                 this.emitRuntimeState(true)
             }
@@ -744,6 +995,7 @@ export class AiAssistantRuntime {
                 toolTraces: oldTraces,
                 jumpRefs: [],
                 imagePreviews: [],
+                fileAttachments: [],
                 briefingTaskId: '',
                 briefingTitle: '',
                 modelLabel: oldModelLabel,
@@ -805,16 +1057,21 @@ export class AiAssistantRuntime {
             modelConfig: resolvedModel.config,
             modelLabel: resolvedModel.name || resolvedModel.config.model,
             historyBeforeUser,
-            userText: userMsg.content,
+            userText:
+                userMsg.content ||
+                (userMsg.fileAttachments?.length
+                    ? '请查看并处理我发送的文件，先说明内容概要或询问需要如何处理'
+                    : '请分析我发送的图片'),
             userImages: images,
+            userFiles: userMsg.fileAttachments || [],
             initialHint: '正在重新生成…',
         })
         return { ok: true }
     }
 
-    private steerNow(text: string, images: LlmImageAttachment[]) {
+    private steerNow(text: string, images: LlmImageAttachment[], files: SyncedAiFileAttachment[] = []) {
         if (!this.generating) {
-            this.dispatchTurn(text, images)
+            this.dispatchTurn(text, images, files)
             return
         }
         if (this.executingTools) {
@@ -822,6 +1079,7 @@ export class AiAssistantRuntime {
                 id: `ai_s_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
                 text,
                 images,
+                files,
                 createdAt: Date.now(),
             })
             this.statusHint = '已收到插话引导，当前工具完成后注入…'
@@ -858,6 +1116,7 @@ export class AiAssistantRuntime {
                 toolTraces: oldTraces,
                 jumpRefs: [],
                 imagePreviews: [],
+                fileAttachments: [],
                 briefingTaskId: '',
                 briefingTitle: '',
                 modelLabel: oldModel,
@@ -872,10 +1131,10 @@ export class AiAssistantRuntime {
             })
         }
 
-        this.dispatchTurn(text, images)
+        this.dispatchTurn(text, images, files)
     }
 
-    private dispatchTurn(text: string, images: LlmImageAttachment[]): string {
+    private dispatchTurn(text: string, images: LlmImageAttachment[], files: SyncedAiFileAttachment[] = []): string {
         const profile = this.getProfile()
         const resolvedModel = this.configManager.resolveProfile('chat', profile.preferredModelId)
         if (!resolvedModel) {
@@ -886,11 +1145,12 @@ export class AiAssistantRuntime {
         const assistantMsgId = `ai_a_${now + 1}_${Math.floor(Math.random() * 10000)}`
         const historyBeforeUser = this.getMessages()
 
+        const displayContent = text || (files.length > 0 ? '' : '[图片]')
         const userMsg: SyncedAiAssistantMessage = {
             id: userMsgId,
             assistantId: profile.assistantId,
             role: 'user',
-            content: text || '[图片]',
+            content: displayContent,
             reasoningSummary: '',
             toolTraces: [],
             jumpRefs: [],
@@ -899,6 +1159,7 @@ export class AiAssistantRuntime {
                 mimeType: img.mimeType,
                 base64Data: img.base64Data,
             })),
+            fileAttachments: files.slice(0, 12),
             briefingTaskId: '',
             briefingTitle: '',
             modelLabel: '',
@@ -913,6 +1174,12 @@ export class AiAssistantRuntime {
         }
         this.syncManager.upsertMessage(userMsg)
 
+        const promptText =
+            text ||
+            (files.length > 0
+                ? '用户发送了文件，请先读取并查看这些文件，总结核心内容并询问用户希望如何整理或修改。'
+                : '请分析我发送的图片')
+
         this.launchAgentRun({
             assistantMsgId,
             assistantCreatedAt: now + 1,
@@ -920,9 +1187,10 @@ export class AiAssistantRuntime {
             modelConfig: resolvedModel.config,
             modelLabel: resolvedModel.name || resolvedModel.config.model,
             historyBeforeUser,
-            userText: text || '请分析我发送的图片',
+            userText: promptText,
             userImages: images,
-            initialHint: '正在思考…',
+            userFiles: files,
+            initialHint: files.length > 0 ? '正在查看文件…' : '正在思考…',
         })
         return userMsgId
     }
@@ -936,6 +1204,7 @@ export class AiAssistantRuntime {
         historyBeforeUser: SyncedAiAssistantMessage[]
         userText: string
         userImages: LlmImageAttachment[]
+        userFiles: SyncedAiFileAttachment[]
         initialHint: string
     }) {
         this.genSeq += 1
@@ -966,6 +1235,7 @@ export class AiAssistantRuntime {
                     historyBeforeUser: params.historyBeforeUser,
                     userText: params.userText,
                     userImages: params.userImages,
+                    userFiles: params.userFiles,
                     signal: abort.signal,
                     onSteerInjected: (steeredItems) => {
                         if (!isCurrent()) return
@@ -977,7 +1247,7 @@ export class AiAssistantRuntime {
                                 id: `ai_u_steer_${ts}_${Math.floor(Math.random() * 10000)}`,
                                 assistantId: params.profile.assistantId,
                                 role: 'user',
-                                content: item.text || '[图片]',
+                                content: item.text || (item.files.length > 0 ? '' : '[图片]'),
                                 reasoningSummary: '',
                                 toolTraces: [],
                                 jumpRefs: [],
@@ -986,6 +1256,7 @@ export class AiAssistantRuntime {
                                     mimeType: img.mimeType,
                                     base64Data: img.base64Data,
                                 })),
+                                fileAttachments: item.files.slice(0, 12),
                                 briefingTaskId: '',
                                 briefingTitle: '',
                                 modelLabel: '',
@@ -1016,6 +1287,7 @@ export class AiAssistantRuntime {
                     toolTraces: res.toolTraces,
                     jumpRefs: res.jumpRefs,
                     imagePreviews: [],
+                    fileAttachments: res.fileAttachments,
                     briefingTaskId: '',
                     briefingTitle: '',
                     modelLabel: params.modelLabel,
@@ -1043,6 +1315,7 @@ export class AiAssistantRuntime {
                     toolTraces: this.toolTraces.map((t) => ({ ...t })),
                     jumpRefs: [],
                     imagePreviews: [],
+                    fileAttachments: [],
                     briefingTaskId: '',
                     briefingTitle: '',
                     modelLabel: params.modelLabel,
@@ -1079,7 +1352,7 @@ export class AiAssistantRuntime {
         if (profile.enabled && this.queuedMessages.length > 0) {
             const next = this.queuedMessages.shift()!
             try {
-                this.dispatchTurn(next.text, next.images)
+                this.dispatchTurn(next.text, next.images, next.files)
             } catch {
                 this.emitRuntimeState(true)
             }
@@ -1100,6 +1373,7 @@ export class AiAssistantRuntime {
         historyBeforeUser: SyncedAiAssistantMessage[]
         userText: string
         userImages: LlmImageAttachment[]
+        userFiles: SyncedAiFileAttachment[]
         signal: AbortSignal
         onSteerInjected: (items: RuntimePendingFollowUp[]) => void
     }): Promise<{
@@ -1107,6 +1381,7 @@ export class AiAssistantRuntime {
         reasoningText: string
         toolTraces: SyncedAiToolTrace[]
         jumpRefs: SyncedAiJumpRef[]
+        fileAttachments: SyncedAiFileAttachment[]
         inputTokens: number
         outputTokens: number
         contextUsedTokens: number
@@ -1116,20 +1391,33 @@ export class AiAssistantRuntime {
         const { seq, profile, modelConfig, signal } = params
         const isCurrent = () => this.genSeq === seq && !signal.aborted
         const storage = this.handlers?.getStorage() || null
-        const enabledTools = storage ? buildEnabledTools(profile) : []
+        const hasWorkspace = Boolean(this.workspaceManager)
+        const enabledTools = buildEnabledTools(profile, {
+            hasStorage: Boolean(storage),
+            hasWorkspace,
+        })
+        const hasChatTools =
+            Boolean(storage) &&
+            (profile.allowListChatsTool ||
+                profile.allowReadMessagesTool ||
+                profile.allowSearchHistoryTool ||
+                profile.allowSummarizeTool)
+        const hasWorkspaceTools = hasWorkspace && profile.allowWorkspaceFilesTool
         const nowMs = Date.now()
-        const systemPrompt = buildAgentSystemPrompt(profile, enabledTools.length > 0, nowMs)
+        const systemPrompt = buildAgentSystemPrompt(profile, { hasChatTools, hasWorkspaceTools }, nowMs)
         const systemTokens = estimateTextTokens(systemPrompt)
         const turns = buildContextTurns(
             params.historyBeforeUser,
             profile.maxContextTokens,
             params.userText,
             params.userImages,
+            params.userFiles,
             systemTokens,
         )
 
         const allTraces: SyncedAiToolTrace[] = []
         const knownJumpRefs = new Map<string, SyncedAiJumpRef>()
+        const sentFiles: SyncedAiFileAttachment[] = []
         let reasoningAcc = ''
         let toolsAllowed = enabledTools.length > 0
         let finalText = ''
@@ -1145,7 +1433,13 @@ export class AiAssistantRuntime {
             if (preSteer.length > 0) {
                 params.onSteerInjected(preSteer)
                 for (const item of preSteer) {
-                    turns.push({ role: 'user', text: item.text || '请分析我补充发送的图片', images: item.images })
+                    const fallback =
+                        item.files.length > 0 ? '请查看我补充发送的文件并继续处理' : '请分析我补充发送的图片'
+                    turns.push({
+                        role: 'user',
+                        text: appendFilesContext(item.text || fallback, item.files),
+                        images: item.images,
+                    })
                 }
             }
 
@@ -1206,14 +1500,20 @@ export class AiAssistantRuntime {
             lastGenMs = output.generationDurationMs
             lastTotalMs = output.durationMs
 
-            if (output.toolCalls.length === 0 || !storage) {
+            if (output.toolCalls.length === 0 || (!storage && !this.workspaceManager)) {
                 const candidateText = output.text || roundText.trim()
                 const tailSteer = this.drainSteerInbox()
                 if (tailSteer.length > 0 && round < MAX_TOOL_ROUNDS - 1) {
                     if (candidateText) turns.push({ role: 'assistant', text: candidateText })
                     params.onSteerInjected(tailSteer)
                     for (const item of tailSteer) {
-                        turns.push({ role: 'user', text: item.text || '请分析我补充发送的图片', images: item.images })
+                        const fallback =
+                            item.files.length > 0 ? '请查看我补充发送的文件并继续处理' : '请分析我补充发送的图片'
+                        turns.push({
+                            role: 'user',
+                            text: appendFilesContext(item.text || fallback, item.files),
+                            images: item.images,
+                        })
                     }
                     this.streamingContent = ''
                     this.emitRuntimeState(true)
@@ -1254,6 +1554,7 @@ export class AiAssistantRuntime {
                         storage,
                         excludedRoomIds: excluded,
                         knownJumpRefs,
+                        sentFiles,
                         signal,
                     })
                     trace.status = 'done'
@@ -1286,7 +1587,13 @@ export class AiAssistantRuntime {
             if (midSteer.length > 0) {
                 params.onSteerInjected(midSteer)
                 for (const item of midSteer) {
-                    turns.push({ role: 'user', text: item.text || '请分析我补充发送的图片', images: item.images })
+                    const fallback =
+                        item.files.length > 0 ? '请查看我补充发送的文件并继续处理' : '请分析我补充发送的图片'
+                    turns.push({
+                        role: 'user',
+                        text: appendFilesContext(item.text || fallback, item.files),
+                        images: item.images,
+                    })
                 }
             }
             this.executingTools = false
@@ -1336,6 +1643,7 @@ export class AiAssistantRuntime {
             reasoningText: reasoningAcc.trim(),
             toolTraces: allTraces,
             jumpRefs,
+            fileAttachments: sentFiles,
             inputTokens: totalIn,
             outputTokens: totalOut,
             contextUsedTokens: Math.max(0, lastIn + lastOut),
@@ -1348,17 +1656,172 @@ export class AiAssistantRuntime {
         call: LlmToolCall
         profile: SyncedAiAssistantProfile
         modelConfig: SyncedAiModelConfig
-        storage: StorageProvider
+        storage: StorageProvider | null
         excludedRoomIds: Set<number>
         knownJumpRefs: Map<string, SyncedAiJumpRef>
+        sentFiles: SyncedAiFileAttachment[]
         signal: AbortSignal
     }): Promise<{ shortSummary: string; payloadJson: string }> {
-        const { call, profile, storage, excludedRoomIds, knownJumpRefs, signal } = params
+        const { call, profile, storage, excludedRoomIds, knownJumpRefs, sentFiles, signal } = params
         let args: Record<string, unknown> = {}
         try {
             args = JSON.parse(call.argumentsJson || '{}')
         } catch {
             args = {}
+        }
+
+        // =====================================================================
+        // 沙盒工作区文件工具（不依赖 QQ 存储，跨端共享）
+        // =====================================================================
+        if (call.name.startsWith('workspace_')) {
+            if (!profile.allowWorkspaceFilesTool) {
+                throw new Error('用户已关闭「工作区文件读写」工具权限')
+            }
+            const ws = this.workspaceManager
+            if (!ws) {
+                throw new Error('服务端助手工作区尚未初始化')
+            }
+            const aid = profile.assistantId
+
+            if (call.name === 'workspace_list_files') {
+                const dir = typeof args.dir === 'string' ? args.dir.trim() : ''
+                const summary = ws.listFiles(aid, dir)
+                return {
+                    shortSummary: `工作区共 ${summary.totalFiles} 个文件（${formatByteSizeShort(summary.totalBytes)}）`,
+                    payloadJson: JSON.stringify(summary),
+                }
+            }
+
+            if (call.name === 'workspace_read_file') {
+                const relPath = typeof args.path === 'string' ? args.path.trim() : ''
+                if (!relPath) throw new Error('缺少必需参数 path')
+                const startLine = typeof args.start_line === 'number' ? args.start_line : undefined
+                const endLine = typeof args.end_line === 'number' ? args.end_line : undefined
+                const sheet = typeof args.sheet === 'string' ? args.sheet.trim() : undefined
+                const zipEntry = typeof args.zip_entry === 'string' ? args.zip_entry.trim() : undefined
+                const res = await ws.readFile(aid, relPath, { startLine, endLine, sheet, zipEntry })
+                const lineDesc =
+                    res.totalLines > 0
+                        ? `第 ${res.startLine}-${res.endLine}/${res.totalLines} 行`
+                        : formatByteSizeShort(res.size)
+                return {
+                    shortSummary: `已读取「${res.name}」（${lineDesc}）`,
+                    payloadJson: JSON.stringify(res),
+                }
+            }
+
+            if (call.name === 'workspace_search_files') {
+                const query = typeof args.query === 'string' ? args.query.trim() : ''
+                if (!query) throw new Error('缺少必需参数 query')
+                const dir = typeof args.dir === 'string' ? args.dir.trim() : ''
+                const isRegex = args.regex === true
+                const limit = typeof args.limit === 'number' ? args.limit : 30
+                const hits = await ws.searchFiles(aid, query, { dir, isRegex, limit })
+                return {
+                    shortSummary: `工作区命中 ${hits.length} 处匹配`,
+                    payloadJson: JSON.stringify({ query, hitCount: hits.length, hits }),
+                }
+            }
+
+            if (call.name === 'workspace_write_file') {
+                const relPath = typeof args.path === 'string' ? args.path.trim() : ''
+                const content = typeof args.content === 'string' ? args.content : ''
+                if (!relPath) throw new Error('缺少必需参数 path')
+                const encoding = typeof args.encoding === 'string' ? args.encoding.trim() : 'utf-8'
+                const overwrite = args.overwrite !== false
+                const meta = await ws.writeFile(aid, relPath, content, { encoding, overwrite })
+                return {
+                    shortSummary: `已写入「${meta.name}」（${formatByteSizeShort(meta.size)}）`,
+                    payloadJson: JSON.stringify({ ok: true, file: meta }),
+                }
+            }
+
+            if (call.name === 'workspace_edit_file') {
+                const relPath = typeof args.path === 'string' ? args.path.trim() : ''
+                const oldText = typeof args.old_text === 'string' ? args.old_text : ''
+                const newText = typeof args.new_text === 'string' ? args.new_text : ''
+                const replaceAll = args.replace_all === true
+                if (!relPath) throw new Error('缺少必需参数 path')
+                const res = ws.editTextFile(aid, relPath, oldText, newText, replaceAll)
+                return {
+                    shortSummary: `已编辑「${res.file.name}」（替换 ${res.replacements} 处）`,
+                    payloadJson: JSON.stringify({ ok: true, ...res }),
+                }
+            }
+
+            if (call.name === 'workspace_manage_files') {
+                const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : ''
+                const relPath = typeof args.path === 'string' ? args.path.trim() : ''
+                if (!relPath) throw new Error('缺少必需参数 path')
+                if (action === 'mkdir') {
+                    const res = ws.mkdir(aid, relPath)
+                    return {
+                        shortSummary: `已创建目录「${res.path}」`,
+                        payloadJson: JSON.stringify({ ok: true, ...res }),
+                    }
+                }
+                if (action === 'move') {
+                    const targetPath = typeof args.target_path === 'string' ? args.target_path.trim() : ''
+                    if (!targetPath) throw new Error('move 操作需要提供 target_path')
+                    const res = ws.moveOrRename(aid, relPath, targetPath)
+                    return {
+                        shortSummary: `已移动至「${res.to}」`,
+                        payloadJson: JSON.stringify({ ok: true, ...res }),
+                    }
+                }
+                if (action === 'copy') {
+                    const targetPath = typeof args.target_path === 'string' ? args.target_path.trim() : ''
+                    if (!targetPath) throw new Error('copy 操作需要提供 target_path')
+                    const res = ws.copyEntry(aid, relPath, targetPath)
+                    return {
+                        shortSummary: `已复制至「${res.to}」`,
+                        payloadJson: JSON.stringify({ ok: true, ...res }),
+                    }
+                }
+                if (action === 'delete') {
+                    const res = ws.deleteEntry(aid, relPath)
+                    return {
+                        shortSummary: `已删除「${res.deleted}」`,
+                        payloadJson: JSON.stringify({ ok: true, ...res }),
+                    }
+                }
+                if (action === 'zip') {
+                    const sourcePaths = Array.isArray(args.source_paths)
+                        ? args.source_paths.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+                        : []
+                    if (sourcePaths.length === 0) throw new Error('zip 操作需要提供 source_paths 列表')
+                    const file = await ws.packZip(aid, relPath, sourcePaths)
+                    return {
+                        shortSummary: `已打包「${file.name}」（${formatByteSizeShort(file.size)}）`,
+                        payloadJson: JSON.stringify({ ok: true, file }),
+                    }
+                }
+                throw new Error(`不支持的 workspace_manage_files action：${action}`)
+            }
+
+            if (call.name === 'workspace_send_file') {
+                const relPath = typeof args.path === 'string' ? args.path.trim() : ''
+                if (!relPath) throw new Error('缺少必需参数 path')
+                const meta = ws.getFileMeta(aid, relPath)
+                if (sentFiles.length < 12 && !sentFiles.some((f) => f.path === meta.path)) {
+                    sentFiles.push(meta)
+                }
+                return {
+                    shortSummary: `已附带文件「${meta.name}」（${formatByteSizeShort(meta.size)}）`,
+                    payloadJson: JSON.stringify({
+                        ok: true,
+                        attached: true,
+                        file: meta,
+                        caption: typeof args.caption === 'string' ? args.caption.trim() : '',
+                    }),
+                }
+            }
+
+            throw new Error(`未知工作区工具：${call.name}`)
+        }
+
+        if (!storage) {
+            throw new Error('Bifröst 聊天记录存储尚未就绪')
         }
 
         const allRooms = ((await storage.getAllRooms()) || []).filter(
@@ -1946,6 +2409,7 @@ export class AiAssistantRuntime {
             toolTraces: [],
             jumpRefs: params.jumpRefs,
             imagePreviews: [],
+            fileAttachments: [],
             briefingTaskId: params.task.id,
             briefingTitle: params.task.title,
             modelLabel: params.modelLabel,
@@ -2303,9 +2767,12 @@ let runtimeSingleton: AiAssistantRuntime | null = null
 export const getAiAssistantRuntime = (
     syncManager: AiAssistantSyncManager,
     configManager: AiConfigManager,
+    workspaceManager?: AiWorkspaceManager | null,
 ): AiAssistantRuntime => {
     if (!runtimeSingleton) {
-        runtimeSingleton = new AiAssistantRuntime(syncManager, configManager)
+        runtimeSingleton = new AiAssistantRuntime(syncManager, configManager, streamAgentTurn, workspaceManager ?? null)
+    } else if (workspaceManager) {
+        runtimeSingleton.setWorkspaceManager(workspaceManager)
     }
     return runtimeSingleton
 }

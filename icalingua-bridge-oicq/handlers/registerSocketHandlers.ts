@@ -31,6 +31,7 @@ import {
 import { getAiAssistantSyncManager } from '../utils/aiAssistantSyncManager'
 import { getAiConfigManager, sanitizeAiModelConfig } from '../utils/aiConfigManager'
 import { getAiAssistantRuntime } from '../utils/aiAssistantRuntime'
+import { getAiWorkspaceManager } from '../utils/aiWorkspaceManager'
 import { fetchAvailableAiModels, testAiConnection } from '../utils/aiLlmClient'
 import { config, userConfig } from '../providers/configManager'
 import {
@@ -986,10 +987,12 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
     })
 
     // AI 助手跨端同步与 Bifröst 服务端 AI 运行时
+    const getAiWorkspace = () => getAiWorkspaceManager(config.aiWorkspaceDir)
     const getAiRuntime = () =>
         getAiAssistantRuntime(
             getAiAssistantSyncManager(config.aiAssistantSyncFile),
             getAiConfigManager(config.aiConfigFile),
+            getAiWorkspace(),
         )
 
     socket.on('aiConfigGet', (resolve?: (res: unknown) => void) => {
@@ -1043,12 +1046,68 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
     })
     socket.on(
         'aiAssistantSend',
-        (payload: { text?: unknown; images?: unknown } | undefined, resolve?: (res: unknown) => void) => {
+        (
+            payload: { text?: unknown; images?: unknown; files?: unknown } | undefined,
+            resolve?: (res: unknown) => void,
+        ) => {
             try {
                 const res = getAiRuntime().sendMessage(payload || {})
                 resolve?.(res)
             } catch (error) {
                 resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'aiWorkspaceList',
+        (payload: { assistantId?: unknown; dir?: unknown } | undefined, resolve?: (res: unknown) => void) => {
+            if (typeof resolve !== 'function') return
+            try {
+                const aid = typeof payload?.assistantId === 'string' ? payload.assistantId : undefined
+                const dir = typeof payload?.dir === 'string' ? payload.dir : ''
+                const summary = getAiWorkspace().listFiles(aid, dir)
+                resolve({ ok: true, ...summary })
+            } catch (error) {
+                resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'aiWorkspaceDelete',
+        (payload: { assistantId?: unknown; path?: unknown } | undefined, resolve?: (res: unknown) => void) => {
+            try {
+                const aid = typeof payload?.assistantId === 'string' ? payload.assistantId : undefined
+                const relPath = typeof payload?.path === 'string' ? payload.path : ''
+                const res = getAiWorkspace().deleteEntry(aid, relPath)
+                resolve?.({ ok: true, ...res })
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'aiWorkspaceClear',
+        (payload: { assistantId?: unknown } | undefined, resolve?: (res: unknown) => void) => {
+            try {
+                const aid = typeof payload?.assistantId === 'string' ? payload.assistantId : undefined
+                const res = getAiWorkspace().clearWorkspace(aid)
+                resolve?.({ ok: true, ...res })
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'aiWorkspaceGetDownloadUrl',
+        (payload: { assistantId?: unknown; path?: unknown } | undefined, resolve?: (res: unknown) => void) => {
+            if (typeof resolve !== 'function') return
+            try {
+                const aid = typeof payload?.assistantId === 'string' ? payload.assistantId : undefined
+                const relPath = typeof payload?.path === 'string' ? payload.path : ''
+                const issued = getAiWorkspace().createDownloadToken(aid, relPath)
+                resolve({ ok: true, downloadPath: issued.downloadPath, file: issued.meta })
+            } catch (error) {
+                resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
             }
         },
     )

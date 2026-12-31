@@ -30,6 +30,13 @@ export type SyncedAiImagePreview = {
     base64Data: string
 }
 
+export type SyncedAiFileAttachment = {
+    path: string
+    name: string
+    size: number
+    mimeType: string
+}
+
 export type SyncedAiPersonaPreset = {
     id: string
     title: string
@@ -60,6 +67,7 @@ export type SyncedAiAssistantProfile = {
     allowReadMessagesTool: boolean
     allowSearchHistoryTool: boolean
     allowSummarizeTool: boolean
+    allowWorkspaceFilesTool: boolean
     excludedRoomIds: number[]
     preferredModelId: string
     lastReadTime: number
@@ -77,6 +85,7 @@ export type SyncedAiAssistantMessage = {
     toolTraces: SyncedAiToolTrace[]
     jumpRefs: SyncedAiJumpRef[]
     imagePreviews: SyncedAiImagePreview[]
+    fileAttachments: SyncedAiFileAttachment[]
     briefingTaskId: string
     briefingTitle: string
     modelLabel: string
@@ -188,6 +197,7 @@ const MAX_CONTENT_LENGTH = 120_000
 const MAX_REASONING_LENGTH = 8_000
 const MAX_IMAGE_PREVIEWS = 4
 const MAX_IMAGE_PREVIEW_BASE64_LENGTH = 260_000
+const MAX_FILE_ATTACHMENTS = 12
 const MAX_EXCLUDED_ROOMS = 500
 const CLAIM_TTL_MS = 14 * 24 * 60 * 60 * 1000
 const DEFAULT_CLAIM_LEASE_MS = 10 * 60 * 1000
@@ -299,6 +309,31 @@ const sanitizeImagePreviews = (raw: unknown): SyncedAiImagePreview[] => {
     return out
 }
 
+const sanitizeFileAttachments = (raw: unknown): SyncedAiFileAttachment[] => {
+    if (!Array.isArray(raw)) return []
+    const out: SyncedAiFileAttachment[] = []
+    const seen = new Set<string>()
+    for (const item of raw) {
+        if (out.length >= MAX_FILE_ATTACHMENTS) break
+        if (!item || typeof item !== 'object') continue
+        const obj = item as Record<string, unknown>
+        const relPath = clampString(obj.path, 512, '').replace(/\\/g, '/').replace(/^\/+/, '').trim()
+        if (!relPath || relPath.includes('..') || seen.has(relPath)) continue
+        seen.add(relPath)
+        const fallbackName = relPath.split('/').pop() || 'file'
+        const name = clampString(obj.name, 200, fallbackName).trim() || fallbackName
+        const sizeRaw = typeof obj.size === 'number' ? obj.size : Number(obj.size)
+        const size = Number.isFinite(sizeRaw) && sizeRaw >= 0 ? Math.min(500 * 1024 * 1024, Math.round(sizeRaw)) : 0
+        out.push({
+            path: relPath,
+            name,
+            size,
+            mimeType: clampString(obj.mimeType, 128, 'application/octet-stream').trim() || 'application/octet-stream',
+        })
+    }
+    return out
+}
+
 const sanitizeCustomPersonas = (raw: unknown): SyncedAiPersonaPreset[] => {
     if (!Array.isArray(raw)) return []
     const out: SyncedAiPersonaPreset[] = []
@@ -372,6 +407,7 @@ const sanitizeProfile = (raw: unknown, nowMs: number): SyncedAiAssistantProfile 
         allowReadMessagesTool: obj.allowReadMessagesTool !== false,
         allowSearchHistoryTool: obj.allowSearchHistoryTool !== false,
         allowSummarizeTool: obj.allowSummarizeTool !== false,
+        allowWorkspaceFilesTool: obj.allowWorkspaceFilesTool !== false,
         excludedRoomIds: sanitizeRoomIdList(obj.excludedRoomIds, MAX_EXCLUDED_ROOMS),
         preferredModelId: clampString(obj.preferredModelId, 128, '').trim(),
         lastReadTime,
@@ -409,6 +445,7 @@ const sanitizeMessage = (raw: unknown, nowMs: number): SyncedAiAssistantMessage 
         toolTraces: sanitizeToolTraces(obj.toolTraces),
         jumpRefs: sanitizeJumpRefs(obj.jumpRefs),
         imagePreviews: sanitizeImagePreviews(obj.imagePreviews),
+        fileAttachments: sanitizeFileAttachments(obj.fileAttachments),
         briefingTaskId: clampString(obj.briefingTaskId, 96, '').trim(),
         briefingTitle: clampString(obj.briefingTitle, 120, '').trim(),
         modelLabel: clampString(obj.modelLabel, 120, '').trim(),
@@ -592,7 +629,12 @@ export class AiAssistantSyncManager {
         }))
         const messagesByAssistant: Record<string, SyncedAiAssistantMessage[]> = {}
         for (const [aid, list] of Object.entries(this.store.messagesByAssistant)) {
-            messagesByAssistant[aid] = list.filter((m) => !m.deleted).map((m) => ({ ...m }))
+            messagesByAssistant[aid] = list
+                .filter((m) => !m.deleted)
+                .map((m) => ({
+                    ...m,
+                    fileAttachments: (m.fileAttachments || []).map((f) => ({ ...f })),
+                }))
         }
         const briefingTasks = Object.values(this.store.briefingTasks)
             .map((t) => ({ ...t, daysOfWeek: [...t.daysOfWeek], roomIds: [...t.roomIds] }))

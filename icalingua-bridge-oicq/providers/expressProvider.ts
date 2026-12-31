@@ -2,6 +2,7 @@ import express, { Express } from 'express'
 import sendImgTokenManager from '../utils/sendImgTokenManager'
 import { getStickerSyncManager } from '../utils/stickerSyncManager'
 import { getScheduledMessageManager } from '../utils/scheduledMessageManager'
+import { getAiWorkspaceManager } from '../utils/aiWorkspaceManager'
 import { config } from './configManager'
 import type oicqAdapter from '../adapters/oicqAdapter'
 import type { SendMessageAck } from '@icalingua/types/SendMessageParams'
@@ -35,6 +36,10 @@ const parser = json({
 const stickerRawParser = express.raw({
     type: '*/*',
     limit: '16mb',
+})
+const aiWorkspaceRawParser = express.raw({
+    type: '*/*',
+    limit: '26mb',
 })
 
 const requireSendToken = (req, res, next) => {
@@ -71,6 +76,7 @@ const mountBaseRoutes = (targetApp: Express, options?: ExpressAppOptions) => {
 const mountAdapterRoutes = (targetApp: Express, adapter: typeof oicqAdapter) => {
     const stickerSync = getStickerSyncManager(config.stickerSyncDir)
     const scheduledMessages = getScheduledMessageManager(config.scheduledMessagesFile, config.scheduledMediaDir)
+    const aiWorkspace = getAiWorkspaceManager(config.aiWorkspaceDir)
 
     targetApp.post('/api/:token/sendMessage', requireSendToken, parser, (req, res) => {
         let responded = false
@@ -136,6 +142,44 @@ const mountAdapterRoutes = (targetApp: Express, adapter: typeof oicqAdapter) => 
             res.status(200).json({ ok: true, file: meta })
         } catch (error) {
             res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+
+    targetApp.post('/api/:token/aiWorkspace/upload', requireSendToken, aiWorkspaceRawParser, (req, res) => {
+        const assistantId = typeof req.query.assistantId === 'string' ? req.query.assistantId : undefined
+        const fileName = typeof req.query.fileName === 'string' ? req.query.fileName : 'upload.bin'
+        const targetDir = typeof req.query.dir === 'string' ? req.query.dir : 'inbox'
+        const mimeType =
+            typeof req.query.mimeType === 'string'
+                ? req.query.mimeType
+                : typeof req.headers['content-type'] === 'string'
+                  ? req.headers['content-type']
+                  : undefined
+        const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0)
+        try {
+            const file = aiWorkspace.saveUploadedFile(assistantId, fileName, body, { targetDir, mimeType })
+            res.status(200).json({ ok: true, file })
+        } catch (error) {
+            res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+
+    targetApp.get('/api/ai-workspace/download/:token/:fileName', (req, res) => {
+        try {
+            const resolved = aiWorkspace.resolveDownloadToken(req.params.token)
+            if (!resolved) {
+                return res.status(404).json({ ok: false, error: '下载链接无效或已过期' })
+            }
+            const asciiFallback = resolved.meta.name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'file'
+            const encodedUtf8 = encodeURIComponent(resolved.meta.name)
+            res.setHeader('Content-Type', resolved.meta.mimeType || 'application/octet-stream')
+            res.setHeader('Content-Length', String(resolved.bytes.length))
+            res.setHeader('Content-Disposition', `inline; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`)
+            res.setHeader('Cache-Control', 'private, max-age=300')
+            res.status(200).send(resolved.bytes)
+        } catch (error: any) {
+            const status = error?.code === 'ENOENT' ? 404 : 400
+            res.status(status).json({ ok: false, error: error instanceof Error ? error.message : String(error) })
         }
     })
 }

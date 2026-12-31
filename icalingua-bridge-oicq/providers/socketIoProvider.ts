@@ -17,6 +17,7 @@ import { getScheduledMessageManager, resetScheduledMessageManager } from '../uti
 import { getAiAssistantSyncManager, resetAiAssistantSyncManager } from '../utils/aiAssistantSyncManager'
 import { getAiConfigManager, resetAiConfigManager } from '../utils/aiConfigManager'
 import { getAiAssistantRuntime, resetAiAssistantRuntime } from '../utils/aiAssistantRuntime'
+import { getAiWorkspaceManager, resetAiWorkspaceManager } from '../utils/aiWorkspaceManager'
 import { stopCleanupTimer } from '../utils/uploadFileManager'
 import { initVoiceSidecarClient, stopVoiceSidecarClient } from '../clients/VoiceSidecarClient'
 import fs from 'fs'
@@ -122,7 +123,11 @@ export const startBridgeServer = async (
         const target = sourceSocketId ? io.to('authed').except(sourceSocketId) : io.to('authed')
         target.emit('aiConfigUpdated', nextConfig)
     })
-    const aiRuntime = getAiAssistantRuntime(aiSyncManager, aiConfigManager)
+    const aiWorkspace = getAiWorkspaceManager(config.aiWorkspaceDir)
+    aiWorkspace.setBroadcastHandler((event) => {
+        io.to('authed').emit('aiWorkspaceUpdated', event)
+    })
+    const aiRuntime = getAiAssistantRuntime(aiSyncManager, aiConfigManager, aiWorkspace)
     aiRuntime.setHandlers({
         getStorage: () => {
             const maybe = adapter as unknown as {
@@ -224,6 +229,7 @@ export const startBridgeServer = async (
                                 scheduledMessages: true,
                                 aiAssistantSync: true,
                                 aiRuntime: true,
+                                aiWorkspace: true,
                                 notifyMode: true,
                                 historySyncProgress: true,
                                 syncNotificationSettings: adapter.supportsNotificationSync === true,
@@ -298,6 +304,7 @@ export const startBridgeServer = async (
         resetDraftSyncManager()
         resetStickerSyncManager()
         resetAiAssistantRuntime()
+        resetAiWorkspaceManager()
         resetAiConfigManager()
         resetAiAssistantSyncManager()
 
@@ -362,6 +369,7 @@ export const stopBridgeServer = async () => {
     resetDraftSyncManager()
     resetStickerSyncManager()
     resetAiAssistantRuntime()
+    resetAiWorkspaceManager()
     resetAiConfigManager()
     resetAiAssistantSyncManager()
 
