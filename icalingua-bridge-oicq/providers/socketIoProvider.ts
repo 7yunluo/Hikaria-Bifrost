@@ -14,6 +14,9 @@ import gfsTokenManager from '../utils/gfsTokenManager'
 import { getStickerSyncManager, resetStickerSyncManager } from '../utils/stickerSyncManager'
 import { getDraftSyncManager, resetDraftSyncManager } from '../utils/draftSyncManager'
 import { getScheduledMessageManager, resetScheduledMessageManager } from '../utils/scheduledMessageManager'
+import { getAiAssistantSyncManager, resetAiAssistantSyncManager } from '../utils/aiAssistantSyncManager'
+import { getAiConfigManager, resetAiConfigManager } from '../utils/aiConfigManager'
+import { getAiAssistantRuntime, resetAiAssistantRuntime } from '../utils/aiAssistantRuntime'
 import { stopCleanupTimer } from '../utils/uploadFileManager'
 import { initVoiceSidecarClient, stopVoiceSidecarClient } from '../clients/VoiceSidecarClient'
 import fs from 'fs'
@@ -105,6 +108,32 @@ export const startBridgeServer = async (
         const target = sourceSocketId ? io.to('authed').except(sourceSocketId) : io.to('authed')
         target.emit('draftSyncUpdated', event)
     })
+    const aiSyncManager = getAiAssistantSyncManager(config.aiAssistantSyncFile)
+    aiSyncManager.setBroadcastHandler((event, sourceSocketId) => {
+        const target = sourceSocketId ? io.to('authed').except(sourceSocketId) : io.to('authed')
+        target.emit('aiAssistantUpdated', event)
+    })
+    const aiConfigManager = getAiConfigManager(config.aiConfigFile)
+    aiConfigManager.setBroadcastHandler((nextConfig, sourceSocketId) => {
+        const target = sourceSocketId ? io.to('authed').except(sourceSocketId) : io.to('authed')
+        target.emit('aiConfigUpdated', nextConfig)
+    })
+    const aiRuntime = getAiAssistantRuntime(aiSyncManager, aiConfigManager)
+    aiRuntime.setHandlers({
+        getStorage: () => {
+            const maybe = adapter as unknown as {
+                getStorage?: () => import('@icalingua/types/StorageProvider').default | null
+            }
+            return maybe.getStorage?.() || null
+        },
+        emitToAll: (event, payload) => {
+            io.to('authed').emit(event, payload)
+        },
+        emitToSocket: (socketId, event, payload) => {
+            io.to(socketId).emit(event, payload)
+        },
+    })
+    aiRuntime.start()
     const scheduledMessages = getScheduledMessageManager(config.scheduledMessagesFile, config.scheduledMediaDir)
     scheduledMessages.setHandlers({
         dispatch: async (params) => {
@@ -189,6 +218,8 @@ export const startBridgeServer = async (
                                 stickerSync: true,
                                 draftSync: true,
                                 scheduledMessages: true,
+                                aiAssistantSync: true,
+                                aiRuntime: true,
                                 notifyMode: true,
                                 historySyncProgress: true,
                                 syncNotificationSettings: adapter.supportsNotificationSync === true,
@@ -262,6 +293,9 @@ export const startBridgeServer = async (
         resetScheduledMessageManager()
         resetDraftSyncManager()
         resetStickerSyncManager()
+        resetAiAssistantRuntime()
+        resetAiConfigManager()
+        resetAiAssistantSyncManager()
 
         await closeServerGracefully(io, httpServer)
         if (unix && fs.existsSync(unix)) {
@@ -323,6 +357,9 @@ export const stopBridgeServer = async () => {
     resetScheduledMessageManager()
     resetDraftSyncManager()
     resetStickerSyncManager()
+    resetAiAssistantRuntime()
+    resetAiConfigManager()
+    resetAiAssistantSyncManager()
 
     await closeServerGracefully(io, httpServer)
 }

@@ -2970,6 +2970,9 @@ const adapter = {
     async searchMessagesMulti(request: MultiKeywordSearchRequest) {
         return executeMultiKeywordSearch(storage, request)
     },
+    getStorage() {
+        return storage || null
+    },
     reLogin() {
         if (!bot || !botLifecycle.isCurrentBot(bot)) {
             if (!adapter.loggedIn) {

@@ -25,6 +25,10 @@ export type Config = {
     scheduledMessagesFile?: string
     /** 自定义定时消息附件持久化目录（默认 data/scheduled_media） */
     scheduledMediaDir?: string
+    /** 自定义 AI 助手跨端同步持久化文件路径（默认 data/ai_assistant.json） */
+    aiAssistantSyncFile?: string
+    /** 自定义 Bifröst 服务端 BYOK AI 模型配置文件路径（默认 data/ai_config.json，权限 0600） */
+    aiConfigFile?: string
     /** 是否在登录上线时自动全量覆盖同步已有会话的 QQ 通知设置（默认关闭；新会话出现时始终会自动获取初始 QQ 免打扰设置） */
     autoSyncNotificationSettings?: boolean
     /** 可选的语音通话 Sidecar 配置（默认关闭） */

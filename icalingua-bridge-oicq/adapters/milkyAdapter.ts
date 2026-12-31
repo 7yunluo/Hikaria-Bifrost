@@ -2423,6 +2423,9 @@ const adapter: typeof oicqAdapter = {
     async searchMessagesMulti(request: MultiKeywordSearchRequest) {
         return executeMultiKeywordSearch(storage, request)
     },
+    getStorage() {
+        return storage || null
+    },
     addRoom(room: Room) {
         return storage.addRoom(room)
     },

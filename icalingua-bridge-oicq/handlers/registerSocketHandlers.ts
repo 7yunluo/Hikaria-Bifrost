@@ -28,6 +28,10 @@ import {
     type ScheduledMessageCreateInput,
     type ScheduledMessageUpdateInput,
 } from '../utils/scheduledMessageManager'
+import { getAiAssistantSyncManager } from '../utils/aiAssistantSyncManager'
+import { getAiConfigManager, sanitizeAiModelConfig } from '../utils/aiConfigManager'
+import { getAiAssistantRuntime } from '../utils/aiAssistantRuntime'
+import { fetchAvailableAiModels, testAiConnection } from '../utils/aiLlmClient'
 import { config, userConfig } from '../providers/configManager'
 import {
     acquireUploadedFile,
@@ -980,4 +984,280 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
             deleteUploadedFile(fileHash)
         }
     })
+
+    // AI 助手跨端同步与 Bifröst 服务端 AI 运行时
+    const getAiRuntime = () =>
+        getAiAssistantRuntime(
+            getAiAssistantSyncManager(config.aiAssistantSyncFile),
+            getAiConfigManager(config.aiConfigFile),
+        )
+
+    socket.on('aiConfigGet', (resolve?: (res: unknown) => void) => {
+        if (typeof resolve !== 'function') return
+        try {
+            const cfg = getAiConfigManager(config.aiConfigFile).getConfig()
+            resolve({ ok: true, config: cfg })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+    socket.on('aiConfigSave', (payload: unknown, resolve?: (res: unknown) => void) => {
+        try {
+            const saved = getAiConfigManager(config.aiConfigFile).saveConfig(payload, socket.id)
+            resolve?.({ ok: true, config: saved })
+        } catch (error) {
+            resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+    socket.on('aiConfigTest', async (payload: unknown, resolve?: (res: unknown) => void) => {
+        if (typeof resolve !== 'function') return
+        try {
+            const result = await testAiConnection(sanitizeAiModelConfig(payload))
+            resolve(result)
+        } catch (error) {
+            resolve({
+                ok: false,
+                latencyMs: 0,
+                message: error instanceof Error ? error.message : String(error),
+                replyPreview: '',
+            })
+        }
+    })
+    socket.on('aiConfigFetchModels', async (payload: unknown, resolve?: (res: unknown) => void) => {
+        if (typeof resolve !== 'function') return
+        try {
+            const models = await fetchAvailableAiModels(sanitizeAiModelConfig(payload))
+            resolve({ ok: true, models })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+
+    socket.on('aiAssistantRuntimeGetState', (resolve?: (res: unknown) => void) => {
+        if (typeof resolve !== 'function') return
+        try {
+            resolve({ ok: true, state: getAiRuntime().getRuntimeState() })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+    socket.on(
+        'aiAssistantSend',
+        (payload: { text?: unknown; images?: unknown } | undefined, resolve?: (res: unknown) => void) => {
+            try {
+                const res = getAiRuntime().sendMessage(payload || {})
+                resolve?.(res)
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'aiAssistantRegenerate',
+        (payload: { messageId?: unknown } | string | undefined, resolve?: (res: unknown) => void) => {
+            try {
+                const msgId = typeof payload === 'string' ? payload : String(payload?.messageId || '')
+                resolve?.(getAiRuntime().regenerateMessage(msgId))
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on('aiAssistantStop', (resolve?: (res: unknown) => void) => {
+        try {
+            resolve?.(getAiRuntime().stopGeneration())
+        } catch (error) {
+            resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+    socket.on(
+        'aiAssistantQueueAction',
+        (payload: { action?: unknown; id?: unknown } | undefined, resolve?: (res: unknown) => void) => {
+            try {
+                resolve?.(getAiRuntime().handleQueueAction(payload || {}))
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'aiAssistantTriggerBriefing',
+        (
+            payload: { taskId?: unknown; replaceMessageId?: unknown } | string | undefined,
+            resolve?: (res: unknown) => void,
+        ) => {
+            try {
+                const taskId = typeof payload === 'string' ? payload : String(payload?.taskId || '')
+                const replaceId =
+                    typeof payload === 'object' && payload && typeof payload.replaceMessageId === 'string'
+                        ? payload.replaceMessageId
+                        : undefined
+                resolve?.(getAiRuntime().triggerBriefing(taskId, replaceId))
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+
+    socket.on('aiSummaryGetStates', (resolve?: (res: unknown) => void) => {
+        if (typeof resolve !== 'function') return
+        try {
+            resolve({ ok: true, states: getAiRuntime().getSummaryStates() })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+    socket.on('aiSummaryStart', (payload: Record<string, unknown> | undefined, resolve?: (res: unknown) => void) => {
+        try {
+            const p = payload || {}
+            const res = getAiRuntime().startSummary({
+                roomId: Number(p.roomId),
+                roomName: typeof p.roomName === 'string' ? p.roomName : undefined,
+                range: (typeof p.range === 'string' ? p.range : 'LAST_24_HOURS') as
+                    'FROM_UNREAD' | 'TODAY' | 'LAST_24_HOURS' | 'THIS_WEEK' | 'CUSTOM_TIME',
+                detailLevel: p.detailLevel === 'detailed' ? 'detailed' : 'concise',
+                includeImages: p.includeImages === true,
+                focusHint: typeof p.focusHint === 'string' ? p.focusHint : '',
+                customStartMs: typeof p.customStartMs === 'number' ? p.customStartMs : undefined,
+                customEndMs: typeof p.customEndMs === 'number' ? p.customEndMs : undefined,
+                customStartText: typeof p.customStartText === 'string' ? p.customStartText : '',
+                customEndText: typeof p.customEndText === 'string' ? p.customEndText : '',
+            })
+            resolve?.(res)
+        } catch (error) {
+            resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+    socket.on('aiSummaryStop', (roomId: unknown, resolve?: (res: unknown) => void) => {
+        try {
+            resolve?.(getAiRuntime().stopSummary(Number(roomId)))
+        } catch (error) {
+            resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+    socket.on(
+        'aiSearchRun',
+        async (
+            payload: { searchId?: string; query?: string; targetRoomIds?: number[] } | undefined,
+            resolve?: (res: unknown) => void,
+        ) => {
+            try {
+                const res = await getAiRuntime().runGlobalSearch(payload || {}, socket.id)
+                resolve?.(res)
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on('aiSearchStop', (searchId: unknown, resolve?: (res: unknown) => void) => {
+        try {
+            resolve?.(getAiRuntime().stopSearch(String(searchId || '')))
+        } catch (error) {
+            resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+
+    socket.on('aiAssistantGetSnapshot', (resolve?: (res: unknown) => void) => {
+        if (typeof resolve !== 'function') return
+        try {
+            resolve({ ok: true, ...getAiAssistantSyncManager(config.aiAssistantSyncFile).getSnapshot() })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+    socket.on('aiAssistantUpsertProfile', (payload: unknown, resolve?: (res: unknown) => void) => {
+        try {
+            const res = getAiAssistantSyncManager(config.aiAssistantSyncFile).upsertProfile(payload, socket.id)
+            if (res.applied) {
+                getAiRuntime().handleProfileUpdated(res.profile)
+            }
+            resolve?.(res)
+        } catch (error) {
+            resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+    socket.on('aiAssistantUpsertMessage', (payload: unknown, resolve?: (res: unknown) => void) => {
+        try {
+            const res = getAiAssistantSyncManager(config.aiAssistantSyncFile).upsertMessage(payload, socket.id)
+            resolve?.(res)
+        } catch (error) {
+            resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+    socket.on(
+        'aiAssistantDeleteMessages',
+        (
+            payload: { assistantId?: unknown; messageIds?: unknown; clearAll?: unknown } | undefined,
+            resolve?: (res: unknown) => void,
+        ) => {
+            try {
+                const res = getAiAssistantSyncManager(config.aiAssistantSyncFile).deleteMessages(
+                    payload || {},
+                    socket.id,
+                )
+                if (payload?.clearAll === true) {
+                    getAiRuntime().handleMessagesCleared()
+                }
+                resolve?.(res)
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on('aiAssistantUpsertBriefingTask', (payload: unknown, resolve?: (res: unknown) => void) => {
+        try {
+            const res = getAiAssistantSyncManager(config.aiAssistantSyncFile).upsertBriefingTask(payload, socket.id)
+            resolve?.(res)
+        } catch (error) {
+            resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+    socket.on('aiAssistantDeleteBriefingTask', (taskId: unknown, resolve?: (res: unknown) => void) => {
+        try {
+            const res = getAiAssistantSyncManager(config.aiAssistantSyncFile).deleteBriefingTask(taskId, socket.id)
+            resolve?.(res)
+        } catch (error) {
+            resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+    socket.on(
+        'aiAssistantClaimBriefingRun',
+        (
+            payload: { taskId?: unknown; slotKey?: unknown; deviceId?: unknown; leaseMs?: unknown } | undefined,
+            resolve?: (res: unknown) => void,
+        ) => {
+            try {
+                const res = getAiAssistantSyncManager(config.aiAssistantSyncFile).claimBriefingRun(payload || {})
+                resolve?.(res)
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'aiAssistantFinishBriefingRun',
+        (
+            payload:
+                | {
+                      taskId?: unknown
+                      slotKey?: unknown
+                      deviceId?: unknown
+                      status?: unknown
+                      coveredUntilMs?: unknown
+                      error?: unknown
+                  }
+                | undefined,
+            resolve?: (res: unknown) => void,
+        ) => {
+            try {
+                const res = getAiAssistantSyncManager(config.aiAssistantSyncFile).finishBriefingRun(
+                    payload || {},
+                    socket.id,
+                )
+                resolve?.(res)
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
 }

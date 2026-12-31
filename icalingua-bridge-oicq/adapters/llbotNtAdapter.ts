@@ -3980,6 +3980,9 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         async searchMessagesMulti(request: MultiKeywordSearchRequest) {
             return executeMultiKeywordSearch(storage, request)
         },
+        getStorage() {
+            return storage || null
+        },
         updateMessage(roomId: number, messageId: string, message: object) {
             return storage?.updateMessage(roomId, messageId, message)
         },
