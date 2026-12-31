@@ -6,6 +6,7 @@ import path from 'path'
 import iconv from 'iconv-lite'
 import JSZip from 'jszip'
 import { AiWorkspaceManager } from './aiWorkspaceManager'
+import { AiWorkspaceTerminal, resetAiWorkspaceTerminal, validateWorkspaceCommand } from './aiWorkspaceTerminal'
 import { AiAssistantSyncManager } from './aiAssistantSyncManager'
 import { AiConfigManager } from './aiConfigManager'
 import { AiAssistantRuntime } from './aiAssistantRuntime'
@@ -432,6 +433,129 @@ test('AiAssistantRuntime supports image-only/multimodal chat, multi-turn image m
         // Call 1 saw 1 image (direct); Call 2 saw 1 image (multi-turn history memory); Call 3 saw 2 images (history + workspace_view_image)!
         assert.deepEqual(seenTurnImages, [1, 1, 2])
     } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})
+
+test('AiWorkspaceTerminal enforces sandbox guards, strips env secrets, and runs chained workspace commands', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hikaria-ws-term-'))
+    const prevSecret = process.env.HIKARIA_TEST_SECRET_TOKEN
+    process.env.HIKARIA_TEST_SECRET_TOKEN = 'super-secret-value-123'
+    try {
+        const wsMgr = new AiWorkspaceManager(path.join(tmpDir, 'workspace'))
+        const term = new AiWorkspaceTerminal(wsMgr)
+        const wsRoot = wsMgr.ensureWorkspaceDirForExec('primary', '').root
+
+        // Dangerous / escape commands must be rejected statically
+        assert.throws(() =>
+            validateWorkspaceCommand('cat /app/data/ai_config.json', { workspaceRoot: wsRoot, relCwd: '' }),
+        )
+        assert.throws(() => validateWorkspaceCommand('cat ../../secret.txt', { workspaceRoot: wsRoot, relCwd: '' }))
+        assert.throws(() => validateWorkspaceCommand('rm -rf /', { workspaceRoot: wsRoot, relCwd: '' }))
+        assert.throws(() => validateWorkspaceCommand('cat /proc/1/environ', { workspaceRoot: wsRoot, relCwd: '' }))
+
+        // Chained command creates output file and must not leak host process.env secrets
+        const rec = await term.exec({
+            assistantId: 'primary',
+            command:
+                'mkdir -p output && echo "hello-terminal" > output/greeting.txt && node -e "console.log(process.env.HIKARIA_TEST_SECRET_TOKEN || \'CLEAN_ENV\')"',
+            source: 'assistant',
+        })
+        assert.equal(rec.status, 'done')
+        assert.equal(rec.exitCode, 0)
+        assert.match(rec.stdout, /CLEAN_ENV/)
+        assert.doesNotMatch(rec.stdout, /super-secret-value-123/)
+
+        // Output file is visible in workspace and hidden .tmp scratch dir is excluded from listFiles
+        const summary = wsMgr.listFiles('primary')
+        assert.ok(summary.entries.some((e) => e.path === 'output/greeting.txt'))
+        assert.ok(!summary.entries.some((e) => e.name === '.tmp'))
+        assert.equal(term.getState('primary').records.length, 1)
+
+        // End-to-end runtime invokes workspace_exec and sends the generated file
+        resetAiWorkspaceTerminal()
+        const syncMgr = new AiAssistantSyncManager(path.join(tmpDir, 'ai_assistant.json'))
+        const cfgMgr = new AiConfigManager(path.join(tmpDir, 'ai_config.json'))
+        cfgMgr.saveConfig({
+            version: 2,
+            profiles: [
+                {
+                    id: 'main',
+                    name: 'TestModel',
+                    config: {
+                        apiFormat: 'openai_compatible',
+                        baseUrl: 'https://api.example.com/v1',
+                        apiKey: 'sk-1',
+                        model: 'gpt-4o-mini',
+                    },
+                },
+            ],
+            slots: { chatProfileId: 'main' },
+        })
+        let step = 0
+        const mockRunner = async (): Promise<LlmAgentTurnResult> => {
+            step++
+            if (step === 1) {
+                return {
+                    text: '',
+                    reasoningText: '',
+                    toolCalls: [
+                        {
+                            id: 'call_exec',
+                            name: 'workspace_exec',
+                            argumentsJson: JSON.stringify({
+                                command:
+                                    'mkdir -p output && echo "sum=42" > output/result.txt && cat output/result.txt',
+                            }),
+                        },
+                    ],
+                    inputTokens: 100,
+                    outputTokens: 20,
+                    durationMs: 15,
+                    generationDurationMs: 10,
+                }
+            }
+            if (step === 2) {
+                return {
+                    text: '',
+                    reasoningText: '',
+                    toolCalls: [
+                        {
+                            id: 'call_send',
+                            name: 'workspace_send_file',
+                            argumentsJson: JSON.stringify({ path: 'output/result.txt' }),
+                        },
+                    ],
+                    inputTokens: 120,
+                    outputTokens: 15,
+                    durationMs: 15,
+                    generationDurationMs: 10,
+                }
+            }
+            return {
+                text: '已通过终端执行计算并生成 `output/result.txt` 发送给你。',
+                reasoningText: '',
+                toolCalls: [],
+                inputTokens: 140,
+                outputTokens: 20,
+                durationMs: 15,
+                generationDurationMs: 10,
+            }
+        }
+        const runtime = new AiAssistantRuntime(syncMgr, cfgMgr, mockRunner as any, wsMgr)
+        runtime.setHandlers({ getStorage: () => null, emitToAll: () => {} })
+        const sent = runtime.sendMessage({ text: '帮我用终端生成结果文件' })
+        assert.equal(sent.ok, true)
+        await waitUntil(() => !runtime.getRuntimeState().generating && runtime.getMessages().length >= 2)
+
+        const assistantMsg = runtime.getMessages().find((m) => m.role === 'assistant')!
+        assert.equal(assistantMsg.fileAttachments.length, 1)
+        assert.equal(assistantMsg.fileAttachments[0].path, 'output/result.txt')
+        assert.ok(assistantMsg.toolTraces.some((t) => t.toolName === 'workspace_exec' && t.status === 'done'))
+    } finally {
+        resetAiWorkspaceTerminal()
+        if (prevSecret === undefined) delete process.env.HIKARIA_TEST_SECRET_TOKEN
+        else process.env.HIKARIA_TEST_SECRET_TOKEN = prevSecret
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })

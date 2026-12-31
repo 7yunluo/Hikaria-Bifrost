@@ -72,6 +72,7 @@ export type SyncedAiAssistantProfile = {
     allowSearchHistoryTool: boolean
     allowSummarizeTool: boolean
     allowWorkspaceFilesTool: boolean
+    allowWorkspaceShellTool: boolean
     excludedRoomIds: number[]
     preferredModelId: string
     lastReadTime: number
@@ -427,6 +428,7 @@ const sanitizeProfile = (raw: unknown, nowMs: number): SyncedAiAssistantProfile 
         allowSearchHistoryTool: obj.allowSearchHistoryTool !== false,
         allowSummarizeTool: obj.allowSummarizeTool !== false,
         allowWorkspaceFilesTool: obj.allowWorkspaceFilesTool !== false,
+        allowWorkspaceShellTool: obj.allowWorkspaceShellTool !== false,
         excludedRoomIds: sanitizeRoomIdList(obj.excludedRoomIds, MAX_EXCLUDED_ROOMS),
         preferredModelId: clampString(obj.preferredModelId, 128, '').trim(),
         lastReadTime,

@@ -32,6 +32,7 @@ import { getAiAssistantSyncManager } from '../utils/aiAssistantSyncManager'
 import { getAiConfigManager, sanitizeAiModelConfig } from '../utils/aiConfigManager'
 import { getAiAssistantRuntime } from '../utils/aiAssistantRuntime'
 import { getAiWorkspaceManager } from '../utils/aiWorkspaceManager'
+import { getAiWorkspaceTerminal } from '../utils/aiWorkspaceTerminal'
 import { fetchAvailableAiModels, testAiConnection } from '../utils/aiLlmClient'
 import { config, userConfig } from '../providers/configManager'
 import {
@@ -1108,6 +1109,70 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
                 resolve({ ok: true, downloadPath: issued.downloadPath, file: issued.meta })
             } catch (error) {
                 resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'aiWorkspaceTerminalHistory',
+        (payload: { assistantId?: unknown } | undefined, resolve?: (res: unknown) => void) => {
+            if (typeof resolve !== 'function') return
+            try {
+                const aid = typeof payload?.assistantId === 'string' ? payload.assistantId : undefined
+                const state = getAiWorkspaceTerminal(getAiWorkspace()).getState(aid)
+                resolve({ ok: true, ...state })
+            } catch (error) {
+                resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'aiWorkspaceTerminalExec',
+        async (
+            payload: { assistantId?: unknown; command?: unknown; cwd?: unknown; timeoutSec?: unknown } | undefined,
+            resolve?: (res: unknown) => void,
+        ) => {
+            try {
+                const aid = typeof payload?.assistantId === 'string' ? payload.assistantId : undefined
+                const command = typeof payload?.command === 'string' ? payload.command : ''
+                const cwd = typeof payload?.cwd === 'string' ? payload.cwd : ''
+                const timeoutSec =
+                    typeof payload?.timeoutSec === 'number' && Number.isFinite(payload.timeoutSec)
+                        ? payload.timeoutSec
+                        : undefined
+                const record = await getAiWorkspaceTerminal(getAiWorkspace()).exec({
+                    assistantId: aid,
+                    command,
+                    cwd,
+                    timeoutMs: timeoutSec ? timeoutSec * 1000 : undefined,
+                    source: 'user',
+                })
+                resolve?.({ ok: record.status === 'done', record })
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'aiWorkspaceTerminalKill',
+        (payload: { assistantId?: unknown } | undefined, resolve?: (res: unknown) => void) => {
+            try {
+                const aid = typeof payload?.assistantId === 'string' ? payload.assistantId : undefined
+                const killed = getAiWorkspaceTerminal(getAiWorkspace()).killRunning(aid)
+                resolve?.({ ok: true, killed })
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'aiWorkspaceTerminalClear',
+        (payload: { assistantId?: unknown } | undefined, resolve?: (res: unknown) => void) => {
+            try {
+                const aid = typeof payload?.assistantId === 'string' ? payload.assistantId : undefined
+                const state = getAiWorkspaceTerminal(getAiWorkspace()).clearHistory(aid)
+                resolve?.({ ok: true, ...state })
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
             }
         },
     )

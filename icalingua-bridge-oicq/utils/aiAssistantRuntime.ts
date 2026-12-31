@@ -12,6 +12,7 @@ import type {
 } from './aiAssistantSyncManager'
 import { PRIMARY_AI_ASSISTANT_ID, PRIMARY_AI_ASSISTANT_ROOM_ID } from './aiAssistantSyncManager'
 import type { AiWorkspaceManager } from './aiWorkspaceManager'
+import { detectWorkspaceTools, getAiWorkspaceTerminal } from './aiWorkspaceTerminal'
 import {
     AiToolsUnsupportedError,
     streamAgentTurn,
@@ -148,6 +149,7 @@ const defaultProfile = (): SyncedAiAssistantProfile => ({
     allowSearchHistoryTool: true,
     allowSummarizeTool: true,
     allowWorkspaceFilesTool: true,
+    allowWorkspaceShellTool: true,
     excludedRoomIds: [],
     preferredModelId: '',
     lastReadTime: 0,
@@ -362,6 +364,10 @@ const describeToolCall = (name: string, argsJson: string): string => {
     if (name === 'workspace_view_image') {
         const p = shortPath(args.path)
         return p ? `查看图片「${p}」` : '查看工作区图片'
+    }
+    if (name === 'workspace_exec') {
+        const cmd = typeof args.command === 'string' ? args.command.trim().replace(/\s+/g, ' ') : ''
+        return cmd ? `终端执行：${cmd.slice(0, 32)}` : '终端执行命令'
     }
     return `调用工具 ${name}`
 }
@@ -592,13 +598,39 @@ const buildEnabledTools = (
                 ],
             },
         )
+        if (profile.allowWorkspaceShellTool) {
+            const avail = detectWorkspaceTools()
+            const toolHint = avail.length > 0 ? `当前可用工具：${avail.join(', ')}。` : ''
+            tools.push({
+                name: 'workspace_exec',
+                description: `在助手隔离沙盒工作区内的专属终端（Bash）中执行单条或组合命令（支持管道 |、&&、;、重定向及多行脚本）。${toolHint}工作目录严格限定在工作区内，适合批量文本/CSV/JSON处理、脚本计算、格式转换、压缩打包、文件整理等任务。`,
+                parameters: [
+                    {
+                        name: 'command',
+                        type: 'string',
+                        description: '要执行的 Bash 命令或组合脚本（例如：ls -la inbox/ && python3 -c "print(1+1)"）',
+                        required: true,
+                    },
+                    {
+                        name: 'cwd',
+                        type: 'string',
+                        description: '可选：工作区内的相对子目录路径（留空则为工作区根目录，如 inbox 或 output）',
+                    },
+                    {
+                        name: 'timeout_sec',
+                        type: 'number',
+                        description: '可选：超时秒数（默认 20，允许范围 1~60）',
+                    },
+                ],
+            })
+        }
     }
     return tools
 }
 
 const buildAgentSystemPrompt = (
     profile: SyncedAiAssistantProfile,
-    options: { hasChatTools: boolean; hasWorkspaceTools: boolean },
+    options: { hasChatTools: boolean; hasWorkspaceTools: boolean; hasWorkspaceShellTool: boolean },
     nowMs: number,
 ): string => {
     const parts: string[] = [`你的名字是「${profile.name}」。当前本地时间：${formatLocalNow(nowMs)}。`]
@@ -623,6 +655,12 @@ const buildAgentSystemPrompt = (
             '- 你新建、整理或导出的文件推荐放到 `output/` 目录。修改纯文本/代码/Markdown/CSV 优先使用 `workspace_edit_file`；生成 Word (`.docx`) 请向 `workspace_write_file` 传标准 Markdown，生成 Excel (`.xlsx`) 请传 JSON（`{"sheets":[{"name":"...","headers":[...],"rows":[...]}]}`）或 Markdown 表格/CSV；多文件交付可用 `workspace_manage_files(action="zip", ...)` 打包。',
             '- **交付规范**：每当你为用户整理、修改、转换或新建了文件，**必须调用 `workspace_send_file(path)`** 把成品文件发回聊天窗口，这样用户才能直接在聊天中一键下载、打开或转发给 QQ 好友/群聊。',
         )
+        if (options.hasWorkspaceShellTool) {
+            const avail = detectWorkspaceTools()
+            parts.push(
+                `- **专属沙盒终端**：你还可以使用 \`workspace_exec\` 在工作区内用 Bash 执行或组合执行命令（如管道、\`&&\`、Python/Node 脚本、\`jq\`、\`ffmpeg\`、\`zip\` 等${avail.length > 0 ? `；当前可用：${avail.join(' / ')}` : ''}）。通过终端生成或修改完目标文件后，同样调用 \`workspace_send_file\` 发送给用户。`,
+            )
+        }
     }
     return parts.join('\n')
 }
@@ -1483,8 +1521,13 @@ export class AiAssistantRuntime {
                 profile.allowSearchHistoryTool ||
                 profile.allowSummarizeTool)
         const hasWorkspaceTools = hasWorkspace && profile.allowWorkspaceFilesTool
+        const hasWorkspaceShellTool = hasWorkspaceTools && profile.allowWorkspaceShellTool
         const nowMs = Date.now()
-        const systemPrompt = buildAgentSystemPrompt(profile, { hasChatTools, hasWorkspaceTools }, nowMs)
+        const systemPrompt = buildAgentSystemPrompt(
+            profile,
+            { hasChatTools, hasWorkspaceTools, hasWorkspaceShellTool },
+            nowMs,
+        )
         const systemTokens = estimateTextTokens(systemPrompt)
         const turns = buildContextTurns(
             params.historyBeforeUser,
@@ -1934,6 +1977,48 @@ export class AiAssistantRuntime {
                             base64Data: img.base64Data,
                         },
                     ],
+                }
+            }
+
+            if (call.name === 'workspace_exec') {
+                if (!profile.allowWorkspaceShellTool) {
+                    throw new Error('用户未开启 AI 助手的「工作区终端执行（Bash）」权限')
+                }
+                const command = typeof args.command === 'string' ? args.command.trim() : ''
+                if (!command) throw new Error('缺少必需参数 command')
+                const cwd = typeof args.cwd === 'string' ? args.cwd.trim() : ''
+                const timeoutSec =
+                    typeof args.timeout_sec === 'number' && Number.isFinite(args.timeout_sec)
+                        ? args.timeout_sec
+                        : undefined
+                const terminal = getAiWorkspaceTerminal(ws)
+                const rec = await terminal.exec({
+                    assistantId: aid,
+                    command,
+                    cwd,
+                    timeoutMs: timeoutSec ? timeoutSec * 1000 : undefined,
+                    source: 'assistant',
+                })
+                const singleLineCmd = command.replace(/\s+/g, ' ').slice(0, 48)
+                const statusTag =
+                    rec.status === 'timeout'
+                        ? '超时终止'
+                        : rec.status === 'killed'
+                          ? '已中止'
+                          : `exit ${rec.exitCode ?? -1}`
+                return {
+                    shortSummary: `$ ${singleLineCmd} · ${statusTag}`,
+                    payloadJson: JSON.stringify({
+                        ok: rec.status === 'done',
+                        status: rec.status,
+                        shell: rec.shell,
+                        cwd: rec.cwd || '.',
+                        exitCode: rec.exitCode,
+                        durationMs: rec.durationMs,
+                        truncated: rec.truncated,
+                        stdout: rec.stdout,
+                        stderr: rec.stderr,
+                    }),
                 }
             }
 

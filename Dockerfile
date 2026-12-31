@@ -18,7 +18,7 @@ RUN --mount=type=cache,id=pnpm,target=/pnpm/store,sharing=locked \
 FROM node:24-alpine as runner
 
 WORKDIR /app
-RUN apk add ffmpeg curl
+RUN apk add --no-cache ffmpeg curl bash python3 jq coreutils findutils grep sed gawk zip unzip git file
 COPY --from=builder /tmp/build ./build
 ENV TZ=Asia/Shanghai
 ENV NODE_OPTIONS=--enable-source-maps

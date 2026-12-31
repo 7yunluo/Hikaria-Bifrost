@@ -18,6 +18,7 @@ import { getAiAssistantSyncManager, resetAiAssistantSyncManager } from '../utils
 import { getAiConfigManager, resetAiConfigManager } from '../utils/aiConfigManager'
 import { getAiAssistantRuntime, resetAiAssistantRuntime } from '../utils/aiAssistantRuntime'
 import { getAiWorkspaceManager, resetAiWorkspaceManager } from '../utils/aiWorkspaceManager'
+import { getAiWorkspaceTerminal } from '../utils/aiWorkspaceTerminal'
 import { stopCleanupTimer } from '../utils/uploadFileManager'
 import { initVoiceSidecarClient, stopVoiceSidecarClient } from '../clients/VoiceSidecarClient'
 import fs from 'fs'
@@ -127,6 +128,10 @@ export const startBridgeServer = async (
     aiWorkspace.setBroadcastHandler((event) => {
         io.to('authed').emit('aiWorkspaceUpdated', event)
     })
+    const aiWorkspaceTerminal = getAiWorkspaceTerminal(aiWorkspace)
+    aiWorkspaceTerminal.setBroadcastHandler((event) => {
+        io.to('authed').emit('aiWorkspaceTerminalUpdated', event)
+    })
     const aiRuntime = getAiAssistantRuntime(aiSyncManager, aiConfigManager, aiWorkspace)
     aiRuntime.setHandlers({
         getStorage: () => {
@@ -230,6 +235,7 @@ export const startBridgeServer = async (
                                 aiAssistantSync: true,
                                 aiRuntime: true,
                                 aiWorkspace: true,
+                                aiWorkspaceTerminal: true,
                                 notifyMode: true,
                                 historySyncProgress: true,
                                 syncNotificationSettings: adapter.supportsNotificationSync === true,

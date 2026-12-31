@@ -1201,6 +1201,7 @@ export class AiWorkspaceManager {
             }
             for (const item of items) {
                 if (item.isSymbolicLink()) continue
+                if (!relPrefix && item.name === '.tmp') continue
                 const full = path.join(dir, item.name)
                 const rel = relPrefix ? `${relPrefix}/${item.name}` : item.name
                 if (item.isDirectory()) {
@@ -1928,6 +1929,67 @@ export class AiWorkspaceManager {
             token,
             meta,
             downloadPath: `/api/ai-workspace/download/${token}/${encodedName}`,
+        }
+    }
+
+    ensureWorkspaceDirForExec(
+        assistantId: string | undefined,
+        rawCwdRelPath = '',
+    ): { aid: string; root: string; relCwd: string; absCwd: string } {
+        const { aid, root, relPath, absPath } = this.resolveSafePath(assistantId, rawCwdRelPath, true)
+        if (!fs.existsSync(absPath)) {
+            if (!relPath) {
+                fs.mkdirSync(absPath, { recursive: true })
+            } else {
+                throw new Error(`工作区子目录不存在：${relPath}`)
+            }
+        }
+        const st = fs.lstatSync(absPath)
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+            throw new Error(`目标工作目录无效：${relPath || '.'}`)
+        }
+        return { aid, root, relCwd: relPath, absCwd: absPath }
+    }
+
+    pruneSymlinksAndRefresh(assistantId?: string): {
+        removedSymlinks: number
+        totalFiles: number
+        totalBytes: number
+        quotaExceeded: boolean
+    } {
+        const { aid, root } = this.ensureAssistantRoot(assistantId)
+        let removedSymlinks = 0
+        const walkPrune = (dir: string) => {
+            let items: fs.Dirent[]
+            try {
+                items = fs.readdirSync(dir, { withFileTypes: true })
+            } catch {
+                return
+            }
+            for (const item of items) {
+                const full = path.join(dir, item.name)
+                if (item.isSymbolicLink()) {
+                    try {
+                        fs.unlinkSync(full)
+                        removedSymlinks++
+                    } catch {
+                        // ignore
+                    }
+                    continue
+                }
+                if (item.isDirectory()) {
+                    walkPrune(full)
+                }
+            }
+        }
+        walkPrune(root)
+        const stats = this.computeQuotaStats(root)
+        this.notifyChanged(aid)
+        return {
+            removedSymlinks,
+            totalFiles: stats.totalFiles,
+            totalBytes: stats.totalBytes,
+            quotaExceeded: stats.totalFiles > MAX_WORKSPACE_FILES || stats.totalBytes > MAX_WORKSPACE_BYTES,
         }
     }
 
