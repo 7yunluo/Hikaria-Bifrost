@@ -747,9 +747,15 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                             typeof videoData.name === 'string' && videoData.name.trim()
                                 ? videoData.name.trim()
                                 : undefined
+                        const videoUrl =
+                            typeof videoData.url === 'string' && videoData.url.trim()
+                                ? videoData.url.trim()
+                                : typeof videoData.file === 'string' && /^https?:\/\//i.test(videoData.file.trim())
+                                  ? videoData.file.trim()
+                                  : ''
                         message.file = {
                             type: 'video/mp4',
-                            url: videoData.url || videoData.file || '',
+                            url: videoUrl,
                             fid: videoData.file,
                             ...(size ? { size } : {}),
                             ...(width ? { width } : {}),

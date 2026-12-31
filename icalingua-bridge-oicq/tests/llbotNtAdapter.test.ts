@@ -4759,3 +4759,213 @@ test('getForwardMsg resolves reply sources from sibling nodes, embedded srcMsg (
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
+
+test('llbotNtAdapter: getNTPicURLbyFileid(1413/1415) 与 getMsgNewURL 视频刷新及存储回退', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-video-url-'))
+    const getVideoUrlCalls: Array<{ fileUuid: string; isGroup: boolean }> = []
+    const getFileUrlCalls: Array<{ fid: string; isGroup: boolean; receiverUid: string }> = []
+    const getImageUrlCalls: string[] = []
+    let singleMsgMode: 'video' | 'empty' | 'throw' = 'video'
+
+    const ctx: LlbotNtContext = {
+        qqProtocol: { selfInfo: { uin: 10001, uid: 'u_self', nick: 'Bot' } },
+        app: { sendMessage: async () => ({}) as any },
+        store: { getMsgBySeq: () => undefined },
+        ntUserApi: {
+            getUidByUin: async (u: number) => `u_${u}`,
+            getUinByUid: async () => 0,
+            getUserSimpleInfo: async () => ({}),
+        },
+        ntFriendApi: { getFriends: async () => [] },
+        ntGroupApi: { getGroups: async () => [] },
+        ntMsgApi: {
+            getSingleMsg: async (_peer: any, msgSeq: number) => {
+                if (singleMsgMode === 'throw') throw new Error('roam window expired')
+                if (singleMsgMode === 'empty') return { msgList: [] }
+                return {
+                    msgList: [
+                        {
+                            msgId: `m_${msgSeq}`,
+                            msgTime: 1700001000,
+                            msgSeq,
+                            msgRandom: 1,
+                            senderUid: 'u_20002',
+                            senderUin: 20002,
+                            peerUid: '20001',
+                            peerUin: 20001,
+                            sendNickName: 'Alice',
+                            chatType: NT_CHAT_TYPE.Group,
+                            elements: [
+                                {
+                                    elementType: NT_ELEMENT_TYPE.Video,
+                                    videoElement: {
+                                        fileUuid: 'vid-live-uuid',
+                                        fileName: 'clip.mp4',
+                                        fileSize: 1024,
+                                    },
+                                },
+                            ],
+                        },
+                    ],
+                }
+            },
+        },
+        ntFileApi: {
+            getImageUrl: async (orig: string) => {
+                getImageUrlCalls.push(orig)
+                return 'https://gchat.qpic.cn/gchatpic_new/0/0-0-/0'
+            },
+            getPttUrl: async () => '',
+            getVideoUrl: async (fileUuid: string, isGroup: boolean) => {
+                getVideoUrlCalls.push({ fileUuid, isGroup })
+                if (fileUuid === 'vid-live-uuid' && isGroup) {
+                    return 'https://multimedia.nt.qq.com.cn/download?appid=1415&format=origin&spec=0&rkey=FRESH_LIVE_VID'
+                }
+                if (fileUuid === 'vid-priv-uuid' && !isGroup) {
+                    return 'https://multimedia.nt.qq.com.cn/download?appid=1413&format=origin&spec=0&rkey=FRESH_PRIV_VID'
+                }
+                // 跨场景（例如私聊视频被合并转发进群聊）主场景返回空，备选场景命中
+                if (fileUuid === 'vid-cross-scene' && !isGroup) {
+                    return 'https://multimedia.nt.qq.com.cn/download?appid=1413&format=origin&spec=0&rkey=FRESH_CROSS_VID'
+                }
+                if (fileUuid === 'vid-stored-uuid' && isGroup) {
+                    return 'https://multimedia.nt.qq.com.cn/download?appid=1415&format=origin&spec=0&rkey=FRESH_STORED_VID'
+                }
+                return ''
+            },
+            getFileUrl: async (fid: string, isGroup: boolean, receiverUid: string) => {
+                getFileUrlCalls.push({ fid, isGroup, receiverUid })
+                if (fid === 'grp-mp4-file-id' && isGroup && receiverUid === '20001') {
+                    return { retCode: 0, url: 'https://example.com/ftn_handler/tok/?fname=' }
+                }
+                return { retCode: -1, url: '' }
+            },
+        },
+        ntWebApi: { getCookies: async () => '' },
+        on: () => () => {},
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+        dataDir: tmpDir,
+    })
+
+    try {
+        process.env.ICALINGUA_SQLITE_DRIVER = 'node:sqlite'
+        await adapter.start()
+
+        // 1. getNTPicURLbyFileid(appid=1415/1413) 走 ntFileApi.getVideoUrl，不回退 getImageUrl 也不返回无 rkey 的 400 链接
+        const grpVid = await new Promise<string>((r) =>
+            (adapter as any).getNTPicURLbyFileid('vid-live-uuid', '1415', r),
+        )
+        assert.equal(
+            grpVid,
+            'https://multimedia.nt.qq.com.cn/download?appid=1415&format=origin&spec=0&rkey=FRESH_LIVE_VID',
+        )
+
+        const privVid = await new Promise<string>((r) =>
+            (adapter as any).getNTPicURLbyFileid('vid-priv-uuid', '1413', r),
+        )
+        assert.equal(
+            privVid,
+            'https://multimedia.nt.qq.com.cn/download?appid=1413&format=origin&spec=0&rkey=FRESH_PRIV_VID',
+        )
+
+        const crossVid = await new Promise<string>((r) =>
+            (adapter as any).getNTPicURLbyFileid('vid-cross-scene', '1415', r),
+        )
+        assert.equal(
+            crossVid,
+            'https://multimedia.nt.qq.com.cn/download?appid=1413&format=origin&spec=0&rkey=FRESH_CROSS_VID',
+        )
+
+        const missingVid = await new Promise<string>((r) =>
+            (adapter as any).getNTPicURLbyFileid('vid-missing', '1415', r),
+        )
+        assert.equal(missingVid, '')
+        assert.deepEqual(getImageUrlCalls, [])
+
+        // 2. getMsgNewURL 优先走 getSingleMsg 刷新视频直链
+        const liveMsgId = encodeGroupMessageId(20001, 20002, 701, 0)
+        const liveUrl = await new Promise<string>((r) => adapter.getMsgNewURL(liveMsgId, r))
+        assert.equal(
+            liveUrl,
+            'https://multimedia.nt.qq.com.cn/download?appid=1415&format=origin&spec=0&rkey=FRESH_LIVE_VID',
+        )
+
+        // 3. 当 getSingleMsg 抛错或为空时，回退本地存储使用 fid 走 getVideoUrl，并支持文件形式发送的 mp4 回退群文件直链
+        await (adapter as any).addRoom({
+            roomId: -20001,
+            roomName: 'VideoGroup',
+            users: [],
+            unreadCount: 0,
+            priority: 2,
+            lastMessage: { content: '[Video]', username: 'Alice', timestamp: '12:00' },
+        })
+        const storedVidMsgId = encodeGroupMessageId(20001, 20002, 702, 0)
+        await (adapter as any).appendSystemMessage(-20001, {
+            _id: storedVidMsgId,
+            content: '',
+            senderId: 20002,
+            username: 'Alice',
+            date: '2026-12-31',
+            time: 1700001200000,
+            timestamp: '12:01',
+            file: {
+                type: 'video/mp4',
+                url: 'https://multimedia.nt.qq.com.cn/download?appid=1415&format=origin&spec=0&rkey=EXPIRED',
+                fid: 'vid-stored-uuid',
+                name: 'old.mp4',
+            },
+            files: [
+                {
+                    type: 'video/mp4',
+                    url: 'https://multimedia.nt.qq.com.cn/download?appid=1415&format=origin&spec=0&rkey=EXPIRED',
+                    fid: 'vid-stored-uuid',
+                    name: 'old.mp4',
+                },
+            ],
+        })
+        const storedFileMp4MsgId = encodeGroupMessageId(20001, 20002, 703, 0)
+        await (adapter as any).appendSystemMessage(-20001, {
+            _id: storedFileMp4MsgId,
+            content: '',
+            senderId: 20002,
+            username: 'Alice',
+            date: '2026-12-31',
+            time: 1700001300000,
+            timestamp: '12:02',
+            file: {
+                type: 'video/mp4',
+                url: '',
+                fid: 'grp-mp4-file-id',
+                name: 'record.mp4',
+            },
+            files: [
+                {
+                    type: 'video/mp4',
+                    url: '',
+                    fid: 'grp-mp4-file-id',
+                    name: 'record.mp4',
+                },
+            ],
+        })
+
+        singleMsgMode = 'throw'
+        const fallbackVidUrl = await new Promise<string>((r) => adapter.getMsgNewURL(storedVidMsgId, r))
+        assert.equal(
+            fallbackVidUrl,
+            'https://multimedia.nt.qq.com.cn/download?appid=1415&format=origin&spec=0&rkey=FRESH_STORED_VID',
+        )
+
+        singleMsgMode = 'empty'
+        const fallbackFileMp4Url = await new Promise<string>((r) => adapter.getMsgNewURL(storedFileMp4MsgId, r))
+        assert.equal(fallbackFileMp4Url, 'https://example.com/ftn_handler/tok/?fname=record.mp4')
+        assert.ok(getVideoUrlCalls.length >= 5)
+        assert.deepEqual(getFileUrlCalls, [{ fid: 'grp-mp4-file-id', isGroup: true, receiverUid: '20001' }])
+    } finally {
+        await adapter.stop().catch(() => {})
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})

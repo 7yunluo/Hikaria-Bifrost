@@ -1665,8 +1665,9 @@ const adapter = {
                 bubble_id: data.bubble_id,
             }
             await processMessage(data.message, message, {})
-            if (message.file) {
-                resolve(message.file.url || 'error')
+            const resolvedUrl = message.file?.url || message.files?.[0]?.url
+            if (resolvedUrl) {
+                resolve(resolvedUrl)
                 return
             }
         }
@@ -1674,6 +1675,10 @@ const adapter = {
         return
     },
     async getNTPicURLbyFileid(fileId: string, appid: string, resolve): Promise<string> {
+        if (appid === '1413' || appid === '1415') {
+            resolve('')
+            return
+        }
         try {
             const res = await bot.getNTPicURLbyFileid(fileId)
             if (!res.error && res.data) {

@@ -579,6 +579,38 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         return ''
     }
 
+    const extractValidHttpUrl = (res: any): string => {
+        const raw = typeof res === 'string' ? res : typeof res?.url === 'string' ? res.url : ''
+        const trimmed = raw.trim()
+        if (!trimmed || !/^https?:\/\/[^/]+/i.test(trimmed)) return ''
+        return trimmed
+    }
+
+    const resolveNtVideoUrl = async (
+        fileUuid: string,
+        isGroup: boolean,
+        tryAlternateScene = false,
+    ): Promise<string> => {
+        const normalizedUuid = String(fileUuid || '').trim()
+        if (!normalizedUuid || typeof ctx.ntFileApi?.getVideoUrl !== 'function') return ''
+        const scenes = tryAlternateScene ? [isGroup, !isGroup] : [isGroup]
+        for (const groupScene of scenes) {
+            try {
+                const res = await ctx.ntFileApi.getVideoUrl(normalizedUuid, groupScene)
+                const url = extractValidHttpUrl(res)
+                if (url) return url
+            } catch {
+                // 尝试备用场景
+            }
+        }
+        return ''
+    }
+
+    const extractPrivateFileId = (rawFid: string): string => {
+        const parts = String(rawFid || '').split('|')
+        return parts.length >= 2 && /^\d+$/.test(parts[0]) ? parts[1] : parts[0]
+    }
+
     const replaceNtImageRkey = async (url: string, forceRefresh = false): Promise<string> => {
         if (typeof url !== 'string' || !url.includes('/download')) return url
         try {
@@ -938,7 +970,11 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             return await ctx.ntFileApi.getPttUrl(pttElement.fileUuid, message.chatType === NT_CHAT_TYPE.Group)
         },
         getVideoUrl: async (videoElement: any, message: NtMessageLike) => {
-            return await ctx.ntFileApi.getVideoUrl(videoElement.fileUuid, message.chatType === NT_CHAT_TYPE.Group)
+            return await resolveNtVideoUrl(
+                videoElement?.fileUuid,
+                message.chatType === NT_CHAT_TYPE.Group,
+                Boolean(forwardSiblingMsgs),
+            )
         },
         getReplySourceMessage: async (replyElement: any, message: NtMessageLike) => {
             const replySeq = Number(replyElement.replyMsgSeq || 0)
@@ -1983,6 +2019,11 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 return ''
             }
             const normalizedAppid = String(appid || '').trim() || '1407'
+            if (normalizedAppid === '1413' || normalizedAppid === '1415') {
+                const videoUrl = await resolveNtVideoUrl(normalizedFileId, normalizedAppid === '1415', true)
+                safeCall(resolve, videoUrl)
+                return videoUrl
+            }
             const rawPath = `/download?appid=${normalizedAppid}&fileid=${normalizedFileId}&spec=0`
             const baseUrl = `https://multimedia.nt.qq.com.cn${rawPath}`
             try {
@@ -2722,28 +2763,95 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             try {
                 const decoded = decodeMessageId(id)
                 if (!decoded) return safeCall(resolve, '')
-                const peer =
-                    decoded.type === 'group'
-                        ? { chatType: NT_CHAT_TYPE.Group, peerUid: String(decoded.groupId) }
-                        : { chatType: NT_CHAT_TYPE.C2C, peerUid: await ctx.ntUserApi.getUidByUin(decoded.peerId) }
-                const { msgList } = await ctx.ntMsgApi.getSingleMsg(peer, decoded.messageSeq)
-                const ntMsg = msgList?.[0]
-                if (!ntMsg) return safeCall(resolve, '')
-                const pic = ntMsg.elements?.find((e: any) => e.elementType === NT_ELEMENT_TYPE.Pic)?.picElement
-                if (pic) {
-                    return safeCall(resolve, await segmentDeps.getImageUrl(pic, ntMsg))
+                const isGroup = decoded.type === 'group'
+                const roomId = isGroup ? -decoded.groupId : decoded.peerId
+                const peerUid = isGroup
+                    ? String(decoded.groupId)
+                    : await ctx.ntUserApi.getUidByUin(decoded.peerId).catch(() => '')
+                const peer = {
+                    chatType: isGroup ? NT_CHAT_TYPE.Group : NT_CHAT_TYPE.C2C,
+                    peerUid,
                 }
-                const video = ntMsg.elements?.find((e: any) => e.elementType === NT_ELEMENT_TYPE.Video)?.videoElement
-                if (video) {
-                    return safeCall(resolve, await segmentDeps.getVideoUrl(video, ntMsg))
+                let ntMsg: NtMessageLike | undefined
+                if (peerUid) {
+                    try {
+                        const { msgList } = await ctx.ntMsgApi.getSingleMsg(peer, decoded.messageSeq)
+                        ntMsg = msgList?.[0]
+                    } catch {
+                        ntMsg = undefined
+                    }
                 }
-                const file = ntMsg.elements?.find((e: any) => e.elementType === NT_ELEMENT_TYPE.File)?.fileElement
-                if (file?.fileUuid) {
-                    const url =
-                        decoded.type === 'group'
+                if (ntMsg) {
+                    const pic = ntMsg.elements?.find((e: any) => e.elementType === NT_ELEMENT_TYPE.Pic)?.picElement
+                    if (pic) {
+                        const picUrl = await segmentDeps.getImageUrl(pic, ntMsg)
+                        if (picUrl) return safeCall(resolve, picUrl)
+                    }
+                    const video = ntMsg.elements?.find(
+                        (e: any) => e.elementType === NT_ELEMENT_TYPE.Video,
+                    )?.videoElement
+                    if (video) {
+                        const videoUrl = await resolveNtVideoUrl(video.fileUuid, isGroup, true)
+                        if (videoUrl) return safeCall(resolve, videoUrl)
+                    }
+                    const ptt = ntMsg.elements?.find((e: any) => e.elementType === NT_ELEMENT_TYPE.Ptt)?.pttElement
+                    if (ptt?.fileUuid && typeof ctx.ntFileApi?.getPttUrl === 'function') {
+                        const pttUrl = extractValidHttpUrl(
+                            await ctx.ntFileApi.getPttUrl(ptt.fileUuid, isGroup).catch(() => ''),
+                        )
+                        if (pttUrl) return safeCall(resolve, pttUrl)
+                    }
+                    const file = ntMsg.elements?.find((e: any) => e.elementType === NT_ELEMENT_TYPE.File)?.fileElement
+                    if (file?.fileUuid) {
+                        const url = isGroup
                             ? await resolveGroupFileUrl(decoded.groupId, file.fileUuid, file.fileName)
                             : await resolvePrivateFileUrl(file.fileUuid, peer.peerUid, file.fileName)
-                    return safeCall(resolve, url)
+                        if (url) return safeCall(resolve, url)
+                    }
+                }
+                // 回退本地存储：历史老消息可能超出 getSingleMsg 窗口，但存储仍保留 fileUuid / NT URL
+                const storedMsg = await adapterImpl.getMessageFromStorage(roomId, id)
+                const storedFile = storedMsg?.file || storedMsg?.files?.[0]
+                if (storedFile) {
+                    const mime = typeof storedFile.type === 'string' ? storedFile.type.toLowerCase() : ''
+                    const fid = typeof storedFile.fid === 'string' ? storedFile.fid.trim() : ''
+                    const storedUrl = typeof storedFile.url === 'string' ? storedFile.url.trim() : ''
+                    if (mime.startsWith('video/')) {
+                        let candidateUuid = fid && !fid.startsWith('protobuf://') ? fid : ''
+                        if (!candidateUuid && storedUrl) {
+                            try {
+                                candidateUuid = new URL(storedUrl).searchParams.get('fileid') || ''
+                            } catch {}
+                        }
+                        if (candidateUuid) {
+                            const videoUrl = await resolveNtVideoUrl(candidateUuid, isGroup, true)
+                            if (videoUrl) return safeCall(resolve, videoUrl)
+                        }
+                        if (fid && !fid.startsWith('protobuf://')) {
+                            const fileUrl = isGroup
+                                ? await resolveGroupFileUrl(decoded.groupId, fid, storedFile.name)
+                                : await resolvePrivateFileUrl(extractPrivateFileId(fid), peer.peerUid, storedFile.name)
+                            if (fileUrl) return safeCall(resolve, fileUrl)
+                        }
+                    } else if (mime.startsWith('audio/') && fid && typeof ctx.ntFileApi?.getPttUrl === 'function') {
+                        const pttUrl = extractValidHttpUrl(await ctx.ntFileApi.getPttUrl(fid, isGroup).catch(() => ''))
+                        if (pttUrl) return safeCall(resolve, pttUrl)
+                    } else if (mime.startsWith('image/') && storedUrl) {
+                        const refreshedPic = await replaceNtImageRkey(storedUrl, true)
+                        if (
+                            refreshedPic &&
+                            (refreshedPic !== storedUrl ||
+                                !refreshedPic.includes('/download') ||
+                                /[?&]rkey=/i.test(refreshedPic))
+                        ) {
+                            return safeCall(resolve, refreshedPic)
+                        }
+                    } else if (fid) {
+                        const fileUrl = isGroup
+                            ? await resolveGroupFileUrl(decoded.groupId, fid, storedFile.name)
+                            : await resolvePrivateFileUrl(extractPrivateFileId(fid), peer.peerUid, storedFile.name)
+                        if (fileUrl) return safeCall(resolve, fileUrl)
+                    }
                 }
                 safeCall(resolve, '')
             } catch {

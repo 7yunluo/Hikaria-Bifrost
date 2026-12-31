@@ -1755,8 +1755,9 @@ const adapter: typeof oicqAdapter = {
                 bubble_id: data.bubble_id,
             }
             await processMessage(data.message, message, {})
-            if (message.file) {
-                resolve(message.file.url || 'error')
+            const resolvedUrl = message.file?.url || message.files?.[0]?.url
+            if (resolvedUrl) {
+                resolve(resolvedUrl)
                 return
             }
         }
@@ -1764,7 +1765,13 @@ const adapter: typeof oicqAdapter = {
         return
     },
     getNTPicURLbyFileid(fileId: string, appid: string, resolve): Promise<string> {
-        resolve(replaceRkey(`https://multimedia.nt.qq.com.cn/download?appid=${appid}&fileid=${fileId}`))
+        if (appid !== '1406' && appid !== '1407') {
+            resolve('')
+            return
+        }
+        const baseUrl = `https://multimedia.nt.qq.com.cn/download?appid=${appid}&fileid=${fileId}`
+        const replaced = replaceRkey(baseUrl)
+        resolve(replaced !== baseUrl && /[?&]rkey=/i.test(replaced) ? replaced : '')
         return
     },
     stopFetchingHistory(roomId?: number) {

@@ -2739,7 +2739,7 @@ const adapter: typeof oicqAdapter = {
         }
     },
     async getMsgNewURL(id, resolve): Promise<string> {
-        // 从存储中获取消息，找到 resource_id
+        // 从存储中获取消息，找到 resource_id；失败或缺失时回退实时拉取消息
         const decoded = decodeMessageId(id)
         if (!decoded) {
             resolve('error')
@@ -2747,33 +2747,65 @@ const adapter: typeof oicqAdapter = {
         }
         const roomId = decoded.type === 'group' ? -decoded.groupId : decoded.peerId
         const message = await storage.getMessage(roomId, id)
-        if (!message || !message.file?.fid) {
-            resolve('error')
-            return 'error'
+        const targetFile = message?.file || message?.files?.[0]
+        if (targetFile?.fid) {
+            try {
+                const result = await bot.getResourceTempUrl(targetFile.fid)
+                if (result?.url) {
+                    resolve(result.url)
+                    return result.url
+                }
+            } catch (e) {
+                console.error('获取资源临时 URL 失败:', e)
+            }
         }
         try {
-            const result = await bot.getResourceTempUrl(message.file.fid)
-            resolve(result.url)
-            return result.url
+            const res = await adapter.getMsg(id)
+            if (!res.error && res.data?.message) {
+                const refreshed: Message = {
+                    senderId: res.data.sender?.user_id || 0,
+                    username: res.data.sender?.nickname || '',
+                    content: '',
+                    timestamp: formatDate('hh:mm:ss', new Date((res.data.time || 0) * 1000)),
+                    date: formatDate('yyyy/MM/dd', new Date((res.data.time || 0) * 1000)),
+                    _id: id,
+                    time: (res.data.time || 0) * 1000,
+                    files: [],
+                }
+                await processMessage(res.data.message, refreshed, {}, roomId)
+                const freshUrl = refreshed.file?.url || refreshed.files?.[0]?.url || ''
+                if (freshUrl) {
+                    resolve(freshUrl)
+                    return freshUrl
+                }
+            }
         } catch (e) {
-            console.error('获取资源临时 URL 失败:', e)
-            resolve('error')
-            return 'error'
+            console.error('通过 getMsg 刷新资源 URL 失败:', e)
         }
+        resolve('error')
+        return 'error'
     },
     async getNTPicURLbyFileid(fileId: string, appid: string, resolve): Promise<string> {
         try {
             const result = await bot.getResourceTempUrl(fileId)
-            resolve(result.url)
-            return result.url
+            if (result?.url) {
+                resolve(result.url)
+                return result.url
+            }
         } catch (error) {
-            console.error('获取图片临时 URL 失败:', getErrorMessage(error))
-            const fallbackUrl = await replaceRkey(
-                `https://multimedia.nt.qq.com.cn/download?appid=${appid}&fileid=${fileId}`,
-            )
-            resolve(fallbackUrl)
-            return fallbackUrl
+            console.error('获取资源临时 URL 失败:', getErrorMessage(error))
         }
+        // 仅对图片 appid（1406/1407）回退拼装 rkey 链接，且缺少有效 rkey 时返回空避免触发 HTTP 400
+        if (getImageAppId(appid)) {
+            const baseUrl = `https://multimedia.nt.qq.com.cn/download?appid=${appid}&fileid=${fileId}`
+            const fallbackUrl = await replaceRkey(baseUrl)
+            if (fallbackUrl !== baseUrl && /[?&]rkey=/i.test(fallbackUrl)) {
+                resolve(fallbackUrl)
+                return fallbackUrl
+            }
+        }
+        resolve('')
+        return ''
     },
     async fetch7DaysHistory(_options?: any, ack?: any) {
         const res = { ok: false, totalRooms: 0, updatedRooms: 0, syncedMessages: 0, error: 'Milky 适配器不支持该操作' }
