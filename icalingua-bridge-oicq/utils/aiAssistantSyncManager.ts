@@ -681,6 +681,28 @@ export class AiAssistantSyncManager {
             throw new Error(`最多支持同步 ${MAX_PROFILES} 个 AI 助手配置`)
         }
         if (existing && incoming.updatedAt < existing.updatedAt) {
+            // Even when full profile payload is older (e.g. slight cross-device clock skew),
+            // never discard a monotonically newer lastReadTime read receipt.
+            if (incoming.lastReadTime > existing.lastReadTime) {
+                const updatedRead: SyncedAiAssistantProfile = {
+                    ...existing,
+                    lastReadTime: incoming.lastReadTime,
+                }
+                this.store.profiles[updatedRead.assistantId] = updatedRead
+                this.store.revision += 1
+                this.persistToDisk()
+                const event: AiAssistantSyncUpdateEvent = {
+                    revision: this.store.revision,
+                    type: 'profile',
+                    profile: {
+                        ...updatedRead,
+                        excludedRoomIds: [...updatedRead.excludedRoomIds],
+                        customPersonas: updatedRead.customPersonas.map((item) => ({ ...item })),
+                    },
+                }
+                this.broadcastHandler?.(event, sourceSocketId)
+                return { ok: true, applied: true, revision: this.store.revision, profile: event.profile }
+            }
             return {
                 ok: true,
                 applied: false,

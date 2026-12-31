@@ -141,6 +141,21 @@ test('AiAssistantSyncManager persists profiles, messages, briefings and atomic b
         assert.equal(snap.briefingTasks[0].lastCoveredUntilMs, 5000)
         assert.ok(events.length >= 4)
 
+        // Older updatedAt with monotonically newer lastReadTime must still advance lastReadTime (clock-skew resilience)
+        const olderUpdatedAt = reloaded.getSnapshot().profiles[0].updatedAt - 10_000
+        const readAdv = reloaded.upsertProfile(
+            {
+                assistantId: PRIMARY_AI_ASSISTANT_ID,
+                name: '旧名字不应覆盖',
+                lastReadTime: 999_999,
+                updatedAt: olderUpdatedAt,
+            },
+            'sock-2',
+        )
+        assert.equal(readAdv.applied, true)
+        assert.equal(readAdv.profile.name, '小光')
+        assert.equal(readAdv.profile.lastReadTime, 999_999)
+
         // Delete message and verify snapshot reflects deletion
         const delRes = reloaded.deleteMessages({
             assistantId: PRIMARY_AI_ASSISTANT_ID,
