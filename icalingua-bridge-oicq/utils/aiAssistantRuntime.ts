@@ -1,3 +1,4 @@
+import type Message from '@icalingua/types/Message'
 import type Room from '@icalingua/types/Room'
 import type StorageProvider from '@icalingua/types/StorageProvider'
 import type { AiConfigManager, SyncedAiModelConfig } from './aiConfigManager'
@@ -30,12 +31,16 @@ import {
     formatLocalNow,
     formatMessageSnippet,
     formatShortTime,
+    loadForwardMessagesRecursive,
     loadMessagesForSummaryRange,
     loadMessagesInTimeWindow,
+    prepareForwardSummaryTranscript,
     prepareSummaryTranscript,
+    runServerForwardSummary,
     runServerFuzzySearch,
     runServerRoomSummary,
     toEpochMs,
+    type ForwardCardRef,
     type FuzzySearchResult,
     type SummaryDetailWire,
     type SummaryMessageRef,
@@ -98,6 +103,31 @@ export type ServerAiSummaryState = {
     updatedAtMs: number
 }
 
+export type ServerAiForwardSummaryState = {
+    summaryKey: string
+    resId: string
+    fileName: string
+    nestedFileName: string
+    fallbackResId: string
+    title: string
+    sourceRoomId: number
+    sourceRoomName: string
+    detailLevel: SummaryDetailWire
+    includeImages: boolean
+    focusHint: string
+    modelName: string
+    phase: ServerAiSummaryPhase
+    statusDetail: string
+    rawMarkdown: string
+    messageCount: number
+    nestedForwardCount: number
+    maxDepth: number
+    attachedImageCount: number
+    timeSpanLabel: string
+    errorMessage: string | null
+    updatedAtMs: number
+}
+
 export type ServerAiSearchProgressEvent = {
     searchId: string
     query: string
@@ -115,6 +145,7 @@ export type ServerAiSearchProgressEvent = {
 
 export type AiRuntimeEventHandlers = {
     getStorage: () => StorageProvider | null
+    getForwardMsg?: (resId: string, fileName?: string) => Promise<Message[]>
     emitToAll: (event: string, payload: unknown) => void
     emitToSocket?: (socketId: string, event: string, payload: unknown) => void
 }
@@ -856,6 +887,8 @@ export class AiAssistantRuntime {
 
     private summaryStates = new Map<number, ServerAiSummaryState>()
     private summaryAborts = new Map<number, AbortController>()
+    private forwardSummaryStates = new Map<string, ServerAiForwardSummaryState>()
+    private forwardSummaryAborts = new Map<string, AbortController>()
     private searchAborts = new Map<string, AbortController>()
     private recentUnreadSnapshots = new Map<
         number,
@@ -938,6 +971,8 @@ export class AiAssistantRuntime {
         this.activeAbort = null
         for (const ctrl of this.summaryAborts.values()) ctrl.abort()
         this.summaryAborts.clear()
+        for (const ctrl of this.forwardSummaryAborts.values()) ctrl.abort()
+        this.forwardSummaryAborts.clear()
         for (const ctrl of this.searchAborts.values()) ctrl.abort()
         this.searchAborts.clear()
     }
@@ -3190,6 +3225,239 @@ export class AiAssistantRuntime {
         })()
 
         return { ok: true }
+    }
+
+    // =========================================================================
+    // 服务端多级合并转发 AI 总结（aiForwardSummaryStart / Stop / GetStates）
+    // =========================================================================
+
+    getForwardSummaryStates(): ServerAiForwardSummaryState[] {
+        return Array.from(this.forwardSummaryStates.values())
+    }
+
+    stopForwardSummary(summaryKey: string): { ok: boolean } {
+        const key = String(summaryKey || '').trim()
+        if (!key) return { ok: true }
+        const ctrl = this.forwardSummaryAborts.get(key)
+        if (ctrl) {
+            ctrl.abort()
+            this.forwardSummaryAborts.delete(key)
+        }
+        const cur = this.forwardSummaryStates.get(key)
+        if (cur && (cur.phase === 'COLLECTING' || cur.phase === 'STREAMING')) {
+            const next: ServerAiForwardSummaryState = {
+                ...cur,
+                phase: cur.rawMarkdown.trim() ? 'STOPPED' : 'IDLE',
+                statusDetail: '',
+                updatedAtMs: Date.now(),
+            }
+            this.forwardSummaryStates.set(key, next)
+            this.handlers?.emitToAll('aiForwardSummaryUpdated', next)
+        }
+        return { ok: true }
+    }
+
+    startForwardSummary(input: {
+        summaryKey?: string
+        resId: string
+        fileName?: string
+        nestedFileName?: string
+        fallbackResId?: string
+        title?: string
+        sourceRoomId?: number
+        sourceRoomName?: string
+        detailLevel?: SummaryDetailWire
+        includeImages?: boolean
+        focusHint?: string
+    }): { ok: boolean; summaryKey?: string; error?: string } {
+        const resId = String(input.resId || '').trim()
+        const fileName = String(input.fileName || '').trim() || 'MultiMsg'
+        const nestedFileName = String(input.nestedFileName || '').trim()
+        const fallbackResId = String(input.fallbackResId || '').trim()
+        if (!resId) {
+            return { ok: false, error: '无效的合并转发标识（resId 为空）' }
+        }
+        const summaryKey = String(input.summaryKey || '').trim() || `${resId}|${fileName}`
+        const resolved = this.configManager.resolveProfile('summary')
+        if (!resolved) {
+            return { ok: false, error: '请先前往「设置 → AI」填写 API 信息' }
+        }
+        const fetchForwardMsg = this.handlers?.getForwardMsg
+        if (!fetchForwardMsg) {
+            return { ok: false, error: '当前 Bifröst 适配器暂不支持拉取合并转发消息' }
+        }
+
+        this.forwardSummaryAborts.get(summaryKey)?.abort()
+        const abort = new AbortController()
+        this.forwardSummaryAborts.set(summaryKey, abort)
+
+        const detailLevel: SummaryDetailWire = input.detailLevel === 'detailed' ? 'detailed' : 'concise'
+        const includeImages = input.includeImages === true
+        const focusHint = (input.focusHint || '').trim()
+        const title = (input.title || '').trim() || '聊天记录'
+        const sourceRoomId = Number.isSafeInteger(Number(input.sourceRoomId)) ? Number(input.sourceRoomId) : 0
+        const sourceRoomName = (input.sourceRoomName || '').trim()
+
+        const publish = (next: ServerAiForwardSummaryState) => {
+            if (this.forwardSummaryStates.size >= 30 && !this.forwardSummaryStates.has(summaryKey)) {
+                const oldestKey = this.forwardSummaryStates.keys().next().value
+                if (oldestKey !== undefined) this.forwardSummaryStates.delete(oldestKey)
+            }
+            this.forwardSummaryStates.set(summaryKey, next)
+            this.handlers?.emitToAll('aiForwardSummaryUpdated', next)
+        }
+
+        const initialState: ServerAiForwardSummaryState = {
+            summaryKey,
+            resId,
+            fileName,
+            nestedFileName,
+            fallbackResId,
+            title,
+            sourceRoomId,
+            sourceRoomName,
+            detailLevel,
+            includeImages,
+            focusHint,
+            modelName: resolved.config.model,
+            phase: 'COLLECTING',
+            statusDetail: '正在 Bifröst 服务端展开合并转发内容…',
+            rawMarkdown: '',
+            messageCount: 0,
+            nestedForwardCount: 0,
+            maxDepth: 0,
+            attachedImageCount: 0,
+            timeSpanLabel: '',
+            errorMessage: null,
+            updatedAtMs: Date.now(),
+        }
+        publish(initialState)
+
+        void (async () => {
+            let cur = initialState
+            try {
+                const card: ForwardCardRef = {
+                    resId,
+                    fileName,
+                    nestedFileName,
+                    fallbackResId,
+                    title,
+                }
+                let lastProgressEmit = 0
+                const tree = await loadForwardMessagesRecursive({
+                    card,
+                    fetchForwardMsg,
+                    signal: abort.signal,
+                    onProgress: (stats) => {
+                        if (abort.signal.aborted) return
+                        const now = Date.now()
+                        if (now - lastProgressEmit >= 180) {
+                            lastProgressEmit = now
+                            const nestedNote =
+                                stats.nestedForwardCount > 0 ? ` · ${stats.nestedForwardCount} 个嵌套转发` : ''
+                            cur = {
+                                ...cur,
+                                statusDetail: `正在展开合并转发（已收集 ${stats.messageCount} 条${nestedNote}）…`,
+                                messageCount: stats.messageCount,
+                                nestedForwardCount: stats.nestedForwardCount,
+                                maxDepth: stats.maxDepth,
+                                updatedAtMs: now,
+                            }
+                            publish(cur)
+                        }
+                    },
+                })
+                if (abort.signal.aborted) return
+
+                const prepared = prepareForwardSummaryTranscript(tree)
+                if (prepared.refs.length === 0) {
+                    cur = {
+                        ...cur,
+                        phase: 'FAILED',
+                        statusDetail: '',
+                        errorMessage: '合并转发消息为空或已过期，无法总结',
+                        updatedAtMs: Date.now(),
+                    }
+                    publish(cur)
+                    return
+                }
+
+                const nestedSummary = tree.nestedForwardCount > 0 ? `（含 ${tree.nestedForwardCount} 个嵌套转发）` : ''
+                cur = {
+                    ...cur,
+                    phase: 'STREAMING',
+                    statusDetail:
+                        prepared.chunks.length > 1
+                            ? `共 ${prepared.refs.length} 条转发消息${nestedSummary}，分 ${prepared.chunks.length} 段整理中…`
+                            : `已展开 ${prepared.refs.length} 条转发消息${nestedSummary}，正在生成总结…`,
+                    messageCount: prepared.refs.length,
+                    nestedForwardCount: tree.nestedForwardCount,
+                    maxDepth: tree.maxDepth,
+                    timeSpanLabel: prepared.timeSpanLabel,
+                    updatedAtMs: Date.now(),
+                }
+                publish(cur)
+
+                const res = await runServerForwardSummary({
+                    modelConfig: resolved.config,
+                    tree,
+                    prepared,
+                    detailLevel,
+                    includeImages,
+                    focusHint,
+                    signal: abort.signal,
+                    llmRunner: this.llmRunner,
+                    onStatus: (detail, attachedImages) => {
+                        if (abort.signal.aborted) return
+                        cur = {
+                            ...cur,
+                            statusDetail: detail,
+                            attachedImageCount: attachedImages ?? cur.attachedImageCount,
+                            updatedAtMs: Date.now(),
+                        }
+                        publish(cur)
+                    },
+                    onDelta: (md) => {
+                        if (abort.signal.aborted) return
+                        cur = { ...cur, rawMarkdown: md, updatedAtMs: Date.now() }
+                        publish(cur)
+                    },
+                })
+                if (abort.signal.aborted) return
+
+                cur = {
+                    ...cur,
+                    phase: 'COMPLETED',
+                    statusDetail: '',
+                    rawMarkdown: res.markdown,
+                    attachedImageCount: res.attachedImageCount,
+                    errorMessage: null,
+                    updatedAtMs: Date.now(),
+                }
+                publish(cur)
+            } catch (error) {
+                if (abort.signal.aborted) return
+                const rawErr = error instanceof Error ? error.message : String(error)
+                const msg =
+                    includeImages && (rawErr.includes('HTTP 400') || rawErr.includes('HTTP 422'))
+                        ? `${rawErr}（当前模型可能不支持图片输入，可关闭「带图」或更换多模态模型）`
+                        : rawErr
+                cur = {
+                    ...cur,
+                    phase: 'FAILED',
+                    statusDetail: '',
+                    errorMessage: msg || '合并转发总结失败',
+                    updatedAtMs: Date.now(),
+                }
+                publish(cur)
+            } finally {
+                if (this.forwardSummaryAborts.get(summaryKey) === abort) {
+                    this.forwardSummaryAborts.delete(summaryKey)
+                }
+            }
+        })()
+
+        return { ok: true, summaryKey }
     }
 
     // =========================================================================

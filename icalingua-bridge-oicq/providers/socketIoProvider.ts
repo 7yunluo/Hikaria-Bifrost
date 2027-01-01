@@ -140,6 +140,35 @@ export const startBridgeServer = async (
             }
             return maybe.getStorage?.() || null
         },
+        getForwardMsg: (resId: string, fileName?: string) =>
+            new Promise((resolve) => {
+                if (typeof adapter.getForwardMsg !== 'function') {
+                    resolve([])
+                    return
+                }
+                let settled = false
+                const finish = (msgs: unknown) => {
+                    if (settled) return
+                    settled = true
+                    clearTimeout(timer)
+                    resolve(Array.isArray(msgs) ? (msgs as import('@icalingua/types/Message').default[]) : [])
+                }
+                const timer = setTimeout(() => finish([]), 20_000)
+                try {
+                    const maybePromise = (
+                        adapter.getForwardMsg as (
+                            resId: string,
+                            fileName: string,
+                            cb: (msgs: unknown[]) => void,
+                        ) => unknown
+                    )(resId, fileName || 'MultiMsg', finish)
+                    if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+                        ;(maybePromise as Promise<unknown>).catch(() => finish([]))
+                    }
+                } catch {
+                    finish([])
+                }
+            }),
         emitToAll: (event, payload) => {
             io.to('authed').emit(event, payload)
         },

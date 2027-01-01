@@ -906,3 +906,577 @@ export const runServerFuzzySearch = async (params: {
         matches,
     }
 }
+
+// =============================================================================
+// 多级合并转发递归解析与 AI 总结
+// =============================================================================
+
+export type ForwardCardRef = {
+    resId: string
+    fileName?: string
+    nestedFileName?: string
+    fallbackResId?: string
+    title?: string
+}
+
+export type LoadedForwardEntry =
+    | {
+          kind: 'section_start'
+          depth: number
+          title: string
+          senderName: string
+          timeMs: number
+      }
+    | {
+          kind: 'section_end'
+          depth: number
+          title: string
+      }
+    | {
+          kind: 'message'
+          depth: number
+          message: Message
+      }
+    | {
+          kind: 'unexpanded_forward'
+          depth: number
+          title: string
+          senderName: string
+          timeMs: number
+          reason: string
+      }
+
+export type LoadedForwardTree = {
+    title: string
+    entries: LoadedForwardEntry[]
+    messageCount: number
+    nestedForwardCount: number
+    maxDepth: number
+}
+
+const FORWARD_MARKER_RE = /\[Forward:([^\]]+)]/
+const NESTED_FORWARD_MARKER_RE = /\[NestedForward:([^\]]+)]/
+const XML_RESID_RE = /\bresid\s*=\s*(["'])([^"']+)\1/i
+const XML_FILENAME_RE = /\bm_fileName\s*=\s*(["'])([^"']+)\1/i
+const XML_TITLE_RE = /<title[^>]*>([\s\S]*?)<\/title>/gi
+const MAX_FORWARD_RECURSION_DEPTH = 8
+const MAX_FORWARD_NODE_FETCHES = 120
+const MAX_FORWARD_TOTAL_MESSAGES = 20_000
+
+const decodeSimpleXmlEntities = (raw: string): string =>
+    raw
+        .replace(/<!\[CDATA\[([\s\S]*?)]]>/g, '$1')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;|&apos;/g, "'")
+        .trim()
+
+export const isForwardErrorResult = (messages: Message[]): boolean =>
+    messages.length === 1 &&
+    Number(messages[0]?.senderId || 0) === 0 &&
+    (String(messages[0]?._id ?? '') === '0' || String(messages[0]?.username || '') === '错误')
+
+export const parseForwardCardFromMessage = (content: string, code?: string | null): ForwardCardRef | null => {
+    const cleanContent = String(content || '')
+    const cleanCode = String(code || '').trim()
+    if (!cleanCode && !cleanContent.includes('[Forward:') && !cleanContent.includes('[NestedForward:')) {
+        return null
+    }
+    const forwardMatch = cleanContent.includes('[Forward:') ? FORWARD_MARKER_RE.exec(cleanContent) : null
+    const nestedMatch = cleanContent.includes('[NestedForward:') ? NESTED_FORWARD_MARKER_RE.exec(cleanContent) : null
+    const markerResId = (forwardMatch?.[1] || '').trim()
+    const markerNested = (nestedMatch?.[1] || '').trim()
+
+    let codeResId = ''
+    let codeFileName = ''
+    let title = ''
+
+    if (cleanCode.startsWith('{')) {
+        try {
+            const root = JSON.parse(cleanCode) as Record<string, unknown>
+            const meta = root?.meta as Record<string, unknown> | undefined
+            const detail = meta?.detail as Record<string, unknown> | undefined
+            if (detail && typeof detail === 'object') {
+                codeResId = typeof detail.resid === 'string' ? detail.resid.trim() : ''
+                codeFileName = typeof detail.uniseq === 'string' ? detail.uniseq.trim() : ''
+                title =
+                    (typeof detail.source === 'string' && detail.source.trim()) ||
+                    (typeof detail.title === 'string' && detail.title.trim()) ||
+                    ''
+            }
+        } catch {
+            // ignore non-JSON
+        }
+    } else if (cleanCode.includes('<')) {
+        codeResId = (XML_RESID_RE.exec(cleanCode)?.[2] || '').trim()
+        codeFileName = (XML_FILENAME_RE.exec(cleanCode)?.[2] || '').trim()
+        XML_TITLE_RE.lastIndex = 0
+        const firstTitle = XML_TITLE_RE.exec(cleanCode)
+        if (firstTitle?.[1]) {
+            title = decodeSimpleXmlEntities(firstTitle[1])
+        }
+    }
+
+    const ownResId = markerResId || codeResId
+    const nestedFileName = codeFileName || markerNested
+    const effectiveResId = ownResId || markerNested
+    if (!effectiveResId && !forwardMatch && !nestedMatch) {
+        return null
+    }
+    return {
+        resId: effectiveResId,
+        fileName: 'MultiMsg',
+        nestedFileName,
+        fallbackResId: ownResId,
+        title: title || '聊天记录',
+    }
+}
+
+export const resolveNestedForwardCardRef = (parent: ForwardCardRef, nested: ForwardCardRef): ForwardCardRef => {
+    const parentResId = (parent.resId || '').trim()
+    const nestedFileName = (nested.nestedFileName || '').trim()
+    if (parentResId && nestedFileName) {
+        const fallback =
+            (nested.fallbackResId || '').trim() ||
+            (nested.resId && nested.resId.trim() !== nestedFileName ? nested.resId.trim() : '')
+        return {
+            resId: parentResId,
+            fileName: nestedFileName,
+            nestedFileName,
+            fallbackResId: fallback,
+            title: nested.title || '嵌套转发',
+        }
+    }
+    return {
+        resId: (nested.resId || '').trim() || parentResId,
+        fileName: 'MultiMsg',
+        nestedFileName,
+        fallbackResId: '',
+        title: nested.title || '嵌套转发',
+    }
+}
+
+const fetchForwardNodeWithFallbacks = async (
+    card: ForwardCardRef,
+    fetchForwardMsg: (resId: string, fileName?: string) => Promise<Message[]>,
+): Promise<{ messages: Message[]; resolvedResId: string }> => {
+    const primaryResId = (card.resId || '').trim()
+    const primaryFileName = (card.fileName || '').trim() || 'MultiMsg'
+    if (!primaryResId) return { messages: [], resolvedResId: '' }
+
+    const primary = (await fetchForwardMsg(primaryResId, primaryFileName).catch(() => [])) || []
+    if (primary.length > 0 && !isForwardErrorResult(primary)) {
+        return { messages: primary, resolvedResId: primaryResId }
+    }
+
+    const fallbackResId = (card.fallbackResId || '').trim()
+    const nestedFileName = (card.nestedFileName || '').trim()
+    const hasNestedFallback =
+        Boolean(fallbackResId) && (fallbackResId !== primaryResId || primaryFileName !== 'MultiMsg')
+    if (hasNestedFallback) {
+        const fb = (await fetchForwardMsg(fallbackResId, 'MultiMsg').catch(() => [])) || []
+        if (fb.length > 0 && !isForwardErrorResult(fb)) {
+            return { messages: fb, resolvedResId: fallbackResId }
+        }
+    } else if (primaryFileName === 'MultiMsg' && nestedFileName && nestedFileName !== 'MultiMsg') {
+        const fb = (await fetchForwardMsg(primaryResId, nestedFileName).catch(() => [])) || []
+        if (fb.length > 0 && !isForwardErrorResult(fb)) {
+            return { messages: fb, resolvedResId: primaryResId }
+        }
+    }
+
+    return { messages: [], resolvedResId: primaryResId }
+}
+
+export const loadForwardMessagesRecursive = async (params: {
+    card: ForwardCardRef
+    fetchForwardMsg: (resId: string, fileName?: string) => Promise<Message[]>
+    signal?: AbortSignal
+    maxDepth?: number
+    maxNodes?: number
+    maxMessages?: number
+    onProgress?: (stats: { messageCount: number; nestedForwardCount: number; maxDepth: number }) => void
+}): Promise<LoadedForwardTree> => {
+    const maxDepth = Math.max(0, Math.min(12, params.maxDepth ?? MAX_FORWARD_RECURSION_DEPTH))
+    const maxNodes = Math.max(1, Math.min(300, params.maxNodes ?? MAX_FORWARD_NODE_FETCHES))
+    const maxMessages = Math.max(10, Math.min(30_000, params.maxMessages ?? MAX_FORWARD_TOTAL_MESSAGES))
+
+    const visited = new Set<string>()
+    const entries: LoadedForwardEntry[] = []
+    let nodeFetches = 0
+    let messageCount = 0
+    let nestedForwardCount = 0
+    let maxDepthReached = 0
+
+    const walk = async (card: ForwardCardRef, depth: number): Promise<boolean> => {
+        if (params.signal?.aborted) throw new Error('已取消总结')
+        if (messageCount >= maxMessages) return false
+        const key = `${(card.resId || '').trim()}|${(card.fileName || '').trim() || 'MultiMsg'}|${(card.fallbackResId || '').trim()}`
+        if (!card.resId?.trim() || visited.has(key)) return false
+        if (nodeFetches >= maxNodes) return false
+
+        visited.add(key)
+        nodeFetches++
+
+        const { messages, resolvedResId } = await fetchForwardNodeWithFallbacks(card, params.fetchForwardMsg)
+        if (params.signal?.aborted) throw new Error('已取消总结')
+        if (messages.length === 0) return false
+
+        if (depth > maxDepthReached) maxDepthReached = depth
+        const parentRef: ForwardCardRef = { ...card, resId: resolvedResId || card.resId }
+
+        for (const msg of messages) {
+            if (params.signal?.aborted) throw new Error('已取消总结')
+            if (!msg || msg.deleted || msg.system) continue
+            if (messageCount >= maxMessages) break
+
+            const nestedCard = parseForwardCardFromMessage(msg.content || '', (msg as { code?: string }).code)
+            if (nestedCard) {
+                const childTitle = nestedCard.title || '嵌套转发'
+                const senderName = (msg.username || String(msg.senderId || '未知成员')).trim() || '未知成员'
+                const timeMs = toEpochMs(msg.time)
+                if (depth >= maxDepth) {
+                    entries.push({
+                        kind: 'unexpanded_forward',
+                        depth: depth + 1,
+                        title: childTitle,
+                        senderName,
+                        timeMs,
+                        reason: `已达最大嵌套深度（${maxDepth} 层）`,
+                    })
+                    continue
+                }
+                const resolvedChild = resolveNestedForwardCardRef(parentRef, nestedCard)
+                const beforeCount = entries.length
+                entries.push({
+                    kind: 'section_start',
+                    depth: depth + 1,
+                    title: childTitle,
+                    senderName,
+                    timeMs,
+                })
+                const expanded = await walk(resolvedChild, depth + 1)
+                if (expanded) {
+                    nestedForwardCount++
+                    entries.push({ kind: 'section_end', depth: depth + 1, title: childTitle })
+                    params.onProgress?.({ messageCount, nestedForwardCount, maxDepth: maxDepthReached })
+                } else {
+                    entries.splice(beforeCount)
+                    entries.push({
+                        kind: 'unexpanded_forward',
+                        depth: depth + 1,
+                        title: childTitle,
+                        senderName,
+                        timeMs,
+                        reason: '嵌套转发内容为空、已过期或存在循环引用',
+                    })
+                }
+                continue
+            }
+
+            entries.push({ kind: 'message', depth, message: msg })
+            messageCount++
+            if (messageCount % 25 === 0) {
+                params.onProgress?.({ messageCount, nestedForwardCount, maxDepth: maxDepthReached })
+            }
+        }
+        params.onProgress?.({ messageCount, nestedForwardCount, maxDepth: maxDepthReached })
+        return true
+    }
+
+    await walk(params.card, 0)
+
+    return {
+        title: (params.card.title || '').trim() || '聊天记录',
+        entries,
+        messageCount,
+        nestedForwardCount,
+        maxDepth: maxDepthReached,
+    }
+}
+
+export const prepareForwardSummaryTranscript = (tree: LoadedForwardTree): PreparedSummaryTranscript => {
+    const refs: SummaryMessageRef[] = []
+    const refByIndex = new Map<number, SummaryMessageRef>()
+    const imageCandidates: SummaryImageCandidate[] = []
+    const lines: Array<{ refIndex: number; text: string; timeMs: number; images: SummaryImageCandidate[] }> = []
+
+    let idx = 1
+    for (const entry of tree.entries) {
+        const indent = entry.depth > 0 ? '  '.repeat(Math.min(entry.depth, 6)) : ''
+        if (entry.kind === 'section_start') {
+            const tText = entry.timeMs > 0 ? ` ${formatShortTime(entry.timeMs)}` : ''
+            lines.push({
+                refIndex: 0,
+                text: `${indent}━━ [嵌套转发 L${entry.depth}] 《${entry.title}》（由 ${entry.senderName}${tText} 转发）━━`,
+                timeMs: entry.timeMs,
+                images: [],
+            })
+            continue
+        }
+        if (entry.kind === 'section_end') {
+            lines.push({
+                refIndex: 0,
+                text: `${indent}━━ [嵌套转发 L${entry.depth} 结束] ━━`,
+                timeMs: 0,
+                images: [],
+            })
+            continue
+        }
+        if (entry.kind === 'unexpanded_forward') {
+            const tText = entry.timeMs > 0 ? `${formatShortTime(entry.timeMs)} ` : ''
+            lines.push({
+                refIndex: 0,
+                text: `${indent}${tText}${entry.senderName}: [嵌套转发 《${entry.title}》 · ${entry.reason}]`,
+                timeMs: entry.timeMs,
+                images: [],
+            })
+            continue
+        }
+
+        const msg = entry.message
+        const snippet = formatMessageSnippet(msg)
+        if (!snippet) continue
+        const messageId = String(msg._id ?? `fwd_${idx}`).trim() || `fwd_${idx}`
+        const timeMs = toEpochMs(msg.time)
+        const timeText = timeMs > 0 ? formatShortTime(timeMs) : msg.timestamp || ''
+        const senderName = (msg.username || String(msg.senderId || '未知成员')).trim() || '未知成员'
+        const ref: SummaryMessageRef = {
+            index: idx,
+            messageId,
+            senderName,
+            timeText,
+            snippet: snippet.slice(0, 140),
+            timeMs,
+        }
+        refs.push(ref)
+        refByIndex.set(idx, ref)
+
+        const msgImages: SummaryImageCandidate[] = []
+        for (const f of msg.files || []) {
+            if (!f || !f.url || f.isFace) continue
+            const ft = (f.type || '').toLowerCase()
+            if (!ft.startsWith('image')) continue
+            const cand: SummaryImageCandidate = {
+                refIndex: idx,
+                roomId: Number(msg.roomId || 0),
+                messageId,
+                senderName,
+                timeText,
+                url: f.url,
+                mimeType: ft || 'image/jpeg',
+            }
+            msgImages.push(cand)
+            imageCandidates.push(cand)
+        }
+
+        lines.push({
+            refIndex: idx,
+            text: `${indent}[#${idx}] ${timeText ? `${timeText} ` : ''}${senderName}: ${snippet}`,
+            timeMs,
+            images: msgImages,
+        })
+        idx++
+    }
+
+    const validTimes = refs.map((r) => r.timeMs).filter((t) => t > 0)
+    const timeSpanLabel =
+        validTimes.length > 0
+            ? `${formatShortTime(Math.min(...validTimes))} ~ ${formatShortTime(Math.max(...validTimes))}`
+            : ''
+
+    const rawChunks: Array<{ lines: typeof lines; chars: number }> = []
+    let curLines: typeof lines = []
+    let curChars = 0
+    for (const line of lines) {
+        const lineLen = line.text.length + 1
+        if (curLines.length > 0 && curChars + lineLen > MAX_CHUNK_CHARS) {
+            rawChunks.push({ lines: curLines, chars: curChars })
+            curLines = []
+            curChars = 0
+        }
+        curLines.push(line)
+        curChars += lineLen
+    }
+    if (curLines.length > 0) {
+        rawChunks.push({ lines: curLines, chars: curChars })
+    }
+
+    const totalChunks = rawChunks.length
+    const chunks: SummaryChunk[] = rawChunks.map((rc, i) => {
+        const ts = rc.lines.map((l) => l.timeMs).filter((t) => t > 0)
+        const span = ts.length > 0 ? `${formatShortTime(Math.min(...ts))} ~ ${formatShortTime(Math.max(...ts))}` : ''
+        const msgCnt = rc.lines.filter((l) => l.refIndex > 0).length
+        return {
+            chunkIndex: i + 1,
+            totalChunks,
+            transcript: rc.lines.map((l) => l.text).join('\n'),
+            messageCount: msgCnt,
+            timeSpanLabel: span,
+            imageCandidates: rc.lines.flatMap((l) => l.images),
+        }
+    })
+
+    return {
+        roomName: tree.title,
+        isGroup: true,
+        refs,
+        refByIndex,
+        chunks,
+        transcript: lines.map((l) => l.text).join('\n'),
+        timeSpanLabel,
+        imageCandidates,
+    }
+}
+
+export const buildForwardSummarySystemPrompt = (
+    detailLevel: SummaryDetailWire,
+    nestedForwardCount: number,
+    maxDepth: number,
+): string => {
+    const densityRule =
+        detailLevel === 'detailed'
+            ? '详细模式：充分梳理各方发言脉络、核心论据、嵌套转发中的关键上下文、资源链接与最终结论，跳过纯水群寒暄。'
+            : '精简模式：高度凝练，每个要点用 1~2 句直击核心结论与关键信息，过滤无意义寒暄。'
+    const hierarchyRule =
+        nestedForwardCount > 0
+            ? `输入包含 ${nestedForwardCount} 个多级嵌套合并转发（最深 ${maxDepth} 层，已用缩进和「━━ [嵌套转发 Lx] ━━」标明层级），请理清外层讨论与内层转发内容的因果/引用关系，不要混淆层级。`
+            : '输入是一条合并转发的聊天记录，请客观准确地提炼讨论主线。'
+    return [
+        '你是 Hikaria 的合并转发记录总结助手，请将给定合并转发内容整理为清晰易读的中文 Markdown 总结。',
+        `1. ${densityRule}`,
+        `2. ${hierarchyRule}`,
+        '3. 推荐结构：`## 总体概览`、`## 主要内容`（按话题或脉络分点）、如有明确结论/待办/资源补充 `## 结论与链接`。',
+        '4. 正文中不要输出 `[#编号]` 样式的标签，也不要编造输入中未出现的事实。',
+    ].join('\n')
+}
+
+export const runServerForwardSummary = async (params: {
+    modelConfig: SyncedAiModelConfig
+    tree: LoadedForwardTree
+    prepared: PreparedSummaryTranscript
+    detailLevel: SummaryDetailWire
+    includeImages: boolean
+    focusHint: string
+    signal?: AbortSignal
+    llmRunner?: typeof streamAgentTurn
+    onStatus?: (statusDetail: string, attachedImages?: number) => void
+    onDelta?: (fullMarkdown: string) => void
+}): Promise<{ markdown: string; attachedImageCount: number }> => {
+    const { modelConfig, tree, prepared, detailLevel, includeImages, focusHint, signal } = params
+    const runLlm = params.llmRunner || streamAgentTurn
+    let totalImages = 0
+    let singlePassImages: LlmImageAttachment[] = []
+    let finalUserPrompt = ''
+
+    const nestedLabel =
+        tree.nestedForwardCount > 0 ? `，包含 ${tree.nestedForwardCount} 个嵌套转发（共 ${tree.maxDepth + 1} 层）` : ''
+
+    if (prepared.chunks.length <= 1) {
+        if (includeImages && prepared.imageCandidates.length > 0) {
+            params.onStatus?.('正在 Bifröst 服务端拉取转发内的图片…')
+            singlePassImages = await fetchImageCandidatesAsBase64(
+                prepared.imageCandidates,
+                MAX_IMAGES_SINGLE_PASS,
+                signal,
+            )
+            totalImages = singlePassImages.length
+            params.onStatus?.(
+                `已展开 ${prepared.refs.length} 条转发消息${totalImages > 0 ? `与 ${totalImages} 张图片` : ''}，正在生成总结…`,
+                totalImages,
+            )
+        }
+        finalUserPrompt = [
+            `合并转发标题：${tree.title}`,
+            prepared.timeSpanLabel ? `记录时间范围：${prepared.timeSpanLabel}` : '',
+            `共 ${prepared.refs.length} 条消息${nestedLabel}${totalImages > 0 ? `，附带 ${totalImages} 张图片` : ''}`,
+            focusHint.trim() ? `特别关注点：${focusHint.trim()}` : '',
+            '',
+            prepared.transcript,
+        ]
+            .filter(Boolean)
+            .join('\n')
+    } else {
+        const mapSys =
+            '你是合并转发记录分段提炼助手。请提炼本段内容中的核心话题、关键人物观点、嵌套转发上下文、链接资源与结论，保留清晰层次。'
+        const partials: string[] = []
+        for (const chunk of prepared.chunks) {
+            if (signal?.aborted) throw new Error('已取消总结')
+            let chunkImages: LlmImageAttachment[] = []
+            if (includeImages && chunk.imageCandidates.length > 0) {
+                chunkImages = await fetchImageCandidatesAsBase64(chunk.imageCandidates, MAX_IMAGES_PER_CHUNK, signal)
+                totalImages += chunkImages.length
+            }
+            params.onStatus?.(
+                `分段整理中（第 ${chunk.chunkIndex}/${chunk.totalChunks} 段 · 共 ${prepared.refs.length} 条）…`,
+                totalImages,
+            )
+            const chunkPrompt = [
+                `合并转发：${tree.title}（第 ${chunk.chunkIndex}/${chunk.totalChunks} 段${chunk.timeSpanLabel ? `，${chunk.timeSpanLabel}` : ''}）`,
+                focusHint.trim() ? `关注点：${focusHint.trim()}` : '',
+                '',
+                chunk.transcript,
+            ]
+                .filter(Boolean)
+                .join('\n')
+            const res = await runLlm({
+                config: modelConfig,
+                systemPrompt: mapSys,
+                turns: [{ role: 'user', text: chunkPrompt, images: chunkImages }],
+                temperature: 0.25,
+                signal,
+                onRetry: (info) => {
+                    params.onStatus?.(
+                        `第 ${chunk.chunkIndex}/${chunk.totalChunks} 段${info.reason}，正在自动重试（第 ${info.attempt}/${info.maxAttempts} 次）…`,
+                        totalImages,
+                    )
+                },
+            })
+            partials.push(
+                `### 第 ${chunk.chunkIndex}/${chunk.totalChunks} 段${chunk.timeSpanLabel ? `（${chunk.timeSpanLabel}）` : ''}\n${res.text}`,
+            )
+        }
+        params.onStatus?.(`正在汇总 ${prepared.chunks.length} 段要点（共 ${prepared.refs.length} 条）…`, totalImages)
+        finalUserPrompt = [
+            `合并转发标题：${tree.title}（共 ${prepared.refs.length} 条消息${nestedLabel}）`,
+            prepared.timeSpanLabel ? `记录时间范围：${prepared.timeSpanLabel}` : '',
+            focusHint.trim() ? `用户特别关注点：${focusHint.trim()}` : '',
+            '以下是各分段的提炼结果，请合并整理为一份完整连贯的最终中文 Markdown 总结：',
+            '',
+            partials.join('\n\n'),
+        ]
+            .filter(Boolean)
+            .join('\n')
+    }
+
+    let streamed = ''
+    let lastEmit = 0
+    const finalRes = await runLlm({
+        config: modelConfig,
+        systemPrompt: buildForwardSummarySystemPrompt(detailLevel, tree.nestedForwardCount, tree.maxDepth),
+        turns: [{ role: 'user', text: finalUserPrompt, images: singlePassImages }],
+        temperature: 0.3,
+        signal,
+        onRetry: (info) => {
+            streamed = ''
+            lastEmit = 0
+            params.onDelta?.('')
+            params.onStatus?.(`${info.reason}，正在自动重试（第 ${info.attempt}/${info.maxAttempts} 次）…`, totalImages)
+        },
+        onDelta: (delta) => {
+            streamed += delta
+            const now = Date.now()
+            if (now - lastEmit >= 75) {
+                lastEmit = now
+                params.onDelta?.(streamed)
+            }
+        },
+    })
+
+    return {
+        markdown: finalRes.text,
+        attachedImageCount: totalImages,
+    }
+}

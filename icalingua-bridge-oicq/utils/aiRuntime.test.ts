@@ -7,7 +7,11 @@ import type Message from '@icalingua/types/Message'
 import type Room from '@icalingua/types/Room'
 import type StorageProvider from '@icalingua/types/StorageProvider'
 import { AiConfigManager } from './aiConfigManager'
-import { loadMessagesForSummaryRange } from './aiDataAccess'
+import {
+    loadForwardMessagesRecursive,
+    loadMessagesForSummaryRange,
+    prepareForwardSummaryTranscript,
+} from './aiDataAccess'
 import { executeWebFetch, executeWebSearch, resolveWebSearchEndpoints } from './aiWebSearchClient'
 import { AiAssistantSyncManager } from './aiAssistantSyncManager'
 import { AiAssistantRuntime, findDueBriefingSlot } from './aiAssistantRuntime'
@@ -687,4 +691,172 @@ test('streamAgentTurn exits immediately on keep-alive [DONE], auto-retries stall
         /已取消/,
     )
     assert.equal(abortAttempts, 1)
+})
+
+test('Multi-level merged forward recursive expansion handles 3 levels, cycles, expired nodes, and server summary', async () => {
+    const now = Date.now()
+    const forwardStore: Record<string, Message[]> = {
+        'root_res|MultiMsg': [
+            {
+                _id: 'f1',
+                roomId: 0,
+                senderId: 101,
+                username: 'Alice',
+                content: '大家看看下面这个整理好的技术方案',
+                time: now - 300_000,
+                files: [],
+            },
+            {
+                _id: 'f2',
+                roomId: 0,
+                senderId: 102,
+                username: 'Bob',
+                content: '[NestedForward:sub_1]',
+                code: JSON.stringify({
+                    meta: { detail: { resid: 'sub_res_1', uniseq: 'sub_1', source: '架构讨论记录' } },
+                }),
+                time: now - 240_000,
+                files: [],
+            },
+            {
+                _id: 'f3',
+                roomId: 0,
+                senderId: 103,
+                username: 'Carol',
+                content: '[Forward:expired_res]',
+                time: now - 180_000,
+                files: [],
+            },
+        ],
+        'root_res|sub_1': [
+            {
+                _id: 's1',
+                roomId: 0,
+                senderId: 201,
+                username: 'Dave',
+                content: '一层结论：服务端递归展开更稳',
+                time: now - 220_000,
+                files: [],
+            },
+            {
+                _id: 's2',
+                roomId: 0,
+                senderId: 202,
+                username: 'Eve',
+                content: '[Forward:deep_res_2]',
+                code: JSON.stringify({
+                    meta: { detail: { resid: 'deep_res_2', source: '底层细节记录' } },
+                }),
+                time: now - 200_000,
+                files: [],
+            },
+        ],
+        'deep_res_2|MultiMsg': [
+            {
+                _id: 'd1',
+                roomId: 0,
+                senderId: 301,
+                username: 'Frank',
+                content: '二层细节：记得加循环检测防止死循环',
+                time: now - 190_000,
+                files: [],
+            },
+            {
+                // Circular reference back to root_res must be safely skipped
+                _id: 'd2',
+                roomId: 0,
+                senderId: 301,
+                username: 'Frank',
+                content: '[Forward:root_res]',
+                time: now - 185_000,
+                files: [],
+            },
+        ],
+    }
+
+    const fetchForwardMsg = async (resId: string, fileName = 'MultiMsg'): Promise<Message[]> =>
+        forwardStore[`${resId}|${fileName}`] || []
+
+    const tree = await loadForwardMessagesRecursive({
+        card: { resId: 'root_res', fileName: 'MultiMsg', title: '技术方案汇总' },
+        fetchForwardMsg,
+    })
+    assert.equal(tree.messageCount, 3)
+    assert.equal(tree.nestedForwardCount, 2)
+    assert.equal(tree.maxDepth, 2)
+
+    const prepared = prepareForwardSummaryTranscript(tree)
+    assert.equal(prepared.refs.length, 3)
+    assert.match(prepared.transcript, /\[嵌套转发 L1] 《架构讨论记录》/)
+    assert.match(prepared.transcript, /\[嵌套转发 L2] 《底层细节记录》/)
+    assert.match(prepared.transcript, /二层细节：记得加循环检测防止死循环/)
+    assert.match(prepared.transcript, /无法展开|已过期|循环引用/)
+
+    // End-to-end runtime startForwardSummary
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hikaria-fwd-sum-'))
+    try {
+        const syncMgr = new AiAssistantSyncManager(path.join(tmpDir, 'assistant.json'))
+        const cfgMgr = new AiConfigManager(path.join(tmpDir, 'config.json'))
+        cfgMgr.saveConfig({
+            version: 2,
+            profiles: [
+                {
+                    id: 'main',
+                    name: 'TestModel',
+                    config: {
+                        apiFormat: 'openai_compatible',
+                        baseUrl: 'https://api.example.com/v1',
+                        apiKey: 'sk-1',
+                        model: 'test-model',
+                    },
+                },
+            ],
+            slots: { chatProfileId: 'main', summaryProfileId: 'main' },
+        })
+        const events: Array<{ event: string; payload: any }> = []
+        const mockLlm = async (p: {
+            turns: Array<{ text?: string }>
+            onDelta?: (d: string) => void | Promise<void>
+        }): Promise<LlmAgentTurnResult> => {
+            assert.match(p.turns[0].text || '', /二层细节：记得加循环检测防止死循环/)
+            await p.onDelta?.('## 总体概览\n已完成 3 层合并转发总结。')
+            return {
+                text: '## 总体概览\n已完成 3 层合并转发总结。',
+                reasoningText: '',
+                toolCalls: [],
+                finishReason: 'stop',
+                inputTokens: 150,
+                outputTokens: 30,
+                durationMs: 40,
+                generationDurationMs: 30,
+            }
+        }
+        const runtime = new AiAssistantRuntime(
+            syncMgr,
+            cfgMgr,
+            mockLlm as typeof import('./aiLlmClient').streamAgentTurn,
+        )
+        runtime.setHandlers({
+            getStorage: () => null,
+            getForwardMsg: fetchForwardMsg,
+            emitToAll: (event, payload) => events.push({ event, payload }),
+        })
+        const started = runtime.startForwardSummary({
+            resId: 'root_res',
+            fileName: 'MultiMsg',
+            title: '技术方案汇总',
+            sourceRoomId: -10086,
+            sourceRoomName: '研发群',
+        })
+        assert.equal(started.ok, true)
+        await waitUntil(() => runtime.getForwardSummaryStates().some((s) => s.phase === 'COMPLETED'))
+        const finalState = runtime.getForwardSummaryStates()[0]
+        assert.equal(finalState.messageCount, 3)
+        assert.equal(finalState.nestedForwardCount, 2)
+        assert.equal(finalState.maxDepth, 2)
+        assert.match(finalState.rawMarkdown, /已完成 3 层合并转发总结/)
+        assert.ok(events.some((e) => e.event === 'aiForwardSummaryUpdated' && e.payload.phase === 'COMPLETED'))
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
 })

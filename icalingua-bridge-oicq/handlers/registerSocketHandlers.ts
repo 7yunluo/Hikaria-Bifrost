@@ -1308,6 +1308,45 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
             resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
         }
     })
+    socket.on('aiForwardSummaryGetStates', (resolve?: (res: unknown) => void) => {
+        if (typeof resolve !== 'function') return
+        try {
+            resolve({ ok: true, states: getAiRuntime().getForwardSummaryStates() })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+    socket.on(
+        'aiForwardSummaryStart',
+        (payload: Record<string, unknown> | undefined, resolve?: (res: unknown) => void) => {
+            try {
+                const p = payload || {}
+                const res = getAiRuntime().startForwardSummary({
+                    summaryKey: typeof p.summaryKey === 'string' ? p.summaryKey : undefined,
+                    resId: typeof p.resId === 'string' ? p.resId : '',
+                    fileName: typeof p.fileName === 'string' ? p.fileName : 'MultiMsg',
+                    nestedFileName: typeof p.nestedFileName === 'string' ? p.nestedFileName : '',
+                    fallbackResId: typeof p.fallbackResId === 'string' ? p.fallbackResId : '',
+                    title: typeof p.title === 'string' ? p.title : '',
+                    sourceRoomId: typeof p.sourceRoomId === 'number' ? p.sourceRoomId : Number(p.sourceRoomId || 0),
+                    sourceRoomName: typeof p.sourceRoomName === 'string' ? p.sourceRoomName : '',
+                    detailLevel: p.detailLevel === 'detailed' ? 'detailed' : 'concise',
+                    includeImages: p.includeImages === true,
+                    focusHint: typeof p.focusHint === 'string' ? p.focusHint : '',
+                })
+                resolve?.(res)
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on('aiForwardSummaryStop', (summaryKey: unknown, resolve?: (res: unknown) => void) => {
+        try {
+            resolve?.(getAiRuntime().stopForwardSummary(String(summaryKey || '')))
+        } catch (error) {
+            resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
     socket.on(
         'aiSearchRun',
         async (
