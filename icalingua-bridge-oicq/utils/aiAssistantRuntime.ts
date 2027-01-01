@@ -857,8 +857,41 @@ export class AiAssistantRuntime {
     private summaryStates = new Map<number, ServerAiSummaryState>()
     private summaryAborts = new Map<number, AbortController>()
     private searchAborts = new Map<string, AbortController>()
+    private recentUnreadSnapshots = new Map<
+        number,
+        { unreadCount: number; anchorMessageId?: string; recordedAtMs: number }
+    >()
 
     private lastRuntimeEmitMs = 0
+
+    recordRecentUnreadSnapshot(roomId: number, unreadCount: number, anchorMessageId?: string | null) {
+        const rid = Number(roomId)
+        const count = Math.max(0, Math.trunc(Number(unreadCount) || 0))
+        if (!Number.isSafeInteger(rid) || rid === 0 || count <= 0) return
+        if (this.recentUnreadSnapshots.size >= 200 && !this.recentUnreadSnapshots.has(rid)) {
+            const oldestKey = this.recentUnreadSnapshots.keys().next().value
+            if (oldestKey !== undefined) this.recentUnreadSnapshots.delete(oldestKey)
+        }
+        const cleanAnchor =
+            typeof anchorMessageId === 'string' && anchorMessageId.trim() ? anchorMessageId.trim() : undefined
+        this.recentUnreadSnapshots.set(rid, {
+            unreadCount: count,
+            anchorMessageId: cleanAnchor,
+            recordedAtMs: Date.now(),
+        })
+    }
+
+    private getRecentUnreadSnapshot(
+        roomId: number,
+    ): { unreadCount: number; anchorMessageId?: string; recordedAtMs: number } | null {
+        const entry = this.recentUnreadSnapshots.get(roomId)
+        if (!entry) return null
+        if (Date.now() - entry.recordedAtMs > 2 * 3600 * 1000) {
+            this.recentUnreadSnapshots.delete(roomId)
+            return null
+        }
+        return entry
+    }
 
     constructor(
         syncManager: AiAssistantSyncManager,
@@ -2297,7 +2330,17 @@ export class AiAssistantRuntime {
             const focus = typeof args.focus === 'string' ? args.focus.trim() : ''
             const summaryModel = this.configManager.resolveProfile('summary')?.config || params.modelConfig
 
-            const loaded = await loadMessagesForSummaryRange({ storage, room: target, range })
+            const fallbackUnread =
+                range === 'FROM_UNREAD' && Number(target.unreadCount || 0) <= 0
+                    ? this.getRecentUnreadSnapshot(target.roomId)
+                    : null
+            const loaded = await loadMessagesForSummaryRange({
+                storage,
+                room: target,
+                range,
+                unreadCount: fallbackUnread?.unreadCount,
+                unreadAnchorMessageId: fallbackUnread?.anchorMessageId,
+            })
             const prepared = prepareSummaryTranscript(target, loaded.messages)
             if (prepared.refs.length === 0) {
                 return {
@@ -2931,6 +2974,8 @@ export class AiAssistantRuntime {
         customEndMs?: number
         customStartText?: string
         customEndText?: string
+        unreadCount?: number
+        unreadAnchorMessageId?: string
     }): { ok: boolean; error?: string } {
         const roomId = Number(input.roomId)
         if (!Number.isSafeInteger(roomId) || roomId === 0) {
@@ -3005,6 +3050,18 @@ export class AiAssistantRuntime {
                     } as Room)
                 cur = { ...cur, roomName: room.roomName || cur.roomName }
 
+                const explicitUnread = Math.max(0, Math.trunc(Number(input.unreadCount || 0)))
+                const explicitAnchor =
+                    typeof input.unreadAnchorMessageId === 'string' && input.unreadAnchorMessageId.trim()
+                        ? input.unreadAnchorMessageId.trim()
+                        : undefined
+                const snapshotUnread =
+                    range === 'FROM_UNREAD' &&
+                    explicitUnread <= 0 &&
+                    !explicitAnchor &&
+                    Number(room.unreadCount || 0) <= 0
+                        ? this.getRecentUnreadSnapshot(roomId)
+                        : null
                 let lastCollectEmit = 0
                 const loaded = await loadMessagesForSummaryRange({
                     storage,
@@ -3012,6 +3069,8 @@ export class AiAssistantRuntime {
                     range,
                     customStartMs: input.customStartMs,
                     customEndMs: input.customEndMs,
+                    unreadCount: explicitUnread > 0 ? explicitUnread : snapshotUnread?.unreadCount,
+                    unreadAnchorMessageId: explicitAnchor || snapshotUnread?.anchorMessageId,
                     onCollectedCount: (count) => {
                         if (abort.signal.aborted) return
                         const now = Date.now()

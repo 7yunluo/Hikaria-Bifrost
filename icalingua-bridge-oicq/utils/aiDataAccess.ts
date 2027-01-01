@@ -180,13 +180,15 @@ export const loadMessagesInTimeWindow = async (
 
         let oldestInPage: Message | null = null
         let oldestTime = Number.POSITIVE_INFINITY
+        let oldestId = ''
         for (const msg of rows) {
             if (!msg) continue
             const id = String(msg._id ?? '').trim()
             if (!id) continue
             const t = toEpochMs(msg.time)
-            if (t > 0 && t < oldestTime) {
+            if (t > 0 && (t < oldestTime || (t === oldestTime && (!oldestId || id < oldestId)))) {
                 oldestTime = t
+                oldestId = id
                 oldestInPage = msg
             }
             if (msg.deleted || msg.system) continue
@@ -218,6 +220,8 @@ export const loadMessagesForSummaryRange = async (params: {
     range: SummaryRangeWire
     customStartMs?: number
     customEndMs?: number
+    unreadCount?: number
+    unreadAnchorMessageId?: string
     nowMs?: number
     onCollectedCount?: (count: number) => void
 }): Promise<{ messages: Message[]; startMs: number; endMs: number }> => {
@@ -235,32 +239,66 @@ export const loadMessagesForSummaryRange = async (params: {
         return { messages, startMs: params.customStartMs, endMs: params.customEndMs }
     }
     if (range === 'FROM_UNREAD') {
-        const unreadCount = Math.max(0, Number(room.unreadCount || 0))
+        const explicitUnread = Math.max(0, Math.trunc(Number(params.unreadCount || 0)))
+        const liveUnread = Math.max(0, Math.trunc(Number(room.unreadCount || 0)))
+        const unreadCount = explicitUnread > 0 ? explicitUnread : liveUnread
+        const explicitAnchorId =
+            typeof params.unreadAnchorMessageId === 'string' ? params.unreadAnchorMessageId.trim() : ''
+        if (unreadCount <= 0 && !explicitAnchorId) {
+            return { messages: [], startMs: nowMs, endMs: nowMs }
+        }
+
+        let anchorId: string | null = explicitAnchorId || null
+        if (!anchorId && unreadCount > 0) {
+            anchorId = await storage.resolveUnreadTargetMessageId(room.roomId, unreadCount).catch(() => null)
+        }
+
+        let anchorTimeMs = 0
+        if (anchorId) {
+            const anchorMsg = await storage.getMessage(room.roomId, anchorId).catch(() => null)
+            anchorTimeMs = toEpochMs(anchorMsg?.time)
+        }
+
+        if (anchorTimeMs > 0) {
+            const queryStartMs = Math.max(0, anchorTimeMs - 2_000)
+            const messages = await loadMessagesInTimeWindow(
+                storage,
+                room.roomId,
+                queryStartMs,
+                undefined,
+                Math.max(unreadCount + 200, 20_000),
+                params.onCollectedCount,
+            )
+            let trimmed: Message[]
+            if (anchorId) {
+                const idx = messages.findIndex((m) => String(m._id) === String(anchorId))
+                if (idx >= 0) {
+                    trimmed = messages.slice(idx)
+                } else {
+                    const byTime = messages.filter((m) => toEpochMs(m.time) >= anchorTimeMs)
+                    trimmed = byTime.length > 0 ? byTime : unreadCount > 0 ? messages.slice(-unreadCount) : messages
+                }
+            } else {
+                trimmed = unreadCount > 0 ? messages.slice(-unreadCount) : messages
+            }
+            return { messages: trimmed, startMs: anchorTimeMs, endMs: nowMs }
+        }
+
         if (unreadCount <= 0) {
             return { messages: [], startMs: nowMs, endMs: nowMs }
         }
-        const anchorId = await storage.resolveUnreadTargetMessageId(room.roomId, unreadCount).catch(() => null)
-        let startMs = nowMs - 7 * 24 * 3600 * 1000
-        if (anchorId) {
-            const anchorMsg = await storage.getMessage(room.roomId, anchorId).catch(() => null)
-            const t = toEpochMs(anchorMsg?.time)
-            if (t > 0) startMs = t
-        }
+
         const messages = await loadMessagesInTimeWindow(
             storage,
             room.roomId,
-            startMs,
-            nowMs,
-            Math.max(unreadCount + 50, 2000),
+            undefined,
+            undefined,
+            Math.max(unreadCount + 50, 200),
             params.onCollectedCount,
         )
-        const trimmed = anchorId
-            ? (() => {
-                  const idx = messages.findIndex((m) => String(m._id) === String(anchorId))
-                  return idx >= 0 ? messages.slice(idx) : messages.slice(-unreadCount)
-              })()
-            : messages.slice(-unreadCount)
-        return { messages: trimmed, startMs, endMs: nowMs }
+        const trimmed = messages.slice(-unreadCount)
+        const actualStartMs = trimmed.length > 0 ? toEpochMs(trimmed[0].time) || nowMs : nowMs
+        return { messages: trimmed, startMs: actualStartMs, endMs: nowMs }
     }
 
     const startMs = computeRangeStartMs(range, nowMs)
@@ -268,7 +306,7 @@ export const loadMessagesForSummaryRange = async (params: {
         storage,
         room.roomId,
         startMs,
-        nowMs,
+        undefined,
         20_000,
         params.onCollectedCount,
     )

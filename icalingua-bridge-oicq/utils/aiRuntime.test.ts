@@ -7,6 +7,7 @@ import type Message from '@icalingua/types/Message'
 import type Room from '@icalingua/types/Room'
 import type StorageProvider from '@icalingua/types/StorageProvider'
 import { AiConfigManager } from './aiConfigManager'
+import { loadMessagesForSummaryRange } from './aiDataAccess'
 import { executeWebFetch, executeWebSearch, resolveWebSearchEndpoints } from './aiWebSearchClient'
 import { AiAssistantSyncManager } from './aiAssistantSyncManager'
 import { AiAssistantRuntime, findDueBriefingSlot } from './aiAssistantRuntime'
@@ -43,8 +44,14 @@ const makeMockStorage = (rooms: Room[], messagesByRoom: Record<number, Message[]
             return out
         },
         isMessageSearchIndexReady: () => true,
-        resolveUnreadTargetMessageId: async () => null,
-        getMessage: async () => null as unknown as Message,
+        resolveUnreadTargetMessageId: async (roomId: number, unreadCount: number) => {
+            const list = (messagesByRoom[roomId] || []).filter((m) => !m.system)
+            if (unreadCount <= 0 || list.length === 0) return null
+            const target = list[Math.max(0, list.length - unreadCount)]
+            return target ? String(target._id) : null
+        },
+        getMessage: async (roomId: number, id: string) =>
+            (messagesByRoom[roomId] || []).find((m) => String(m._id) === String(id)) || (null as unknown as Message),
     }) as unknown as StorageProvider
 
 const waitUntil = async (predicate: () => boolean, timeoutMs = 3000) => {
@@ -480,4 +487,66 @@ test('aiWebSearchClient resolves v1/tools/search + v1/tools/fetch from provider 
             }),
         /禁止直接抓取/,
     )
+})
+
+test('FROM_UNREAD summary works even after room.unreadCount is cleared to 0 and spans >120 messages', async () => {
+    const now = Date.now()
+    const total = 150
+    // Spread messages across 10 days to prove no artificial 7-day truncation
+    const msgs: Message[] = Array.from({ length: total }, (_, idx) => ({
+        _id: `m_${String(idx + 1).padStart(4, '0')}`,
+        roomId: -20001,
+        senderId: 1001,
+        username: '成员',
+        content: `消息 #${idx + 1}`,
+        time: now - (total - idx) * 2 * 3600 * 1000,
+        files: [],
+    }))
+    const clearedRoom: Room = {
+        roomId: -20001,
+        roomName: '测试群',
+        index: 0,
+        unreadCount: 0, // Already cleared when user opened the room
+        priority: 3,
+        utime: now,
+        users: [
+            { _id: 1, username: '1' },
+            { _id: 2, username: '2' },
+        ],
+        lastMessage: { content: '消息 #150', timestamp: '08:30', username: '成员' },
+    }
+    const storage = makeMockStorage([clearedRoom], { [-20001]: msgs })
+
+    // 1. Explicit unreadCount + anchorMessageId (125 unread -> m_0026..m_0150)
+    const byAnchor = await loadMessagesForSummaryRange({
+        storage,
+        room: clearedRoom,
+        range: 'FROM_UNREAD',
+        unreadCount: 125,
+        unreadAnchorMessageId: 'm_0026',
+        nowMs: now,
+    })
+    assert.equal(byAnchor.messages.length, 125)
+    assert.equal(byAnchor.messages[0]._id, 'm_0026')
+    assert.equal(byAnchor.messages[124]._id, 'm_0150')
+
+    // 2. Explicit unreadCount only without anchor -> resolves anchor across >120 msgs and >7 days
+    const byCountOnly = await loadMessagesForSummaryRange({
+        storage,
+        room: clearedRoom,
+        range: 'FROM_UNREAD',
+        unreadCount: 125,
+        nowMs: now,
+    })
+    assert.equal(byCountOnly.messages.length, 125)
+    assert.equal(byCountOnly.messages[0]._id, 'm_0026')
+
+    // 3. No unread info at all -> returns empty cleanly
+    const emptyRes = await loadMessagesForSummaryRange({
+        storage,
+        room: clearedRoom,
+        range: 'FROM_UNREAD',
+        nowMs: now,
+    })
+    assert.equal(emptyRes.messages.length, 0)
 })

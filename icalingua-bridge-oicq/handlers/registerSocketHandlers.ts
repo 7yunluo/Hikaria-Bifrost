@@ -171,10 +171,20 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
     socket.on(
         'resolveUnreadTargetMessageId',
         (roomId: number, unreadCount: number, resolve: (messageId: string | null) => void) =>
-            adapter.resolveUnreadTargetMessageId(roomId, unreadCount, resolve),
+            adapter.resolveUnreadTargetMessageId(roomId, unreadCount, (messageId) => {
+                if (unreadCount > 0) {
+                    getAiRuntime().recordRecentUnreadSnapshot(roomId, unreadCount, messageId)
+                }
+                resolve(messageId)
+            }),
     )
     socket.on('markMessageUnread', (roomId: number, messageId: string, resolve: (unreadCount: number) => void) =>
-        adapter.markMessageUnread(roomId, messageId, resolve),
+        adapter.markMessageUnread(roomId, messageId, (unreadCount) => {
+            if (unreadCount > 0) {
+                getAiRuntime().recordRecentUnreadSnapshot(roomId, unreadCount, messageId)
+            }
+            resolve(unreadCount)
+        }),
     )
     socket.on(
         'fetchMessagesBySender',
@@ -1282,6 +1292,9 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
                 customEndMs: typeof p.customEndMs === 'number' ? p.customEndMs : undefined,
                 customStartText: typeof p.customStartText === 'string' ? p.customStartText : '',
                 customEndText: typeof p.customEndText === 'string' ? p.customEndText : '',
+                unreadCount: typeof p.unreadCount === 'number' ? p.unreadCount : undefined,
+                unreadAnchorMessageId:
+                    typeof p.unreadAnchorMessageId === 'string' ? p.unreadAnchorMessageId : undefined,
             })
             resolve?.(res)
         } catch (error) {
