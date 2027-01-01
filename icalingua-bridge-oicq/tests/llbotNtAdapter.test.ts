@@ -36,6 +36,15 @@ import {
     encodeStringField,
     encodeVarintField,
 } from '../utils/oidbPbMini'
+import {
+    NT_CMD_PB_SEND_MSG,
+    NT_CMD_RECV_LONG_MSG,
+    NT_CMD_SEND_LONG_MSG,
+    encodeLongMsgRefPbElem,
+    encodeMiraiPbElem,
+    extractInnerMessageBytesFromTransmit,
+} from '../utils/llbotLongMsg'
+import { buildHikariaMiraiSegment, extractMiraiSegmentsFromRawPb } from '../utils/hikariaPrivateProtocol'
 import { QQ_FRIEND_DND_SNS_FLAG_KEY } from '../utils/qqNotificationSync'
 import { requestUpload, resetUploadCacheForTest, setTempDir, uploadFile } from '../utils/uploadFileManager'
 import { configureBridge, emptyLoginForm, resetBridgeConfig } from '../providers/configManager'
@@ -4964,6 +4973,278 @@ test('llbotNtAdapter: getNTPicURLbyFileid(1413/1415) 与 getMsgNewURL 视频刷�
         assert.equal(fallbackFileMp4Url, 'https://example.com/ftn_handler/tok/?fname=record.mp4')
         assert.ok(getVideoUrlCalls.length >= 5)
         assert.deepEqual(getFileUrlCalls, [{ fid: 'grp-mp4-file-id', isGroup: true, receiverUid: '20001' }])
+    } finally {
+        await adapter.stop().catch(() => {})
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})
+
+test('llbotNtAdapter supports incoming/outgoing native LongMsg with Elem 31 hikaria mirai and caching', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-longmsg-adapter-'))
+    const listeners = new Map<string, Set<(...args: any[]) => any>>()
+    const emit = (event: string, payload: any) => {
+        const set = listeners.get(event)
+        if (!set) return
+        for (const fn of [...set]) {
+            void fn(payload)
+        }
+    }
+
+    const recvCalls: string[] = []
+    const sendLongMsgCalls: Buffer[] = []
+    const pbSendMsgCalls: Buffer[] = []
+    const appSendCalls: any[][] = []
+    let pbSendResultCode = 0
+    let autoEchoGroup = true
+    let appSendError: Error | null = null
+    let nextSeq = 1001
+
+    const wrapRawMsg = (elems: Buffer[]) =>
+        encodeMessageField(3, [
+            encodeMessageField(
+                1,
+                elems.map((el) => encodeBytesField(2, el)),
+            ),
+        ])
+
+    const incomingMirai = buildHikariaMiraiSegment({ markdown: '# 来自 OICQ\n\n**你好**' })!
+    const incomingInnerGz = require('node:zlib').gzipSync(
+        encodeBytesField(
+            1,
+            wrapRawMsg([
+                encodeMessageField(1, [encodeStringField(1, '来自 OICQ\n你好')]),
+                encodeMiraiPbElem(incomingMirai.data.data),
+            ]),
+        ),
+    )
+
+    const ctx: LlbotNtContext = {
+        qqProtocol: {
+            selfInfo: { uin: 10000, uid: 'u_self', nick: 'Bot' },
+            sendPB: async (cmd, pb) => {
+                if (cmd === NT_CMD_RECV_LONG_MSG) {
+                    const info = decodeRawPbFields(decodeRawPbFields(pb).find((f) => f.fieldNo === 1)!.bytes!)
+                    const resId = info.find((f) => f.fieldNo === 2)!.bytes!.toString('utf8')
+                    recvCalls.push(resId)
+                    return {
+                        cmd,
+                        pb: encodeMessageField(1, [encodeStringField(3, resId), encodeBytesField(4, incomingInnerGz)]),
+                    }
+                }
+                if (cmd === NT_CMD_SEND_LONG_MSG) {
+                    const info = decodeRawPbFields(decodeRawPbFields(pb).find((f) => f.fieldNo === 2)!.bytes!)
+                    const gz = info.find((f) => f.fieldNo === 4)!.bytes!
+                    sendLongMsgCalls.push(gz)
+                    return {
+                        cmd,
+                        pb: encodeMessageField(2, [encodeStringField(3, `RES_OUT_${sendLongMsgCalls.length}`)]),
+                    }
+                }
+                if (cmd === NT_CMD_PB_SEND_MSG) {
+                    const reqBuf = Buffer.from(pb)
+                    pbSendMsgCalls.push(reqBuf)
+                    const top = decodeRawPbFields(reqBuf)
+                    const routing = decodeRawPbFields(top.find((f) => f.fieldNo === 1)!.bytes!)
+                    const isGroup = Boolean(routing.find((f) => f.fieldNo === 2))
+                    const random = Number(top.find((f) => f.fieldNo === 5)!.varint!)
+                    const seq = nextSeq++
+                    if (pbSendResultCode !== 0) {
+                        const code = pbSendResultCode
+                        pbSendResultCode = 0
+                        return {
+                            cmd,
+                            pb: Buffer.concat([encodeVarintField(1, code), encodeStringField(2, 'rejected')]),
+                        }
+                    }
+                    if (isGroup && autoEchoGroup) {
+                        const resId = `RES_OUT_${sendLongMsgCalls.length}`
+                        setImmediate(() => {
+                            emit('nt/message-sent', {
+                                message: {
+                                    msgId: String(seq),
+                                    msgTime: 1700002000,
+                                    msgSeq: seq,
+                                    msgRandom: random,
+                                    senderUid: 'u_self',
+                                    senderUin: 10000,
+                                    peerUid: '20001',
+                                    peerUin: 20001,
+                                    sendNickName: 'Bot',
+                                    chatType: NT_CHAT_TYPE.Group,
+                                    elements: [],
+                                    rawPb: wrapRawMsg([encodeLongMsgRefPbElem(resId)]).toString('hex'),
+                                },
+                            })
+                        })
+                    }
+                    return {
+                        cmd,
+                        pb: Buffer.concat([
+                            encodeVarintField(1, 0),
+                            encodeVarintField(3, 1700002000),
+                            encodeVarintField(isGroup ? 11 : 14, seq),
+                        ]),
+                    }
+                }
+                return { cmd, pb: Buffer.alloc(0) }
+            },
+        },
+        app: {
+            sendMessage: async (_c, _peer, elements) => {
+                appSendCalls.push(elements)
+                if (appSendError) {
+                    const err = appSendError
+                    appSendError = null
+                    throw err
+                }
+                return {
+                    msgId: '999',
+                    msgTime: 1700002000,
+                    msgSeq: nextSeq++,
+                    msgRandom: 777,
+                    senderUid: 'u_self',
+                    senderUin: 10000,
+                    peerUid: String(_peer.peerUid),
+                    peerUin: _peer.chatType === NT_CHAT_TYPE.Group ? Number(_peer.peerUid) : 30001,
+                    sendNickName: 'Bot',
+                    chatType: _peer.chatType,
+                    elements,
+                }
+            },
+        },
+        store: {
+            getMsgBySeq: () => undefined,
+        },
+        ntUserApi: { getUidByUin: async (uin: number) => `u_${uin}` },
+        ntFriendApi: {
+            isFriend: async () => true,
+            getFriendByUin: async () => ({ nick: 'Alice', remark: '' }),
+        },
+        ntGroupApi: {
+            getGroups: async () => [{ groupCode: '20001', groupName: 'TestGroup', msgMask: 1 }],
+            getGroup: async () => ({ groupCode: '20001', groupName: 'TestGroup', msgMask: 1 }),
+        },
+        ntMsgApi: {
+            getSingleMsg: async () => ({ msgList: [] }),
+        },
+        ntFileApi: {},
+        on: (event, listener) => {
+            if (!listeners.has(event)) listeners.set(event, new Set())
+            listeners.get(event)!.add(listener)
+            return () => listeners.get(event)?.delete(listener)
+        },
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+        dataDir: tmpDir,
+        autoTranscribeVoice: false,
+        logger: { log: () => {}, warn: () => {}, error: () => {} },
+    })
+
+    try {
+        assert.equal((adapter as any).supportsMiraiPrivateProtocol, true)
+        await adapter.start()
+
+        // 1. 接收实时 LongMsg（含 Elem 31）并验证缓存复用
+        const incomingRefRawPb = wrapRawMsg([encodeLongMsgRefPbElem('RES_IN_1')]).toString('hex')
+        const incomingNtMsg = {
+            msgId: 'in-1',
+            msgTime: 1700001000,
+            msgSeq: 101,
+            msgRandom: 111,
+            senderUid: 'u_30001',
+            senderUin: 30001,
+            peerUid: '20001',
+            peerUin: 20001,
+            sendNickName: 'Alice',
+            chatType: NT_CHAT_TYPE.Group,
+            elements: [],
+            rawPb: incomingRefRawPb,
+        }
+        emit('nt/message-created', { message: incomingNtMsg })
+        await new Promise((r) => setTimeout(r, 80))
+
+        const inMsgId = encodeGroupMessageId(20001, 30001, 101, 0)
+        const storedIn = await (adapter as any).storage!.getMessage(-20001, inMsgId)
+        assert.ok(storedIn)
+        assert.equal(storedIn!.content, '来自 OICQ\n你好')
+        assert.deepEqual(storedIn!.mirai, { hikaria: { v: 1, markdown: '# 来自 OICQ\n\n**你好**' } })
+        assert.deepEqual(recvCalls, ['RES_IN_1'])
+
+        // 同 resId 再次到达（模拟重复/历史拉取）不应重复调 SsoRecvLongMsg
+        emit('nt/message-created', { message: { ...incomingNtMsg, msgId: 'in-2', msgSeq: 102 } })
+        await new Promise((r) => setTimeout(r, 80))
+        assert.deepEqual(recvCalls, ['RES_IN_1'])
+
+        // 2. 群聊发送带 hikaria 载荷消息：预缓存确保回声 0 次 SsoRecvLongMsg
+        await adapter.sendMessage({
+            roomId: -20001,
+            content: '公告\n详情',
+            messageType: 'text',
+            hikaria: { v: 1, markdown: '## 公告\n**详情**' },
+        } as any)
+        await new Promise((r) => setTimeout(r, 80))
+        assert.equal(sendLongMsgCalls.length, 1)
+        assert.equal(pbSendMsgCalls.length, 1)
+        assert.deepEqual(recvCalls, ['RES_IN_1'])
+        const sentGroupNode = extractInnerMessageBytesFromTransmit(sendLongMsgCalls[0])!
+        assert.deepEqual(extractMiraiSegmentsFromRawPb(sentGroupNode), [
+            buildHikariaMiraiSegment({ markdown: '## 公告\n**详情**' })!,
+        ])
+        const echoedGroupMsg = await (adapter as any).storage!.getMessage(
+            -20001,
+            encodeGroupMessageId(20001, 10000, 1001, 0),
+        )
+        assert.ok(echoedGroupMsg)
+        assert.deepEqual(echoedGroupMsg!.mirai, { hikaria: { v: 1, markdown: '## 公告\n**详情**' } })
+
+        // 3. 私聊发送带 hikaria 载荷消息：本地合成入库
+        await adapter.sendMessage({
+            roomId: 30001,
+            content: '私聊文本',
+            messageType: 'text',
+            hikaria: { v: 1, markdown: '`私聊`' },
+        } as any)
+        await new Promise((r) => setTimeout(r, 80))
+        assert.equal(sendLongMsgCalls.length, 2)
+        const privateMsg = await (adapter as any).storage!.getMessage(
+            30001,
+            encodePrivateMessageId(30001, 1002, 0, true),
+        )
+        assert.ok(privateMsg)
+        assert.deepEqual(privateMsg!.mirai, { hikaria: { v: 1, markdown: '`私聊`' } })
+
+        // 4. hikaria LongMsg 返回 code=10 时回退为普通 sendMessage 并替换为 markdown 纯文本
+        pbSendResultCode = 10
+        await adapter.sendMessage({
+            roomId: 30001,
+            content: '降级前',
+            messageType: 'text',
+            hikaria: { v: 1, markdown: '**降级后**' },
+        } as any)
+        assert.equal(appSendCalls.length, 1)
+        assert.equal(appSendCalls[0][0].textElement.content, '**降级后**')
+
+        // 5. 超长纯文本（>4000 字节）自动走 LongMsg
+        const longText = '超长'.repeat(1000) // 6000 UTF-8 bytes
+        await adapter.sendMessage({
+            roomId: 30001,
+            content: longText,
+            messageType: 'text',
+        } as any)
+        assert.equal(sendLongMsgCalls.length, 4)
+
+        // 6. 普通 sendMessage 报 code=10 时自动重试走 LongMsg
+        appSendError = new Error('发送消息失败 (code=10): too long')
+        await adapter.sendMessage({
+            roomId: 30001,
+            content: '普通重试',
+            messageType: 'text',
+        } as any)
+        assert.equal(appSendCalls.length, 2)
+        assert.equal(sendLongMsgCalls.length, 5)
     } finally {
         await adapter.stop().catch(() => {})
         fs.rmSync(tmpDir, { recursive: true, force: true })

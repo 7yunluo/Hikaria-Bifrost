@@ -191,7 +191,7 @@ const decodeMsgInfoElement = (pbElem: Buffer, bizType: number): any | null => {
     return null
 }
 
-const decodeRawElemBuffers = (elemBuffers: Buffer[], isGroup: boolean): any[] => {
+export const decodeRawElemBuffers = (elemBuffers: Buffer[], isGroup: boolean): any[] => {
     let result: any[] = []
     let skipIndex = -1
 
@@ -206,6 +206,7 @@ const decodeRawElemBuffers = (elemBuffers: Buffer[], isGroup: boolean): any[] =>
         let customFaceBuf: Buffer | undefined
         let richMsgBuf: Buffer | undefined
         let lightAppBuf: Buffer | undefined
+        let srcMsgBuf: Buffer | undefined
         let commonElemBuf: Buffer | undefined
 
         for (const f of fields) {
@@ -216,6 +217,7 @@ const decodeRawElemBuffers = (elemBuffers: Buffer[], isGroup: boolean): any[] =>
             else if (f.fieldNo === 6) marketFaceBuf = f.bytes
             else if (f.fieldNo === 8) customFaceBuf = f.bytes
             else if (f.fieldNo === 12) richMsgBuf = f.bytes
+            else if (f.fieldNo === 45) srcMsgBuf = f.bytes
             else if (f.fieldNo === 51) lightAppBuf = f.bytes
             else if (f.fieldNo === 53) commonElemBuf = f.bytes
         }
@@ -440,6 +442,22 @@ const decodeRawElemBuffers = (elemBuffers: Buffer[], isGroup: boolean): any[] =>
             break
         }
 
+        if (srcMsgBuf) {
+            const decodedSrc = decodeSrcMsgField(srcMsgBuf)
+            result.push({
+                elementType: NT_ELEMENT_TYPE.Reply,
+                replyElement: {
+                    replyMsgSeq: isGroup ? decodedSrc.origSeqs[0] || 0 : decodedSrc.ntMsgSeq || 0,
+                    replyMsgTime: decodedSrc.time,
+                    senderUin: decodedSrc.senderUin,
+                    senderUid: decodedSrc.senderUid,
+                    replyMsgClientSeq: isGroup ? 0 : decodedSrc.origSeqs[0] || 0,
+                    ...(decodedSrc.srcMsg && decodedSrc.srcMsg.length > 0 ? { srcMsg: decodedSrc.srcMsg } : {}),
+                },
+            })
+            continue
+        }
+
         if (commonElemBuf) {
             let serviceType = 0
             let pbElem = Buffer.alloc(0)
@@ -449,7 +467,18 @@ const decodeRawElemBuffers = (elemBuffers: Buffer[], isGroup: boolean): any[] =>
                 else if (f.fieldNo === 2 && f.bytes) pbElem = f.bytes
                 else if (f.fieldNo === 3 && f.varint !== undefined) businessType = Number(f.varint)
             }
-            if (serviceType === 33) {
+            if (serviceType === 2) {
+                result.push({
+                    elementType: NT_ELEMENT_TYPE.Face,
+                    faceElement: {
+                        faceIndex: businessType,
+                        faceType: 5,
+                        faceText: '',
+                        pokeType: 1,
+                    },
+                })
+                break
+            } else if (serviceType === 33) {
                 let faceId = 0
                 let text = ''
                 for (const f of decodeRawPbFields(pbElem)) {
@@ -507,8 +536,17 @@ const decodeRawElemBuffers = (elemBuffers: Buffer[], isGroup: boolean): any[] =>
         }
     }
 
-    if (isGroup && result[0]?.textElement && result[2]?.replyElement) {
-        result = result.slice(2)
+    if (isGroup) {
+        if (result[0]?.textElement && result[2]?.replyElement) {
+            result = result.slice(2)
+        }
+    } else {
+        // 私聊引用段在末尾时移到首位，对齐 ntqq-protocol messageParsing.ts
+        const replyIdx = result.findIndex((e) => e.replyElement)
+        if (replyIdx > 0) {
+            const [replyItem] = result.splice(replyIdx, 1)
+            result.unshift(replyItem)
+        }
     }
 
     if (result.some((e) => e.markdownElement?.content?.trim())) {
@@ -559,7 +597,7 @@ const decodeSrcMsgField = (buf: Buffer): DecodedSrcMsgField => {
     return out
 }
 
-const extractRichTextElemsFromMessage = (rawBytes: Buffer): Buffer[] => {
+export const extractRichTextElemsFromMessage = (rawBytes: Buffer): Buffer[] => {
     const elems: Buffer[] = []
     for (const f of decodeRawPbFields(rawBytes)) {
         if (f.fieldNo === 3 && f.bytes) {

@@ -148,7 +148,7 @@ export async function ntElementsToOicqSegments(
 
     const markdownElem = elements.find((e) => e?.elementType === NT_ELEMENT_TYPE.Markdown && e.markdownElement)
     if (markdownElem) {
-        return [
+        const mdOut: MessageElem[] = [
             {
                 type: 'markdown',
                 data: {
@@ -156,6 +156,13 @@ export async function ntElementsToOicqSegments(
                 },
             } as unknown as MessageElem,
         ]
+        if (message.rawPb) {
+            const miraiSegments = extractMiraiSegmentsFromRawPb(message.rawPb)
+            for (const seg of miraiSegments) {
+                mdOut.push(seg as unknown as MessageElem)
+            }
+        }
+        return mdOut
     }
 
     for (const element of elements) {

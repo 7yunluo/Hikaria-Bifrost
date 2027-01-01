@@ -99,6 +99,17 @@ import {
     parseTextContentToNtElements,
 } from '../utils/ntSegmentConverter'
 import { extractReplySourceFromRawPb } from '../utils/ntForwardReplyPb'
+import { buildHikariaMiraiSegment } from '../utils/hikariaPrivateProtocol'
+import {
+    NT_LONGMSG_AUTO_TEXT_BYTES,
+    NtLongMsgSendError,
+    canSendElementsUseLongMsg,
+    downloadNtLongMsgInnerMessage,
+    estimateSendElementsTextBytes,
+    extractLongMsgResIdFromRawPb,
+    mergeExpandedLongMsg,
+    sendNtLongMsg,
+} from '../utils/llbotLongMsg'
 
 export interface LlbotFFmpegApi {
     version(): string
@@ -131,6 +142,7 @@ export interface LlbotNtContext {
         getMsgBySeq(peerUid: string, msgSeq: number): NtMessageLike | undefined
         getMsgByRandom?(peerUid: string, msgRandom: number): NtMessageLike | undefined
         getFileCacheById?(fileId: string): Promise<Array<{ fileName?: string }>> | Array<{ fileName?: string }>
+        getTempChatInfo?(peerUid: string): Promise<{ groupCode: number } | undefined>
     }
     ntUserApi: any
     ntFriendApi: any
@@ -386,6 +398,97 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
     let groupListCache: { groups: any[]; timestamp: number } | null = null
     // 缓存群文件元信息（是否目录、所在目录、busId），避免用 fid.startsWith('/') 误判群文件
     const gfsEntryCache = new Map<number, Map<string, { isDir: boolean; pid: string; busid: number }>>()
+    const LONGMSG_CACHE_LIMIT = 128
+    const LONGMSG_ECHO_TIMEOUT_MS = 5000
+    const HANDLED_LOCAL_SENT_TTL_MS = 60_000
+    const longMsgCache = new Map<string, Buffer>()
+    const inFlightLongMsgs = new Map<string, Promise<Buffer | null>>()
+    const handledLocalSentRandoms = new Map<string, number>()
+
+    const setLongMsgCache = (resId: string, bytes: Buffer) => {
+        if (longMsgCache.has(resId)) {
+            longMsgCache.delete(resId)
+        }
+        longMsgCache.set(resId, bytes)
+        while (longMsgCache.size > LONGMSG_CACHE_LIMIT) {
+            const oldestKey = longMsgCache.keys().next().value
+            if (oldestKey === undefined) break
+            longMsgCache.delete(oldestKey)
+        }
+    }
+
+    const getLongMsgCache = (resId: string): Buffer | undefined => {
+        const hit = longMsgCache.get(resId)
+        if (!hit) return undefined
+        // 刷新 LRU 顺序
+        longMsgCache.delete(resId)
+        longMsgCache.set(resId, hit)
+        return hit
+    }
+
+    const pruneHandledLocalSentRandoms = (now = Date.now()) => {
+        for (const [key, expiresAt] of handledLocalSentRandoms) {
+            if (expiresAt <= now) {
+                handledLocalSentRandoms.delete(key)
+            }
+        }
+    }
+
+    const markLocalSentRandomHandled = (peerUid: string, random: number) => {
+        pruneHandledLocalSentRandoms()
+        handledLocalSentRandoms.set(`${peerUid}:${random >>> 0}`, Date.now() + HANDLED_LOCAL_SENT_TTL_MS)
+    }
+
+    const consumeLocalSentRandomHandled = (peerUid: string, random: number): boolean => {
+        pruneHandledLocalSentRandoms()
+        const key = `${peerUid}:${random >>> 0}`
+        if (!handledLocalSentRandoms.has(key)) return false
+        handledLocalSentRandoms.delete(key)
+        return true
+    }
+
+    const expandIncomingNtLongMsg = async (ntMsg: NtMessageLike): Promise<NtMessageLike> => {
+        if (!ntMsg?.rawPb) return ntMsg
+        const resId = extractLongMsgResIdFromRawPb(ntMsg.rawPb)
+        if (!resId) return ntMsg
+
+        const cached = getLongMsgCache(resId)
+        if (cached) {
+            try {
+                return mergeExpandedLongMsg(ntMsg, cached)
+            } catch (err) {
+                logger.warn?.('[llbot-nt] merge cached longmsg failed:', err)
+                return ntMsg
+            }
+        }
+
+        if (typeof ctx.qqProtocol.sendPB !== 'function') return ntMsg
+        const sendPB = ctx.qqProtocol.sendPB.bind(ctx.qqProtocol)
+        let pending = inFlightLongMsgs.get(resId)
+        if (!pending) {
+            pending = downloadNtLongMsgInnerMessage(sendPB, selfUid, resId)
+                .then((bytes) => {
+                    if (bytes) setLongMsgCache(resId, bytes)
+                    return bytes
+                })
+                .catch((err) => {
+                    logger.warn?.('[llbot-nt] download longmsg failed:', err)
+                    return null
+                })
+                .finally(() => {
+                    inFlightLongMsgs.delete(resId)
+                })
+            inFlightLongMsgs.set(resId, pending)
+        }
+        const innerBytes = await pending
+        if (!innerBytes) return ntMsg
+        try {
+            return mergeExpandedLongMsg(ntMsg, innerBytes)
+        } catch (err) {
+            logger.warn?.('[llbot-nt] merge downloaded longmsg failed:', err)
+            return ntMsg
+        }
+    }
     // 强制刷新 rkey 冷却时间，避免多张过期图片同时 onImageError 时反复发包
     const FORCED_RKEY_REFRESH_COOLDOWN_MS = 15_000
     let lastForcedRkeyRefreshAt = 0
@@ -1032,7 +1135,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             if (Number(message.peerUin) === FORWARD_PLACEHOLDER_GROUP_CODE && message.chatType === NT_CHAT_TYPE.Group) {
                 return null
             }
-            return await resolveReplySourceFromStoreOrServer(replyElement, message)
+            const resolved = await resolveReplySourceFromStoreOrServer(replyElement, message)
+            return resolved ? await expandIncomingNtLongMsg(resolved) : null
         },
     })
 
@@ -1058,11 +1162,12 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
     })
 
     const convertNtMessageToIca = async (
-        ntMsg: NtMessageLike,
+        rawNtMsg: NtMessageLike,
         roomId: number,
         isHistory = false,
         forwardSiblingMsgs?: NtMessageLike[],
     ): Promise<{ message: Message; lastMessage: { content?: string } }> => {
+        const ntMsg = await expandIncomingNtLongMsg(rawNtMsg)
         const isGroup = ntMsg.chatType === NT_CHAT_TYPE.Group
         const senderId = Number(ntMsg.senderUin)
         const msgTimeMs = Number(ntMsg.msgTime || Math.floor(Date.now() / 1000)) * 1000
@@ -1430,6 +1535,9 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         })
 
         registerListener('nt/message-sent', async ({ message }: { message: NtMessageLike }) => {
+            if (consumeLocalSentRandomHandled(String(message.peerUid || ''), Number(message.msgRandom || 0))) {
+                return
+            }
             await handleIncomingMessage(message)
         })
 
@@ -1720,6 +1828,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         uin,
         storage: null as StorageProvider | null,
         supportsNotificationSync: true,
+        supportsMiraiPrivateProtocol: true,
         // 保留 OnlineStatus 可用，仅禁用 ICA 登录界面
         disabledFeatures: ['IdLogin'],
 
@@ -1815,6 +1924,9 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             messageMutationLocks.clear()
             groupMembersFetcher.clear()
             gfsEntryCache.clear()
+            longMsgCache.clear()
+            inFlightLongMsgs.clear()
+            handledLocalSentRandoms.clear()
 
             const activeStorage = storage
             storage = null
@@ -2438,6 +2550,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 b64img,
                 messageType,
                 clientMsgId,
+                hikaria,
             } = params as any
             const roomId = rawRoomId ?? room?.roomId
 
@@ -2700,7 +2813,181 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     throw new Error('消息内容为空')
                 }
 
-                const sent = await ctx.app.sendMessage(ctx, peer, sendElements, cleanupFiles)
+                const isStandaloneQlottie =
+                    typeof content === 'string' &&
+                    /^\[QLottie:\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*(\d+))?\]$/i.test(content) &&
+                    !hasMediaPayload &&
+                    !b64img &&
+                    !isVoiceFile &&
+                    !files.length &&
+                    !replyMessage?._id
+                const miraiSeg =
+                    messageType !== 'json' && !isStandaloneQlottie && hikaria ? buildHikariaMiraiSegment(hikaria) : null
+                const canUseLongMsg =
+                    typeof ctx.qqProtocol.sendPB === 'function' && canSendElementsUseLongMsg(sendElements)
+
+                const waitForGroupEcho = (peerUid: string, random: number) => {
+                    let timer: ReturnType<typeof setTimeout> | null = null
+                    let disposed = false
+                    let disposeListener: (() => void) | undefined
+                    const cleanup = () => {
+                        if (disposed) return
+                        disposed = true
+                        if (timer) {
+                            clearTimeout(timer)
+                            timer = null
+                        }
+                        try {
+                            disposeListener?.()
+                        } catch {}
+                    }
+                    const promise = new Promise<NtMessageLike | null>((resolve) => {
+                        disposeListener = ctx.on('nt/message-sent', (data: any) => {
+                            const msg = data?.message as NtMessageLike | undefined
+                            if (!msg) return
+                            if (String(msg.peerUid) !== String(peerUid)) return
+                            if (Number(msg.msgRandom) >>> 0 !== random >>> 0) return
+                            cleanup()
+                            resolve(msg)
+                        })
+                        timer = setTimeout(() => {
+                            cleanup()
+                            resolve(null)
+                        }, LONGMSG_ECHO_TIMEOUT_MS)
+                        timer.unref?.()
+                    })
+                    return { promise, cancel: cleanup }
+                }
+
+                const dispatchLongMsg = async (elements: any[], miraiData?: string): Promise<NtMessageLike> => {
+                    const sendPB = ctx.qqProtocol.sendPB!.bind(ctx.qqProtocol)
+                    let effectiveChatType = peer.chatType
+                    let effectiveGroupCode: number | undefined
+                    if (isGroup) {
+                        effectiveGroupCode = Number(-roomId)
+                    } else if (peer.chatType === NT_CHAT_TYPE.TempC2CFromGroup) {
+                        const tempInfo = await ctx.store.getTempChatInfo?.(peer.peerUid).catch(() => undefined)
+                        if (tempInfo?.groupCode) {
+                            effectiveGroupCode = tempInfo.groupCode
+                        } else {
+                            effectiveChatType = NT_CHAT_TYPE.C2C
+                        }
+                    }
+
+                    const random = crypto.randomBytes(4).readUInt32BE(0)
+                    const echoWaiter = isGroup ? waitForGroupEcho(peer.peerUid, random) : null
+                    try {
+                        const longRes = await sendNtLongMsg({
+                            sendPB,
+                            ntFileApi: ctx.ntFileApi,
+                            selfUin: uin,
+                            selfUid,
+                            selfNick: nickname,
+                            chatType: effectiveChatType,
+                            peerUid: peer.peerUid,
+                            peerUin: isGroup ? Number(-roomId) : Number(roomId),
+                            groupCode: effectiveGroupCode,
+                            sendElements: elements,
+                            miraiData,
+                            random,
+                            onResIdReady: (resId, transmitNodeBytes) => {
+                                setLongMsgCache(resId, transmitNodeBytes)
+                            },
+                        })
+
+                        if (isGroup) {
+                            const echoed = await echoWaiter!.promise
+                            if (echoed) {
+                                return echoed
+                            }
+                            markLocalSentRandomHandled(peer.peerUid, longRes.random)
+                            await handleIncomingMessage(longRes.localMessage).catch((err) => {
+                                logger.warn?.('[llbot-nt] persist fallback group longmsg failed:', err)
+                            })
+                            return longRes.localMessage
+                        }
+
+                        // 私聊无服务端回声，直接本地入库并通知客户端
+                        await handleIncomingMessage(longRes.localMessage).catch((err) => {
+                            logger.warn?.('[llbot-nt] persist private longmsg failed:', err)
+                        })
+                        return longRes.localMessage
+                    } catch (err) {
+                        echoWaiter?.cancel()
+                        throw err
+                    }
+                }
+
+                const cleanupTempFiles = async () => {
+                    for (const p of cleanupFiles) {
+                        await fs.promises.rm(p, { force: true }).catch(() => {})
+                    }
+                }
+
+                const isLengthRejectionError = (err: unknown): boolean => {
+                    if (err instanceof NtLongMsgSendError) {
+                        return err.resultCode === 10 || err.resultCode === 34
+                    }
+                    const msg = err instanceof Error ? err.message : String(err)
+                    return /\bcode=(?:10|34)\b/.test(msg)
+                }
+
+                let sent: NtMessageLike
+                if (miraiSeg && canUseLongMsg) {
+                    try {
+                        sent = await dispatchLongMsg(sendElements, miraiSeg.data.data)
+                    } catch (err) {
+                        const errText = err instanceof Error ? err.message : String(err)
+                        logger.warn?.(
+                            `[llbot-nt] longmsg with hikaria mirai failed (${errText}), retrying without mirai segment`,
+                        )
+                        const fallbackMarkdown =
+                            typeof hikaria?.markdown === 'string' && hikaria.markdown.trim().length > 0
+                                ? hikaria.markdown
+                                : null
+                        const canReplacePureText =
+                            Boolean(fallbackMarkdown) &&
+                            messageType !== 'json' &&
+                            !hasMediaPayload &&
+                            !b64img &&
+                            !isVoiceFile &&
+                            !files.length &&
+                            (!Array.isArray(at) || at.length === 0) &&
+                            !sendElements.some((el) => el?.elementType === NT_ELEMENT_TYPE.Face)
+                        const fallbackElements = canReplacePureText
+                            ? [
+                                  ...sendElements.filter((el) => el?.elementType === NT_ELEMENT_TYPE.Reply),
+                                  builders.text(fallbackMarkdown!),
+                              ]
+                            : sendElements
+                        sent = await ctx.app.sendMessage(ctx, peer, fallbackElements, cleanupFiles)
+                        markSent(extractSentMessageId(sent, isGroup))
+                        return
+                    }
+                    await cleanupTempFiles()
+                    markSent(extractSentMessageId(sent, isGroup))
+                    return
+                }
+
+                if (canUseLongMsg && estimateSendElementsTextBytes(sendElements) > NT_LONGMSG_AUTO_TEXT_BYTES) {
+                    sent = await dispatchLongMsg(sendElements)
+                    await cleanupTempFiles()
+                    markSent(extractSentMessageId(sent, isGroup))
+                    return
+                }
+
+                try {
+                    sent = await ctx.app.sendMessage(ctx, peer, sendElements, cleanupFiles)
+                } catch (err) {
+                    if (canUseLongMsg && isLengthRejectionError(err)) {
+                        logger.warn?.('[llbot-nt] sendMessage hit length limit, retrying via native longmsg')
+                        sent = await dispatchLongMsg(sendElements)
+                        await cleanupTempFiles()
+                        markSent(extractSentMessageId(sent, isGroup))
+                        return
+                    }
+                    throw err
+                }
                 markSent(extractSentMessageId(sent, isGroup))
             } catch (err) {
                 const msg = err instanceof Error ? err.message : String(err)
