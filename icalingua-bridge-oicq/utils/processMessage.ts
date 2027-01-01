@@ -14,7 +14,7 @@ import { encodeIcalinguaAt } from './icalinguaAt'
 import { isPlaceholderAtText, resolveAtDisplayText } from './mentionDisplay'
 import { decodeNTVideoMsgInfoMeta } from './ntVideoUpload'
 import { normalizeNtImageSummary as normalizeImageSummary } from './ntSegmentConverter'
-import { parseHikariaMiraiPayload } from './hikariaPrivateProtocol'
+import { HikariaMiraiChunkAssembler, parseHikariaMiraiChunk, parseHikariaMiraiPayload } from './hikariaPrivateProtocol'
 
 export { isPlaceholderAtText, resolveAtDisplayText }
 
@@ -227,6 +227,7 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
             let replyAnonymous = false
             let markdown = ''
             let button_rows: Message['button_rows'] = []
+            const hikariaChunkAssembler = new HikariaMiraiChunkAssembler()
             for (let i = 0; i < oicqMessage.length; i++) {
                 const m = oicqMessage[i] || { type: 'unknown', data: {} }
                 let appurl: string | undefined
@@ -819,10 +820,13 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                             if (!parsedMirai || typeof parsedMirai !== 'object' || Array.isArray(parsedMirai)) {
                                 break
                             }
-                            const hikariaPayload = parseHikariaMiraiPayload(parsedMirai)
+                            const hikariaChunk = parseHikariaMiraiChunk(parsedMirai)
+                            const hikariaPayload = hikariaChunk
+                                ? hikariaChunkAssembler.push(hikariaChunk)
+                                : parseHikariaMiraiPayload(parsedMirai)
                             const hasEqq = Boolean(parsedMirai.eqq && typeof parsedMirai.eqq === 'object')
                             if (!hasEqq && !hikariaPayload) {
-                                if (!message.mirai) message.mirai = null
+                                if (!hikariaChunk && !message.mirai) message.mirai = null
                                 break
                             }
                             const mergedMirai = {

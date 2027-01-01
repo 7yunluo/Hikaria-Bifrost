@@ -41,7 +41,7 @@ import Room, { RoomNotifyMode } from '@icalingua/types/Room'
 import SearchableFriend from '@icalingua/types/SearchableFriend'
 import SendMessageParams, { type SendMessageAck } from '@icalingua/types/SendMessageParams'
 import { buildClaimAck, extractMessageIdFromResult, sendMessageDedup } from '../utils/sendMessageDedup'
-import { buildHikariaMiraiSegment } from '../utils/hikariaPrivateProtocol'
+import { buildHikariaMiraiSegments } from '../utils/hikariaPrivateProtocol'
 import StorageProvider from '@icalingua/types/StorageProvider'
 import StructMessageCard from '@icalingua/types/StructMessageCard'
 import { faceIdToLottie } from '@icalingua/types/LottieFaceType'
@@ -2555,6 +2555,9 @@ const adapter = {
                     } as any,
                 })
             }
+            let hasAttachedHikariaMirai = false
+            const hikariaFallbackMarkdown =
+                typeof hikaria?.markdown === 'string' && hikaria.markdown.trim().length > 0 ? hikaria.markdown : null
             if (messageType === 'text') {
                 const idReg =
                     content.match(/\[QLottie: (\d+)\,(\d+)\]/) || content.match(/\[QLottie: (\d+)\,(\d+)\,(\d+)\]/)
@@ -2588,17 +2591,50 @@ const adapter = {
                         },
                     })
                 } else if (hikaria) {
-                    const miraiElem = buildHikariaMiraiSegment(hikaria)
-                    if (miraiElem) {
-                        chain.push(miraiElem as MessageElem)
+                    const miraiElems = buildHikariaMiraiSegments(hikaria)
+                    if (miraiElems.length > 0) {
+                        for (const miraiElem of miraiElems) {
+                            chain.push(miraiElem as MessageElem)
+                        }
+                        hasAttachedHikariaMirai = true
                     }
                 }
             }
             //发送消息链
+            const sendChain = async (targetChain: MessageElem[]): Promise<Ret<{ message_id: string }>> =>
+                roomId > 0
+                    ? await bot.sendPrivateMsg(roomId, targetChain, true)
+                    : await bot.sendGroupMsg(-roomId, targetChain, true)
             let data: Ret<{ message_id: string }>
             try {
-                if (roomId > 0) data = await bot.sendPrivateMsg(roomId, chain, true)
-                else data = await bot.sendGroupMsg(-roomId, chain, true)
+                data = await sendChain(chain)
+                if (data.error && hasAttachedHikariaMirai && (data.error.code === 10 || data.error.code === 34)) {
+                    console.warn(
+                        `[hikaria-mirai] send returned code=${data.error.code}, retrying without mirai segment`,
+                    )
+                    const fallbackChain: MessageElem[] = []
+                    const canReplacePureText =
+                        Boolean(hikariaFallbackMarkdown) &&
+                        !media?.length &&
+                        !file &&
+                        at.length === 0 &&
+                        !chain.some((e) => e.type === 'face')
+                    let replacedText = false
+                    for (const elem of chain) {
+                        if (elem.type === 'mirai') continue
+                        if (elem.type === 'text' && canReplacePureText && hikariaFallbackMarkdown) {
+                            if (!replacedText) {
+                                fallbackChain.push({ type: 'text', data: { text: hikariaFallbackMarkdown } })
+                                replacedText = true
+                            }
+                            continue
+                        }
+                        fallbackChain.push(elem)
+                    }
+                    if (fallbackChain.length > 0) {
+                        data = await sendChain(fallbackChain)
+                    }
+                }
             } catch (err) {
                 const errMsg = err instanceof Error ? err.message : String(err)
                 clients.closeLoading()
