@@ -1,19 +1,24 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import zlib from 'zlib'
 import createProcessMessage from './processMessage'
 import {
     HIKARIA_MIRAI_MAX_JSON_BYTES,
     HIKARIA_MIRAI_PROTOCOL_VERSION,
-    HIKARIA_MIRAI_SINGLE_SEGMENT_MAX_BYTES,
     OICQ_MIRAI_ELEM_FIELD,
     OICQ_MIRAI_MAGIC,
     buildHikariaMiraiSegment,
-    buildHikariaMiraiSegments,
     extractMiraiSegmentsFromRawPb,
     parseHikariaMiraiJson,
     parseHikariaMiraiPayload,
 } from './hikariaPrivateProtocol'
-import { OICQ_MIRAI_FRAGMENT_MAX_BYTES, splitRichElemsIntoFragments } from './oicqProtocolPatches'
+import {
+    buildCompressedLongMsgBody,
+    buildLongMsgRefElem,
+    extractLongMsgInnerElems,
+    extractLongMsgResid,
+    sendElemsAsLongMsg,
+} from './oicqLongMsg'
 import type Message from '@icalingua/types/Message'
 
 const encodeVarint = (value: number | bigint): Buffer => {
@@ -54,7 +59,7 @@ test('buildHikariaMiraiSegment and parseHikariaMiraiPayload round-trip hikaria a
         markdown: '# 标题\n这是 **加粗**',
     })
 
-    // Receive-side compatibility for `hikari` / `Hikari` alias
+    // Receive-side compatibility for `hikari` / `Hikari` alias and legacy `z` deflateRaw payloads
     assert.deepEqual(parseHikariaMiraiJson('{"hikari":{"v":1,"markdown":"**hi**"}}'), {
         v: 1,
         markdown: '**hi**',
@@ -62,6 +67,11 @@ test('buildHikariaMiraiSegment and parseHikariaMiraiPayload round-trip hikaria a
     assert.deepEqual(parseHikariaMiraiJson('{"Hikari":{"markdown":"`ok`"}}'), {
         v: 1,
         markdown: '`ok`',
+    })
+    const compressed = zlib.deflateRawSync(Buffer.from('# 压缩测试\n**内容**', 'utf8')).toString('base64')
+    assert.deepEqual(parseHikariaMiraiJson(JSON.stringify({ hikaria: { v: 1, z: compressed } })), {
+        v: 1,
+        markdown: '# 压缩测试\n**内容**',
     })
 
     // Rejects unknown, blank, malformed, or oversized payloads cleanly
@@ -72,7 +82,7 @@ test('buildHikariaMiraiSegment and parseHikariaMiraiPayload round-trip hikaria a
     assert.equal(buildHikariaMiraiSegment({ markdown: 'a'.repeat(HIKARIA_MIRAI_MAX_JSON_BYTES + 200) }), null)
 })
 
-test('processMessage parses mirai.hikaria without leaking JSON into content or breaking eqq', async () => {
+test('processMessage parses single and legacy chunked mirai.hikaria without leaking JSON into content', async () => {
     const processMessage = createProcessMessage({ getUin: () => 99999 } as any)
     const msg: Message = {
         _id: 'm1',
@@ -101,6 +111,40 @@ test('processMessage parses mirai.hikaria without leaking JSON into content or b
         hikaria: {
             v: 1,
             markdown: '# 公告\n请看 **重点**',
+        },
+    })
+
+    // Receive-side compatibility for legacy chunked mirai segments
+    const chunkedMd = '| A | B |\n| --- | --- |\n| 1 | **2** |'
+    const zFull = zlib.deflateRawSync(Buffer.from(chunkedMd, 'utf8')).toString('base64')
+    const mid = Math.ceil(zFull.length / 2)
+    const msgChunked: Message = {
+        _id: 'm-chunked',
+        senderId: 10001,
+        username: 'Alice',
+        content: '',
+        files: [],
+    }
+    await processMessage(
+        [
+            { type: 'text', data: { text: 'A | B' } },
+            {
+                type: 'mirai',
+                data: { data: JSON.stringify({ hikaria: { v: 1, id: 'abc', i: 0, n: 2, z: zFull.slice(0, mid) } }) },
+            } as any,
+            {
+                type: 'mirai',
+                data: { data: JSON.stringify({ hikaria: { v: 1, id: 'abc', i: 1, n: 2, z: zFull.slice(mid) } }) },
+            } as any,
+        ],
+        msgChunked,
+        { content: '' },
+        762300446,
+    )
+    assert.deepEqual(msgChunked.mirai, {
+        hikaria: {
+            v: 1,
+            markdown: chunkedMd,
         },
     })
 
@@ -141,65 +185,71 @@ test('extractMiraiSegmentsFromRawPb decodes OICQ Elem 31 with mirai magic', () =
     assert.equal(extracted[0].data.data, json)
 })
 
-test('buildHikariaMiraiSegments compresses and chunks long markdown tables and processMessage reassembles them', async () => {
-    const mediumTable = `喵～这就给您整一个轻松的小表格 🐾\n\n| 序号 | 项目 | 状态 | 预计耗时 | 备注 |\n| --- | --- | --- | --- | --- |\n| 1 | 泡一杯热牛奶 🥛 | 已完成 | 5 分钟 | 加糖更香 |\n| 2 | 整理今日待办 📝 | 进行中 | 15 分钟 | 三件小事 |\n| 3 | 给小猫梳毛 🐱 | 待开始 | 10 分钟 | 不然要掉毛啦 |\n| 4 | 晚间散步 🚶 | 待开始 | 30 分钟 | 记得穿外套 |\n| 5 | 睡前读书 📖 | 待开始 | 20 分钟 | 只读一章 |\n\n要不要保存成 \`.md\` 文件？`
-    const mediumSegs = buildHikariaMiraiSegments({ v: 1, markdown: mediumTable })
-    assert.equal(mediumSegs.length, 1)
-    assert.ok(Buffer.byteLength(mediumSegs[0].data.data, 'utf8') <= HIKARIA_MIRAI_SINGLE_SEGMENT_MAX_BYTES)
-    assert.deepEqual(parseHikariaMiraiJson(mediumSegs[0].data.data), { v: 1, markdown: mediumTable })
+test('oicqLongMsg wraps elems into gzipped MultiMsg, extracts inner elems, and sends with flag=false', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const pb = require('oicq-icalingua-plus-plus/lib/algo/pb')
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const common = require('oicq-icalingua-plus-plus/lib/common')
 
-    const largeTable =
-        mediumTable +
-        '\n\n' +
-        Array.from({ length: 12 }, (_, i) => `| Row${i} | **氨基酸 ${i}** | \`CODE-${i}\` | 说明文字第 ${i} 行 |`).join(
-            '\n',
-        )
-    const largeSegs = buildHikariaMiraiSegments({ v: 1, markdown: largeTable })
-    assert.ok(largeSegs.length >= 2)
-    for (const seg of largeSegs) {
-        assert.ok(Buffer.byteLength(seg.data.data, 'utf8') <= HIKARIA_MIRAI_SINGLE_SEGMENT_MAX_BYTES)
-    }
+    const refElem = buildLongMsgRefElem('resid-123')
+    assert.equal(extractLongMsgResid([refElem]), 'resid-123')
 
-    const processMessage = createProcessMessage({ getUin: () => 99999 } as any)
-    const msg: Message = {
-        _id: 'm-large',
-        senderId: 10001,
-        username: 'Alice',
-        content: '',
-        files: [],
-    }
-    const lastMessage = { content: '', username: 'Alice' }
-    await processMessage(
-        [{ type: 'text', data: { text: '表格纯文本回退' } }, ...(largeSegs as any[])],
-        msg,
-        lastMessage,
-        762300446,
-    )
-    assert.equal(msg.content, '表格纯文本回退')
-    assert.deepEqual(msg.mirai, {
-        hikaria: {
-            v: 1,
-            markdown: largeTable,
-        },
-    })
-})
-
-test('splitRichElemsIntoFragments keeps every fragment within budget and preserves order', () => {
-    const elems = [
-        { id: 't1', size: 220 },
-        { id: 't2', size: 240 },
-        { id: 't3', size: 230 },
-        { id: 'm1', size: 580 },
-        { id: 'm2', size: 340 },
+    const innerElems = [
+        { 1: { 1: '纯文本回退' } },
+        { 31: { 2: '{"hikaria":{"v":1,"markdown":"**加粗**"}}', 3: OICQ_MIRAI_MAGIC } },
     ]
-    const frags = splitRichElemsIntoFragments(elems, (e) => e.size, OICQ_MIRAI_FRAGMENT_MAX_BYTES)
-    assert.equal(frags.length, 4)
-    assert.deepEqual(
-        frags.map((f) => f.map((e) => e.id)),
-        [['t1', 't2'], ['t3'], ['m1'], ['m2']],
-    )
-    for (const frag of frags) {
-        const sum = frag.reduce((acc, e) => acc + e.size, 0)
-        assert.ok(sum <= OICQ_MIRAI_FRAGMENT_MAX_BYTES)
+    const compressed = await buildCompressedLongMsgBody(pb, common, {
+        selfUin: 762300446,
+        selfNick: 'Tester',
+        target: 734220204,
+        targetUid: null,
+        dm: false,
+        innerElems,
+    })
+    const unzipped = zlib.gunzipSync(compressed)
+    const extracted = extractLongMsgInnerElems(pb, unzipped)
+    assert.ok(extracted && extracted.length === 2)
+    assert.equal(String(extracted[0][1][1]), '纯文本回退')
+    assert.equal(String(extracted[1][31][2]), '{"hikaria":{"v":1,"markdown":"**加粗**"}}')
+
+    let sentRich: any = null
+    let sentFlag: boolean | undefined
+    let uploadedTarget = 0
+    let uploadedDm: boolean | undefined
+    const fakeReply = Buffer.from([1, 2, 3])
+    const fakeBuilder = {
+        type: 1,
+        target: 734220204,
+        reply: fakeReply,
+        c: { uin: 762300446, nickname: 'Tester', uin2uid_map: new Map() },
     }
+    const fakeMultiMod = {
+        uploadMultiMsgNt: async function (target: number, _buf: Buffer, dm: boolean) {
+            uploadedTarget = target
+            uploadedDm = dm
+            return 'nt-resid-xyz'
+        },
+        uploadMultiMsg: async function () {
+            throw new Error('should not fall back')
+        },
+    }
+    const res = await sendElemsAsLongMsg(
+        fakeBuilder,
+        pb,
+        common,
+        fakeMultiMod,
+        [fakeReply, ...innerElems],
+        async (rich: any, flag?: boolean) => {
+            sentRich = rich
+            sentFlag = flag
+            return { result: 0, data: { message_id: 'ok-id' } }
+        },
+    )
+    assert.deepEqual(res, { result: 0, data: { message_id: 'ok-id' } })
+    assert.equal(uploadedTarget, 734220204)
+    assert.equal(uploadedDm, false)
+    assert.equal(sentFlag, false)
+    assert.equal(sentRich[2].length, 2)
+    assert.equal(sentRich[2][0], fakeReply)
+    assert.deepEqual(sentRich[2][1], { 37: { 6: 1, 7: 'nt-resid-xyz' } })
 })

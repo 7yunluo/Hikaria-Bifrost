@@ -1,17 +1,10 @@
-import crypto from 'crypto'
 import zlib from 'zlib'
 import type { HikariaMiraiPayload } from '@icalingua/types/MessageMirai'
 import { decodeRawPbFields, pbResponseToBuffer } from './oidbPbMini'
 
 export const HIKARIA_MIRAI_PROTOCOL_VERSION = 1
 export const HIKARIA_MIRAI_MAX_MARKDOWN_CHARS = 8_000
-export const HIKARIA_MIRAI_MAX_JSON_BYTES = 12_288
-/**
- * Safe per-segment UTF-8 byte ceiling for an OICQ `mirai` (`Elem 31`) JSON payload.
- * Live QQ `MessageSvc.PbSendMsg` packets carrying `Elem 31` fail with retcode 10 around ~900 bytes total,
- * so each individual `mirai` segment stays well under 620 bytes to pair cleanly with multi-fragment `PbSendMsg`.
- */
-export const HIKARIA_MIRAI_SINGLE_SEGMENT_MAX_BYTES = 620
+export const HIKARIA_MIRAI_MAX_JSON_BYTES = 24_576
 export const HIKARIA_MIRAI_MAX_CHUNKS = 24
 export const HIKARIA_MIRAI_MAX_DECOMPRESSED_BYTES = 32_768
 export const OICQ_MIRAI_ELEM_FIELD = 31
@@ -85,7 +78,8 @@ export type HikariaMiraiChunk = {
 }
 
 /**
- * Parses a chunked Hikaria `mirai` envelope (`{ hikaria: { v, id, i, n, z | c } }`).
+ * Parses a legacy/chunked Hikaria `mirai` envelope (`{ hikaria: { v, id, i, n, z | c } }`).
+ * Kept on the receive path for backward compatibility with chunked senders.
  */
 export const parseHikariaMiraiChunk = (decodedMirai: unknown): HikariaMiraiChunk | null => {
     const ns = extractNamespaceObject(decodedMirai)
@@ -164,93 +158,23 @@ export const parseHikariaMiraiJson = (rawData: unknown): HikariaMiraiPayload | n
 }
 
 /**
- * Builds one or more OICQ `{ type: 'mirai', data: { data } }` segments carrying the Hikaria payload.
- * Uses plain JSON for small payloads, single-segment deflateRaw (`z`) when compression shrinks it below
- * `HIKARIA_MIRAI_SINGLE_SEGMENT_MAX_BYTES`, and multi-segment chunked deflateRaw (`id`/`i`/`n`/`z`) for
- * larger Markdown messages so every `Elem 31` stays safely below QQ's single-packet ceiling.
- */
-export const buildHikariaMiraiSegments = (
-    input: unknown,
-    options?: { maxSegmentBytes?: number; chunkId?: string },
-): Array<{ type: 'mirai'; data: { data: string } }> => {
-    const normalized = normalizeHikariaFields(input, false)
-    if (!normalized) return []
-    const rawJson = JSON.stringify({ hikaria: normalized })
-    if (Buffer.byteLength(rawJson, 'utf8') > HIKARIA_MIRAI_MAX_JSON_BYTES) {
-        return []
-    }
-
-    const maxSegmentBytes = Math.max(160, options?.maxSegmentBytes ?? HIKARIA_MIRAI_SINGLE_SEGMENT_MAX_BYTES)
-    const rawBytes = Buffer.byteLength(rawJson, 'utf8')
-
-    let compressedBase64 = ''
-    let zJson = ''
-    let zBytes = Number.POSITIVE_INFINITY
-    try {
-        compressedBase64 = zlib
-            .deflateRawSync(Buffer.from(normalized.markdown, 'utf8'), { level: 9 })
-            .toString('base64')
-        zJson = JSON.stringify({ hikaria: { v: normalized.v, z: compressedBase64 } })
-        zBytes = Buffer.byteLength(zJson, 'utf8')
-    } catch {
-        // Fall back to raw JSON if compression fails unexpectedly.
-    }
-
-    // Prefer plain JSON for tiny payloads or when compression doesn't shrink; switch to `z` when smaller.
-    if (rawBytes <= maxSegmentBytes && rawBytes <= zBytes) {
-        return [{ type: 'mirai', data: { data: rawJson } }]
-    }
-    if (zBytes <= maxSegmentBytes) {
-        return [{ type: 'mirai', data: { data: zJson } }]
-    }
-    if (!compressedBase64) return []
-
-    const chunkId =
-        options?.chunkId && options.chunkId.length > 0 && options.chunkId.length <= 16
-            ? options.chunkId
-            : crypto.randomBytes(3).toString('hex')
-    const envelopeOverhead = Buffer.byteLength(
-        JSON.stringify({ hikaria: { v: normalized.v, id: chunkId, i: 99, n: 99, z: '' } }),
-        'utf8',
-    )
-    const perChunkChars = maxSegmentBytes - envelopeOverhead
-    if (perChunkChars < 64) return []
-
-    const totalChunks = Math.ceil(compressedBase64.length / perChunkChars)
-    if (totalChunks < 2 || totalChunks > HIKARIA_MIRAI_MAX_CHUNKS) {
-        return []
-    }
-
-    const segments: Array<{ type: 'mirai'; data: { data: string } }> = []
-    for (let i = 0; i < totalChunks; i++) {
-        const slice = compressedBase64.slice(i * perChunkChars, (i + 1) * perChunkChars)
-        const chunkJson = JSON.stringify({
-            hikaria: {
-                v: normalized.v,
-                id: chunkId,
-                i,
-                n: totalChunks,
-                z: slice,
-            },
-        })
-        if (Buffer.byteLength(chunkJson, 'utf8') > maxSegmentBytes) {
-            return []
-        }
-        segments.push({
-            type: 'mirai',
-            data: { data: chunkJson },
-        })
-    }
-    return segments
-}
-
-/**
- * Builds a single OICQ `{ type: 'mirai', data: { data } }` segment when the payload fits in one segment.
- * Returns `null` if the payload is empty, invalid, or requires chunking / exceeds the wire byte budget.
+ * Builds a single clean OICQ `{ type: 'mirai', data: { data } }` segment carrying `{ hikaria: { v, markdown } }`.
+ * Outgoing messages with `hikaria` are transmitted natively over QQ LongMsg (`SsoSendLongMsg` + gzip),
+ * so no custom base64 compression or chunk splitting is needed on the send path.
  */
 export const buildHikariaMiraiSegment = (input: unknown): { type: 'mirai'; data: { data: string } } | null => {
-    const segs = buildHikariaMiraiSegments(input)
-    return segs.length === 1 ? segs[0] : null
+    const normalized = normalizeHikariaFields(input, false)
+    if (!normalized) return null
+    const json = JSON.stringify({ hikaria: normalized })
+    if (Buffer.byteLength(json, 'utf8') > HIKARIA_MIRAI_MAX_JSON_BYTES) {
+        return null
+    }
+    return {
+        type: 'mirai',
+        data: {
+            data: json,
+        },
+    }
 }
 
 const extractRichTextElems = (msgBuf: Buffer): Buffer[] => {

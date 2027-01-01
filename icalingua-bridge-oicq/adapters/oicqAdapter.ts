@@ -41,7 +41,7 @@ import Room, { RoomNotifyMode } from '@icalingua/types/Room'
 import SearchableFriend from '@icalingua/types/SearchableFriend'
 import SendMessageParams, { type SendMessageAck } from '@icalingua/types/SendMessageParams'
 import { buildClaimAck, extractMessageIdFromResult, sendMessageDedup } from '../utils/sendMessageDedup'
-import { buildHikariaMiraiSegments } from '../utils/hikariaPrivateProtocol'
+import { buildHikariaMiraiSegment } from '../utils/hikariaPrivateProtocol'
 import StorageProvider from '@icalingua/types/StorageProvider'
 import StructMessageCard from '@icalingua/types/StructMessageCard'
 import { faceIdToLottie } from '@icalingua/types/LottieFaceType'
@@ -2591,11 +2591,9 @@ const adapter = {
                         },
                     })
                 } else if (hikaria) {
-                    const miraiElems = buildHikariaMiraiSegments(hikaria)
-                    if (miraiElems.length > 0) {
-                        for (const miraiElem of miraiElems) {
-                            chain.push(miraiElem as MessageElem)
-                        }
+                    const miraiElem = buildHikariaMiraiSegment(hikaria)
+                    if (miraiElem) {
+                        chain.push(miraiElem as MessageElem)
                         hasAttachedHikariaMirai = true
                     }
                 }

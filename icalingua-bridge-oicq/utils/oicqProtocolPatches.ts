@@ -1,12 +1,11 @@
-import crypto from 'crypto'
-import util from 'util'
-import zlib from 'zlib'
 import { uploadImagesReliable, uploadNTImageReliable } from './imageUpload'
 import { hashNTMediaReliable } from './ntMediaHash'
 import { installOicqGrayTipPatch } from './oicqGrayTip'
+import { buildLongMsgRefElem, expandIncomingLongMsg, isMiraiRawElem, sendElemsAsLongMsg } from './oicqLongMsg'
 import { installOicqQSignPatch } from './qsignPatch'
 
 export * from './oicqGrayTip'
+export * from './oicqLongMsg'
 export * from './qsignPatch'
 
 export type FileReceiptKind = 'received' | 'refused'
@@ -348,46 +347,6 @@ export const resolveQrTransEmpSubid = (apk?: { id?: string; subid?: number } | n
     return QR_TRANS_EMP_COMPAT_SUBID
 }
 
-export const OICQ_MIRAI_FRAGMENT_MAX_BYTES = 680
-export const OICQ_LONG_FRAGMENT_MAX_BYTES = 1200
-
-const isMiraiRawElem = (elem: any): boolean =>
-    Boolean(
-        elem && typeof elem === 'object' && !Buffer.isBuffer(elem) && !(elem instanceof Uint8Array) && elem[31] != null,
-    )
-
-/**
- * Splits a `RichText.elems` array into size-bounded fragments for QQ's multi-slice `MessageSvc.PbSendMsg`
- * (`ContentHead { 1: pkg_num, 2: pkg_index, 3: div_seq }`), preserving element order and never splitting inside an elem.
- */
-export const splitRichElemsIntoFragments = (
-    elems: any[],
-    measureElemBytes: (elem: any) => number,
-    maxFragmentBytes = OICQ_MIRAI_FRAGMENT_MAX_BYTES,
-): any[][] => {
-    if (!Array.isArray(elems) || elems.length <= 1) return Array.isArray(elems) && elems.length === 1 ? [elems] : []
-    const budget = Math.max(128, maxFragmentBytes)
-    const fragments: any[][] = []
-    let current: any[] = []
-    let currentBytes = 0
-
-    for (const elem of elems) {
-        const size = Math.max(1, measureElemBytes(elem))
-        if (current.length > 0 && currentBytes + size > budget) {
-            fragments.push(current)
-            current = [elem]
-            currentBytes = size
-        } else {
-            current.push(elem)
-            currentBytes += size
-        }
-    }
-    if (current.length > 0) {
-        fragments.push(current)
-    }
-    return fragments
-}
-
 let installed = false
 
 export const installOicqProtocolPatches = (): void => {
@@ -464,99 +423,6 @@ export const installOicqProtocolPatches = (): void => {
         imageMod.uploadImages = uploadImagesReliable
     }
 
-    const gzipAsync = util.promisify(zlib.gzip)
-
-    const downloadLongMsgPayload = async (client: any, resid: Buffer | string): Promise<Buffer> => {
-        const residStr = Buffer.isBuffer(resid) ? resid.toString('utf8') : String(resid)
-        let lastErr: unknown
-        for (const msgType of [1, 3]) {
-            try {
-                const body = pb.encode({
-                    1: {
-                        1: {
-                            2: client.uin,
-                        },
-                        2: residStr,
-                        3: msgType,
-                    },
-                    15: {
-                        1: 2,
-                        2: 2,
-                        3: 9,
-                        4: 0,
-                    },
-                })
-                const payload = await client.sendUni('trpc.group.long_msg_interface.MsgService.SsoRecvLongMsg', body)
-                const rsp = pb.decode(payload)?.[1]
-                if (rsp?.[4]) {
-                    return await common.unzip(rsp[4].toBuffer())
-                }
-            } catch (err) {
-                lastErr = err
-            }
-        }
-        throw lastErr instanceof Error ? lastErr : new Error('failed to download longmsg')
-    }
-
-    const extractLongMsgInnerElems = (buf: Buffer): any[] | null => {
-        const decoded = pb.decode(buf)
-        let innerMsg = decoded?.[1]
-        if (Array.isArray(innerMsg)) innerMsg = innerMsg[0]
-        if (!innerMsg?.[3]?.[1]?.[2] && decoded?.[2]) {
-            const multiEntries = Array.isArray(decoded[2]) ? decoded[2] : [decoded[2]]
-            for (const entry of multiEntries) {
-                const candidateList = entry?.[2]?.[1]
-                const candidate = Array.isArray(candidateList) ? candidateList[0] : candidateList
-                if (candidate?.[3]?.[1]?.[2]) {
-                    innerMsg = candidate
-                    break
-                }
-            }
-        }
-        const rawInner = innerMsg?.[3]?.[1]?.[2]
-        if (!rawInner) return null
-        return Array.isArray(rawInner) ? rawInner : [rawInner]
-    }
-
-    const expandLongMsgIfNeeded = async (client: any, msg: any): Promise<any> => {
-        const rich = msg?.[3]?.[1]
-        const rawElems = rich?.[2]
-        if (!rawElems) return msg
-        const elemList = Array.isArray(rawElems) ? rawElems : [rawElems]
-        let longMsgResid: Buffer | string | null = null
-        for (const wrapper of elemList) {
-            const gflags = wrapper?.[37]
-            if (gflags && gflags[6] === 1 && gflags[7]) {
-                longMsgResid = typeof gflags[7].toBuffer === 'function' ? gflags[7].toBuffer() : String(gflags[7])
-                break
-            }
-        }
-        if (!longMsgResid) return msg
-        try {
-            const buf = await downloadLongMsgPayload(client, longMsgResid)
-            const innerElems = extractLongMsgInnerElems(buf)
-            if (!innerElems || innerElems.length === 0) return msg
-            const keptOuter = elemList.filter((wrapper: any) => {
-                const gflags = wrapper?.[37]
-                return !(gflags && gflags[6] === 1 && gflags[7])
-            })
-            const expandedRich = Object.assign(Object.create(Object.getPrototypeOf(rich) || Object.prototype), rich, {
-                2: [...keptOuter, ...innerElems],
-            })
-            const expandedBody = Object.assign(
-                Object.create(Object.getPrototypeOf(msg[3]) || Object.prototype),
-                msg[3],
-                { 1: expandedRich },
-            )
-            return Object.assign(Object.create(Object.getPrototypeOf(msg) || Object.prototype), msg, {
-                3: expandedBody,
-            })
-        } catch (err) {
-            client?.logger?.error?.('解析超长消息失败', err)
-            return msg
-        }
-    }
-
     const originalParseC2CMsg = parserMod.parseC2CMsg
     parserMod.parseC2CMsg = async function patchedParseC2CMsg(msg: any, realtime = false, nt = false) {
         const head = msg?.[1]
@@ -616,7 +482,7 @@ export const installOicqProtocolPatches = (): void => {
             }
         }
 
-        const effectiveMsg = await expandLongMsgIfNeeded(this, msg)
+        const effectiveMsg = await expandIncomingLongMsg(this, pb, common, msg)
         const parsed = await originalParseC2CMsg.call(this, effectiveMsg, realtime, nt)
         const effectiveElems = effectiveMsg?.[3]?.[1]?.[2]
         if (parsed?.message && effectiveElems) {
@@ -632,7 +498,7 @@ export const installOicqProtocolPatches = (): void => {
     const originalParseGroupMsg = parserMod.parseGroupMsg
     if (typeof originalParseGroupMsg === 'function') {
         parserMod.parseGroupMsg = async function patchedParseGroupMsg(msg: any, realtime = false, nt = false) {
-            const effectiveMsg = await expandLongMsgIfNeeded(this, msg)
+            const effectiveMsg = await expandIncomingLongMsg(this, pb, common, msg)
             const parsed = await originalParseGroupMsg.call(this, effectiveMsg, realtime, nt)
             const rawElems = effectiveMsg?.[3]?.[1]?.[2]
             if (parsed?.message && rawElems) {
@@ -671,128 +537,46 @@ export const installOicqProtocolPatches = (): void => {
     }
 
     if (Builder?.prototype) {
+        if (typeof Builder.prototype.buildElem === 'function') {
+            const originalBuildElem = Builder.prototype.buildElem
+            Builder.prototype.buildElem = async function patchedBuildElem(type: string, data: any) {
+                if (type === 'longmsg') {
+                    const resId = data?.resId ?? data?.resid
+                    if (resId) {
+                        this.elems.push(buildLongMsgRefElem(resId))
+                    }
+                    return
+                }
+                return originalBuildElem.call(this, type, data)
+            }
+        }
         if (typeof Builder.prototype.send === 'function') {
             const originalSend = Builder.prototype.send
-            const sendAsLongMsg = async (builder: any, rawElems: any[], flag: boolean) => {
-                const dm = builder.type === 0
-                const target = builder.target
-                const selfUin = builder.c.uin
-                const selfNick = String(builder.c.nickname || selfUin)
-                const replyElem = builder.reply
-                const innerElems = replyElem ? rawElems.filter((e) => e !== replyElem) : rawElems
-                if (innerElems.length === 0) return null
-
-                const seq = crypto.randomBytes(2).readUInt16BE() & 0x7fff
-                const rand = crypto.randomBytes(4).readUInt32BE()
-                const targetUid = dm ? builder.c.uin2uid_map?.get?.(target) || null : null
-                const node = {
-                    1: {
-                        1: selfUin,
-                        5: dm ? target : null,
-                        6: targetUid,
-                        7: dm ? { 6: selfNick } : null,
-                        8: dm ? null : { 1: target, 4: selfNick },
-                    },
-                    2: {
-                        1: dm ? 166 : 82,
-                        2: dm ? 11 : null,
-                        3: dm ? 11 : null,
-                        4: rand,
-                        5: seq,
-                        6: common.timestamp(),
-                        7: 1,
-                        8: 0,
-                        9: 0,
-                        15: {
-                            1: 0,
-                            2: 0,
-                            3: 0,
-                            4: '',
-                            5: '',
-                        },
-                    },
-                    3: {
-                        1: {
-                            2: innerElems,
-                        },
-                    },
-                }
-
-                const compressed = await gzipAsync(
-                    pb.encode({
-                        1: [node],
-                        2: [
-                            {
-                                1: 'MultiMsg',
-                                2: {
-                                    1: [node],
-                                },
-                            },
-                        ],
-                    }),
-                )
-
-                let resid: string | Buffer
-                try {
-                    resid = await multiMod.uploadMultiMsgNt.call(builder.c, target, compressed, dm)
-                } catch (err) {
-                    builder.c?.logger?.warn?.(
-                        `[longmsg] uploadMultiMsgNt failed, trying legacy uploadMultiMsg: ${err instanceof Error ? err.message : String(err)}`,
-                    )
-                    resid = await multiMod.uploadMultiMsg.call(builder.c, target, compressed, dm)
-                }
-                if (!resid) return null
-
-                const outerElems: any[] = []
-                if (replyElem) {
-                    outerElems.push(replyElem)
-                }
-                outerElems.push({
-                    37: {
-                        6: 1,
-                        7: resid,
-                    },
-                })
-                return await originalSend.call(builder, { 2: outerElems }, flag)
-            }
-
             Builder.prototype.send = async function patchedSend(rich: any, flag = false) {
                 const elems = rich?.[2]
                 if (this.file === null && Array.isArray(elems) && elems.length > 0 && !this._sendingLongMsg) {
                     const rawElems = [...elems]
                     const hasMirai = rawElems.some(isMiraiRawElem)
                     if (hasMirai) {
-                        let totalBytes = 0
+                        // All Hikaria/mirai private-protocol messages use native QQ LongMsg transport directly
+                        // (no byte-threshold branching or retry-after-failure conversion).
+                        this._sendingLongMsg = true
                         try {
-                            totalBytes = pb.encode({ 2: rawElems }).length
-                        } catch {
-                            totalBytes = OICQ_MIRAI_FRAGMENT_MAX_BYTES + 1
-                        }
-                        if (totalBytes > OICQ_MIRAI_FRAGMENT_MAX_BYTES) {
-                            this._sendingLongMsg = true
-                            try {
-                                const longRes = await sendAsLongMsg(this, rawElems, flag)
-                                if (longRes && longRes.result === 0) return longRes
-                                if (longRes) {
-                                    this.c?.logger?.warn?.(
-                                        `[longmsg] send returned result=${longRes.result} (${longRes.emsg || ''})`,
-                                    )
-                                    return longRes
-                                }
-                            } catch (err) {
-                                this.c?.logger?.warn?.(
-                                    `[longmsg] upload/send failed, falling back to direct send: ${err instanceof Error ? err.message : String(err)}`,
-                                )
-                            } finally {
-                                this._sendingLongMsg = false
-                            }
+                            const longRes = await sendElemsAsLongMsg(this, pb, common, multiMod, rawElems, originalSend)
+                            if (longRes) return longRes
+                        } catch (err) {
+                            const msg = err instanceof Error ? err.message : String(err)
+                            this.c?.logger?.error?.(`[longmsg] native send failed: ${msg}`)
+                            return { result: 10, emsg: msg }
+                        } finally {
+                            this._sendingLongMsg = false
                         }
                     }
                     const res = await originalSend.call(this, rich, flag)
                     if ((res?.result === 10 || res?.result === 34) && rawElems.length > 0) {
                         this._sendingLongMsg = true
                         try {
-                            const longRes = await sendAsLongMsg(this, rawElems, flag)
+                            const longRes = await sendElemsAsLongMsg(this, pb, common, multiMod, rawElems, originalSend)
                             if (longRes) return longRes
                         } catch (err) {
                             this.c?.logger?.warn?.(
