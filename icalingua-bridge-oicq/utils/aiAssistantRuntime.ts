@@ -1702,6 +1702,13 @@ export class AiAssistantRuntime {
                             this.emitRuntimeState(false)
                         }
                     },
+                    onRetry: (info) => {
+                        if (!isCurrent()) return
+                        roundText = ''
+                        this.streamingContent = ''
+                        this.statusHint = `${info.reason}，正在自动重试（第 ${info.attempt}/${info.maxAttempts} 次）…`
+                        this.emitRuntimeState(true)
+                    },
                 })
             } catch (err) {
                 if (err instanceof AiToolsUnsupportedError && toolsAllowed) {
@@ -1862,6 +1869,13 @@ export class AiAssistantRuntime {
                     this.streamingContent = wrapText
                     this.statusHint = '正在整理最终回复…'
                     this.emitRuntimeState(false)
+                },
+                onRetry: (info) => {
+                    if (!isCurrent()) return
+                    wrapText = ''
+                    this.streamingContent = ''
+                    this.statusHint = `${info.reason}，正在自动重试（第 ${info.attempt}/${info.maxAttempts} 次）…`
+                    this.emitRuntimeState(true)
                 },
             })
             finalText = wrapOut.text || wrapText.trim()
@@ -2818,6 +2832,13 @@ export class AiAssistantRuntime {
                 turns: [{ role: 'user', text: userPrompt }],
                 tools: [],
                 temperature: 0.35,
+                onRetry: (info) => {
+                    this.briefingProgressByTaskId.set(
+                        task.id,
+                        `${info.reason}，正在自动重试（第 ${info.attempt}/${info.maxAttempts} 次）…`,
+                    )
+                    this.emitRuntimeState(true)
+                },
             })
 
             const latestProfile = this.getProfile()

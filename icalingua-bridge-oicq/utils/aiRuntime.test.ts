@@ -14,9 +14,11 @@ import { AiAssistantRuntime, findDueBriefingSlot } from './aiAssistantRuntime'
 import {
     buildAgentPayload,
     resolveChatEndpoint,
+    streamAgentTurn,
     ToolCallStreamAccumulator,
     UsageStreamAccumulator,
     type LlmAgentTurnResult,
+    type LlmRetryEvent,
 } from './aiLlmClient'
 
 const makeMockStorage = (rooms: Room[], messagesByRoom: Record<number, Message[]>): StorageProvider =>
@@ -549,4 +551,140 @@ test('FROM_UNREAD summary works even after room.unreadCount is cleared to 0 and 
         nowMs: now,
     })
     assert.equal(emptyRes.messages.length, 0)
+})
+
+test('streamAgentTurn exits immediately on keep-alive [DONE], auto-retries stalls/502/empty, and fails fast on 401/abort', async () => {
+    const cfg = {
+        apiFormat: 'openai_compatible' as const,
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-test',
+        model: 'test-model',
+    }
+    const encoder = new TextEncoder()
+
+    // 1. Keep-alive SSE stream that sends [DONE] without closing must resolve immediately (not hang!)
+    const keepAliveFetch = (async () => {
+        const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+                controller.enqueue(
+                    encoder.encode('data: {"choices":[{"delta":{"content":"总结完成"}}]}\n\ndata: [DONE]\n\n'),
+                )
+                // Intentionally never calls controller.close() to simulate HTTP keep-alive proxy
+            },
+        })
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    }) as typeof fetch
+    const doneRes = await streamAgentTurn({
+        config: cfg,
+        systemPrompt: 'sys',
+        turns: [{ role: 'user', text: 'hi' }],
+        fetchFn: keepAliveFetch,
+        firstTokenTimeoutMs: 500,
+        idleChunkTimeoutMs: 500,
+    })
+    assert.equal(doneRes.text, '总结完成')
+
+    // 2. First attempt stalls mid-stream after partial token, second returns HTTP 502, third succeeds cleanly
+    let attempts = 0
+    const retries: LlmRetryEvent[] = []
+    let collected = ''
+    const flakyFetch = (async () => {
+        attempts++
+        if (attempts === 1) {
+            const stream = new ReadableStream<Uint8Array>({
+                start(controller) {
+                    controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"半截"}}]}\n\n'))
+                    // Stalls forever without [DONE] or close
+                },
+            })
+            return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+        }
+        if (attempts === 2) {
+            return new Response(JSON.stringify({ error: { message: 'Bad Gateway' } }), {
+                status: 502,
+                headers: { 'Content-Type': 'application/json' },
+            })
+        }
+        const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+                controller.enqueue(
+                    encoder.encode('data: {"choices":[{"delta":{"content":"最终成功"}}]}\n\ndata: [DONE]\n\n'),
+                )
+                controller.close()
+            },
+        })
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+    }) as typeof fetch
+
+    const recovered = await streamAgentTurn({
+        config: cfg,
+        systemPrompt: 'sys',
+        turns: [{ role: 'user', text: 'summarize' }],
+        fetchFn: flakyFetch,
+        maxAttempts: 3,
+        firstTokenTimeoutMs: 250,
+        idleChunkTimeoutMs: 90,
+        retryBaseDelayMs: 25,
+        onDelta: (d) => {
+            collected += d
+        },
+        onRetry: (info) => {
+            retries.push(info)
+            collected = ''
+        },
+    })
+    assert.equal(attempts, 3)
+    assert.equal(retries.length, 2)
+    assert.equal(retries[0].attempt, 2)
+    assert.equal(retries[1].attempt, 3)
+    assert.equal(recovered.text, '最终成功')
+    assert.equal(collected, '最终成功')
+
+    // 3. HTTP 401 fails fast on attempt 1 without retrying
+    let authAttempts = 0
+    const authFailFetch = (async () => {
+        authAttempts++
+        return new Response(JSON.stringify({ error: { message: 'invalid api key' } }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+        })
+    }) as typeof fetch
+    await assert.rejects(
+        () =>
+            streamAgentTurn({
+                config: cfg,
+                systemPrompt: 'sys',
+                turns: [{ role: 'user', text: 'hi' }],
+                fetchFn: authFailFetch,
+                maxAttempts: 3,
+                retryBaseDelayMs: 20,
+            }),
+        /HTTP 401/,
+    )
+    assert.equal(authAttempts, 1)
+
+    // 4. User abort cancels immediately with zero retries
+    const userAbort = new AbortController()
+    let abortAttempts = 0
+    const slowFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+        abortAttempts++
+        return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+        })
+    }) as typeof fetch
+    setTimeout(() => userAbort.abort(), 35)
+    await assert.rejects(
+        () =>
+            streamAgentTurn({
+                config: cfg,
+                systemPrompt: 'sys',
+                turns: [{ role: 'user', text: 'hi' }],
+                fetchFn: slowFetch,
+                signal: userAbort.signal,
+                maxAttempts: 3,
+                retryBaseDelayMs: 20,
+            }),
+        /已取消/,
+    )
+    assert.equal(abortAttempts, 1)
 })

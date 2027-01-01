@@ -60,12 +60,39 @@ export type LlmConnectionTestResult = {
     replyPreview: string
 }
 
+export type LlmRetryEvent = {
+    attempt: number
+    maxAttempts: number
+    reason: string
+    delayMs: number
+}
+
 export class AiToolsUnsupportedError extends Error {
     constructor(message: string) {
         super(message)
         this.name = 'AiToolsUnsupportedError'
     }
 }
+
+class AiRetryableError extends Error {
+    readonly shortReason: string
+    readonly retryAfterMs?: number
+
+    constructor(message: string, shortReason: string, retryAfterMs?: number) {
+        super(message)
+        this.name = 'AiRetryableError'
+        this.shortReason = shortReason
+        this.retryAfterMs = retryAfterMs
+    }
+}
+
+const DEFAULT_MAX_LLM_ATTEMPTS = 3
+const DEFAULT_CONNECT_TIMEOUT_MS = 60_000
+const DEFAULT_FIRST_TOKEN_TIMEOUT_MS = 75_000
+const DEFAULT_IDLE_CHUNK_TIMEOUT_MS = 45_000
+const DEFAULT_TOTAL_REQUEST_TIMEOUT_MS = 300_000
+const DEFAULT_RETRY_BASE_DELAY_MS = 1_200
+const RETRYABLE_HTTP_STATUSES = new Set([408, 409, 425, 429, 500, 502, 503, 504, 520, 522, 524])
 
 const ANTHROPIC_VERSION = '2023-06-01'
 const DEFAULT_ANTHROPIC_MAX_TOKENS = 4096
@@ -519,27 +546,37 @@ export class ToolCallStreamAccumulator {
     private readonly anthByIndex = new Map<number, { id: string; name: string; args: string }>()
     private readonly geminiCalls: LlmToolCall[] = []
 
-    consumeObject(format: SyncedAiApiFormat, obj: Record<string, unknown>) {
+    consumeObject(format: SyncedAiApiFormat, obj: Record<string, unknown>): boolean {
         if (format === 'openai_compatible') {
             const choices = Array.isArray(obj.choices) ? obj.choices : []
             const choice = choices[0] as Record<string, unknown> | undefined
-            if (!choice) return
+            if (!choice) return false
             const delta = (choice.delta || choice.message) as Record<string, unknown> | undefined
             const list = Array.isArray(delta?.tool_calls) ? delta!.tool_calls : []
+            let touched = false
             for (let i = 0; i < list.length; i++) {
                 const item = list[i] as Record<string, unknown>
                 if (!item || typeof item !== 'object') continue
                 const idx = typeof item.index === 'number' ? item.index : i
                 const cur = this.openAiByIndex.get(idx) || { id: '', name: '', args: '' }
-                if (typeof item.id === 'string' && item.id) cur.id = item.id
+                if (typeof item.id === 'string' && item.id) {
+                    cur.id = item.id
+                    touched = true
+                }
                 const fn = item.function as Record<string, unknown> | undefined
                 if (fn && typeof fn === 'object') {
-                    if (typeof fn.name === 'string' && fn.name) cur.name += fn.name
-                    if (typeof fn.arguments === 'string' && fn.arguments) cur.args += fn.arguments
+                    if (typeof fn.name === 'string' && fn.name) {
+                        cur.name += fn.name
+                        touched = true
+                    }
+                    if (typeof fn.arguments === 'string' && fn.arguments) {
+                        cur.args += fn.arguments
+                        touched = true
+                    }
                 }
                 this.openAiByIndex.set(idx, cur)
             }
-            return
+            return touched
         }
 
         if (format === 'anthropic') {
@@ -556,15 +593,20 @@ export class ToolCallStreamAccumulator {
                                 ? JSON.stringify(block.input)
                                 : '',
                     })
+                    return true
                 }
             } else if (type === 'content_block_delta') {
                 const idx = Number(obj.index ?? 0)
                 const delta = obj.delta as Record<string, unknown> | undefined
                 if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
                     const cur = this.anthByIndex.get(idx)
-                    if (cur) cur.args += delta.partial_json
+                    if (cur) {
+                        cur.args += delta.partial_json
+                        return true
+                    }
                 }
             } else if (Array.isArray(obj.content)) {
+                let touched = false
                 for (let i = 0; i < obj.content.length; i++) {
                     const block = obj.content[i] as Record<string, unknown>
                     if (block?.type === 'tool_use') {
@@ -573,17 +615,20 @@ export class ToolCallStreamAccumulator {
                             name: safeStr(block.name),
                             args: JSON.stringify(block.input || {}),
                         })
+                        touched = true
                     }
                 }
+                return touched
             }
-            return
+            return false
         }
 
         const candidates = Array.isArray(obj.candidates) ? obj.candidates : []
         const parts = (
             (candidates[0] as Record<string, unknown> | undefined)?.content as Record<string, unknown> | undefined
         )?.parts
-        if (!Array.isArray(parts)) return
+        if (!Array.isArray(parts)) return false
+        let touched = false
         for (const part of parts as Array<Record<string, unknown>>) {
             const fc = part?.functionCall as Record<string, unknown> | undefined
             if (!fc || typeof fc !== 'object') continue
@@ -596,7 +641,9 @@ export class ToolCallStreamAccumulator {
                 argumentsJson: JSON.stringify(fc.args && typeof fc.args === 'object' ? fc.args : {}),
                 thoughtSignature: sig || undefined,
             })
+            touched = true
         }
+        return touched
     }
 
     toToolCalls(): LlmToolCall[] {
@@ -721,7 +768,77 @@ const looksLikeToolsUnsupportedError = (body: string): boolean => {
     )
 }
 
-export const streamAgentTurn = async (params: {
+const parseRetryAfterMs = (headerVal: string | null): number | undefined => {
+    if (!headerVal) return undefined
+    const trimmed = headerVal.trim()
+    if (!trimmed) return undefined
+    const asSec = Number(trimmed)
+    if (Number.isFinite(asSec) && asSec >= 0) {
+        return Math.min(8_000, Math.max(500, Math.round(asSec * 1000)))
+    }
+    const asDate = Date.parse(trimmed)
+    if (Number.isFinite(asDate)) {
+        const diff = asDate - Date.now()
+        if (diff > 0) return Math.min(8_000, Math.max(500, diff))
+    }
+    return undefined
+}
+
+const looksLikePermanentQuotaOrContextError = (body: string): boolean => {
+    const lower = body.toLowerCase()
+    return (
+        lower.includes('insufficient_quota') ||
+        lower.includes('billing') ||
+        lower.includes('invalid_api_key') ||
+        lower.includes('context_length_exceeded') ||
+        lower.includes('maximum context length') ||
+        lower.includes('prompt is too long')
+    )
+}
+
+const looksLikeTransientNetworkError = (err: unknown): boolean => {
+    const msg = (err instanceof Error ? `${err.name} ${err.message}` : String(err || '')).toLowerCase()
+    const causeMsg =
+        err instanceof Error && err.cause
+            ? String((err.cause as { code?: unknown; message?: unknown }).code || '') +
+              ' ' +
+              String((err.cause as { message?: unknown }).message || '')
+            : ''
+    const combined = `${msg} ${causeMsg.toLowerCase()}`
+    return (
+        combined.includes('fetch failed') ||
+        combined.includes('econnreset') ||
+        combined.includes('etimedout') ||
+        combined.includes('econnrefused') ||
+        combined.includes('epipe') ||
+        combined.includes('enotfound') ||
+        combined.includes('socket') ||
+        combined.includes('terminated') ||
+        combined.includes('premature close') ||
+        combined.includes('und_err_') ||
+        combined.includes('network') ||
+        combined.includes('timeout')
+    )
+}
+
+const sleepWithSignal = (ms: number, signal?: AbortSignal): Promise<void> =>
+    new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(new Error('已取消请求'))
+            return
+        }
+        const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort)
+            resolve()
+        }, ms)
+        const onAbort = () => {
+            clearTimeout(timer)
+            reject(new Error('已取消请求'))
+        }
+        signal?.addEventListener('abort', onAbort, { once: true })
+    })
+
+export type StreamAgentTurnParams = {
     config: SyncedAiModelConfig
     systemPrompt: string
     turns: LlmChatTurn[]
@@ -731,8 +848,18 @@ export const streamAgentTurn = async (params: {
     signal?: AbortSignal
     onDelta?: (delta: string) => void | Promise<void>
     onReasoningDelta?: (delta: string) => void | Promise<void>
+    onRetry?: (info: LlmRetryEvent) => void | Promise<void>
     includeStreamUsage?: boolean
-}): Promise<LlmAgentTurnResult> => {
+    maxAttempts?: number
+    connectTimeoutMs?: number
+    firstTokenTimeoutMs?: number
+    idleChunkTimeoutMs?: number
+    totalRequestTimeoutMs?: number
+    retryBaseDelayMs?: number
+    fetchFn?: typeof fetch
+}
+
+const streamAgentTurnOnce = async (params: StreamAgentTurnParams): Promise<LlmAgentTurnResult> => {
     const clean = sanitizeAiModelConfig(params.config)
     const endpoint = resolveChatEndpoint(clean.apiFormat, clean.baseUrl, clean.model, true)
     if (!endpoint) {
@@ -751,108 +878,271 @@ export const streamAgentTurn = async (params: {
         includeStreamUsage,
     })
 
+    const connectTimeoutMs = Math.max(50, params.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS)
+    const firstTokenTimeoutMs = Math.max(50, params.firstTokenTimeoutMs ?? DEFAULT_FIRST_TOKEN_TIMEOUT_MS)
+    const idleChunkTimeoutMs = Math.max(50, params.idleChunkTimeoutMs ?? DEFAULT_IDLE_CHUNK_TIMEOUT_MS)
+    const totalRequestTimeoutMs = Math.max(
+        Math.max(connectTimeoutMs, firstTokenTimeoutMs, idleChunkTimeoutMs),
+        params.totalRequestTimeoutMs ?? DEFAULT_TOTAL_REQUEST_TIMEOUT_MS,
+    )
+    const doFetch = params.fetchFn || fetch
+
     const requestStartMs = Date.now()
     let firstContentMs = 0
 
-    const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: buildAuthHeaders(clean, true),
-        body: JSON.stringify(payload),
-        signal: params.signal,
-    })
+    const attemptCtrl = new AbortController()
+    let abortReason: { kind: 'user' | 'timeout'; shortReason: string; message: string } | null = null
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null
 
-    if (!response.ok) {
-        const errBody = await response.text().catch(() => '')
-        if (
-            includeStreamUsage &&
-            clean.apiFormat === 'openai_compatible' &&
-            response.status >= 400 &&
-            response.status <= 422 &&
-            errBody.toLowerCase().includes('stream_options')
-        ) {
-            return streamAgentTurn({ ...params, includeStreamUsage: false })
+    const abortForTimeout = (shortReason: string, message: string) => {
+        if (abortReason) return
+        abortReason = { kind: 'timeout', shortReason, message }
+        attemptCtrl.abort()
+        if (activeReader) {
+            void activeReader.cancel().catch(() => {})
         }
-        const detail = extractErrorMessage(errBody)
-        const formatted = detail ? `HTTP ${response.status}: ${detail}` : `HTTP ${response.status}`
-        if (
-            tools.length > 0 &&
-            response.status >= 400 &&
-            response.status <= 422 &&
-            looksLikeToolsUnsupportedError(errBody)
-        ) {
-            throw new AiToolsUnsupportedError(formatted)
-        }
-        throw new Error(formatted)
     }
 
-    const contentType = (response.headers.get('content-type') || '').toLowerCase()
-    const usageAcc = new UsageStreamAccumulator()
-    const toolAcc = new ToolCallStreamAccumulator()
-    let fullText = ''
-    let reasoningText = ''
-    let finishReason = ''
-    let streamError = ''
-
-    const handleParsedObject = async (obj: Record<string, unknown>) => {
-        if (obj.error) {
-            const errText = extractErrorMessage(JSON.stringify(obj))
-            if (errText) streamError = errText
+    const onOuterAbort = () => {
+        if (!abortReason) {
+            abortReason = { kind: 'user', shortReason: '已取消', message: '已取消请求' }
         }
-        const fr = extractFinishReason(clean.apiFormat, obj)
-        if (fr) finishReason = fr
-        usageAcc.consumeObject(clean.apiFormat, obj)
-        toolAcc.consumeObject(clean.apiFormat, obj)
-        const delta = extractStreamDelta(clean.apiFormat, obj)
-        if (delta) {
-            if (!firstContentMs) firstContentMs = Date.now()
-            fullText += delta
-            await params.onDelta?.(delta)
-        } else {
-            const rDelta = extractReasoningDelta(clean.apiFormat, obj)
-            if (rDelta) {
-                if (!firstContentMs) firstContentMs = Date.now()
-                if (reasoningText.length < 8000) reasoningText += rDelta
-                await params.onReasoningDelta?.(rDelta)
+        attemptCtrl.abort()
+        if (activeReader) {
+            void activeReader.cancel().catch(() => {})
+        }
+    }
+
+    if (params.signal?.aborted) {
+        onOuterAbort()
+        throw new Error('已取消请求')
+    }
+    params.signal?.addEventListener('abort', onOuterAbort, { once: true })
+
+    let connectTimer: NodeJS.Timeout | null = setTimeout(
+        () => abortForTimeout('连接超时', `连接 AI 接口超时（超过 ${Math.round(connectTimeoutMs / 1000)} 秒无响应）`),
+        connectTimeoutMs,
+    )
+    let firstTokenTimer: NodeJS.Timeout | null = null
+    let idleTimer: NodeJS.Timeout | null = null
+    const totalTimer: NodeJS.Timeout = setTimeout(
+        () =>
+            abortForTimeout(
+                '单次生成超时',
+                `单次生成总耗时超出上限（超过 ${Math.round(totalRequestTimeoutMs / 1000)} 秒）`,
+            ),
+        totalRequestTimeoutMs,
+    )
+
+    const clearAllTimers = () => {
+        if (connectTimer) {
+            clearTimeout(connectTimer)
+            connectTimer = null
+        }
+        if (firstTokenTimer) {
+            clearTimeout(firstTokenTimer)
+            firstTokenTimer = null
+        }
+        if (idleTimer) {
+            clearTimeout(idleTimer)
+            idleTimer = null
+        }
+        clearTimeout(totalTimer)
+    }
+
+    const armIdleTimer = () => {
+        if (idleTimer) clearTimeout(idleTimer)
+        idleTimer = setTimeout(
+            () =>
+                abortForTimeout(
+                    '生成卡顿超时',
+                    `流式生成长时间停滞（超过 ${Math.round(idleChunkTimeoutMs / 1000)} 秒未输出新内容）`,
+                ),
+            idleChunkTimeoutMs,
+        )
+    }
+
+    const markMeaningfulProgress = () => {
+        if (!firstContentMs) {
+            firstContentMs = Date.now()
+            if (firstTokenTimer) {
+                clearTimeout(firstTokenTimer)
+                firstTokenTimer = null
             }
         }
+        armIdleTimer()
     }
 
-    if (contentType.includes('text/event-stream') && response.body) {
-        const reader = response.body.getReader()
-        const decoder = new TextDecoder('utf-8')
-        let buffer = ''
-        try {
-            while (true) {
-                const { done, value } = await reader.read()
-                if (done) break
-                buffer += decoder.decode(value, { stream: true })
-                let nlIdx = buffer.indexOf('\n')
-                while (nlIdx >= 0) {
-                    const line = buffer.slice(0, nlIdx).trim()
-                    buffer = buffer.slice(nlIdx + 1)
-                    nlIdx = buffer.indexOf('\n')
-                    if (!line || line.startsWith(':') || line.startsWith('event:') || !line.startsWith('data:')) {
-                        continue
-                    }
-                    const data = line.slice(5).trim()
-                    if (!data || data === '[DONE]') {
-                        if (data === '[DONE]') break
-                        continue
-                    }
-                    try {
-                        const parsed = JSON.parse(data)
-                        if (parsed && typeof parsed === 'object') {
-                            await handleParsedObject(parsed as Record<string, unknown>)
-                        }
-                    } catch {
-                        // ignore partial/malformed SSE chunk
-                    }
+    try {
+        const response = await doFetch(endpoint, {
+            method: 'POST',
+            headers: buildAuthHeaders(clean, true),
+            body: JSON.stringify(payload),
+            signal: attemptCtrl.signal,
+        })
+
+        if (connectTimer) {
+            clearTimeout(connectTimer)
+            connectTimer = null
+        }
+
+        if (!response.ok) {
+            const errBody = await response.text().catch(() => '')
+            if (
+                includeStreamUsage &&
+                clean.apiFormat === 'openai_compatible' &&
+                response.status >= 400 &&
+                response.status <= 422 &&
+                errBody.toLowerCase().includes('stream_options')
+            ) {
+                clearAllTimers()
+                params.signal?.removeEventListener('abort', onOuterAbort)
+                return streamAgentTurnOnce({ ...params, includeStreamUsage: false })
+            }
+            const detail = extractErrorMessage(errBody)
+            const formatted = detail ? `HTTP ${response.status}: ${detail}` : `HTTP ${response.status}`
+            if (
+                tools.length > 0 &&
+                response.status >= 400 &&
+                response.status <= 422 &&
+                looksLikeToolsUnsupportedError(errBody)
+            ) {
+                throw new AiToolsUnsupportedError(formatted)
+            }
+            if (RETRYABLE_HTTP_STATUSES.has(response.status) && !looksLikePermanentQuotaOrContextError(errBody)) {
+                const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'))
+                const reasonLabel = response.status === 429 ? '接口触发限流' : `接口返回 HTTP ${response.status}`
+                throw new AiRetryableError(formatted, reasonLabel, retryAfterMs)
+            }
+            throw new Error(formatted)
+        }
+
+        firstTokenTimer = setTimeout(
+            () =>
+                abortForTimeout(
+                    '等待模型响应超时',
+                    `长时间未收到模型输出（超过 ${Math.round(firstTokenTimeoutMs / 1000)} 秒无内容）`,
+                ),
+            firstTokenTimeoutMs,
+        )
+
+        const contentType = (response.headers.get('content-type') || '').toLowerCase()
+        const usageAcc = new UsageStreamAccumulator()
+        const toolAcc = new ToolCallStreamAccumulator()
+        let fullText = ''
+        let reasoningText = ''
+        let finishReason = ''
+        let streamError = ''
+        let receivedDone = false
+
+        const handleParsedObject = async (obj: Record<string, unknown>) => {
+            if (obj.error) {
+                const errText = extractErrorMessage(JSON.stringify(obj))
+                if (errText) streamError = errText
+            }
+            if (clean.apiFormat === 'anthropic' && obj.type === 'message_stop') {
+                receivedDone = true
+            }
+            const fr = extractFinishReason(clean.apiFormat, obj)
+            if (fr) finishReason = fr
+            usageAcc.consumeObject(clean.apiFormat, obj)
+            const gotToolChunk = toolAcc.consumeObject(clean.apiFormat, obj)
+            if (gotToolChunk) {
+                markMeaningfulProgress()
+            }
+            const delta = extractStreamDelta(clean.apiFormat, obj)
+            if (delta) {
+                markMeaningfulProgress()
+                fullText += delta
+                await params.onDelta?.(delta)
+            } else {
+                const rDelta = extractReasoningDelta(clean.apiFormat, obj)
+                if (rDelta) {
+                    markMeaningfulProgress()
+                    if (reasoningText.length < 8000) reasoningText += rDelta
+                    await params.onReasoningDelta?.(rDelta)
                 }
             }
-            const tail = buffer.trim()
-            if (tail.startsWith('data:')) {
-                const data = tail.slice(5).trim()
-                if (data && data !== '[DONE]') {
+        }
+
+        if (contentType.includes('text/event-stream') && response.body) {
+            const reader = response.body.getReader()
+            activeReader = reader
+            const decoder = new TextDecoder('utf-8')
+            let buffer = ''
+            try {
+                while (!receivedDone && !attemptCtrl.signal.aborted) {
+                    const { done, value } = await reader.read()
+                    if (done) break
+                    if (firstContentMs > 0) {
+                        // Raw bytes still arriving after first token, keep watchdog alive if valid SSE lines arrive below
+                    }
+                    buffer += decoder.decode(value, { stream: true })
+                    let nlIdx = buffer.indexOf('\n')
+                    while (nlIdx >= 0) {
+                        const line = buffer.slice(0, nlIdx).trim()
+                        buffer = buffer.slice(nlIdx + 1)
+                        nlIdx = buffer.indexOf('\n')
+                        if (!line || line.startsWith(':') || line.startsWith('event:') || !line.startsWith('data:')) {
+                            continue
+                        }
+                        const data = line.slice(5).trim()
+                        if (!data) continue
+                        if (data === '[DONE]') {
+                            receivedDone = true
+                            break
+                        }
+                        try {
+                            const parsed = JSON.parse(data)
+                            if (parsed && typeof parsed === 'object') {
+                                await handleParsedObject(parsed as Record<string, unknown>)
+                                if (receivedDone) break
+                            }
+                        } catch {
+                            // ignore partial/malformed SSE chunk
+                        }
+                    }
+                }
+                if (receivedDone) {
+                    void reader.cancel().catch(() => {})
+                } else if (!attemptCtrl.signal.aborted) {
+                    const tail = buffer.trim()
+                    if (tail.startsWith('data:')) {
+                        const data = tail.slice(5).trim()
+                        if (data && data !== '[DONE]') {
+                            try {
+                                const parsed = JSON.parse(data)
+                                if (parsed && typeof parsed === 'object') {
+                                    await handleParsedObject(parsed as Record<string, unknown>)
+                                }
+                            } catch {
+                                // ignore
+                            }
+                        }
+                    }
+                }
+            } finally {
+                activeReader = null
+                try {
+                    reader.releaseLock()
+                } catch {
+                    // ignore already-released lock
+                }
+            }
+        } else {
+            const raw = await response.text()
+            try {
+                const parsed = JSON.parse(raw)
+                if (parsed && typeof parsed === 'object') {
+                    await handleParsedObject(parsed as Record<string, unknown>)
+                }
+            } catch {
+                // 某些反代虽然 Content-Type 不是 text/event-stream 但仍返回 SSE 文本
+                for (const rawLine of raw.split('\n')) {
+                    const line = rawLine.trim()
+                    if (!line.startsWith('data:')) continue
+                    const data = line.slice(5).trim()
+                    if (!data || data === '[DONE]') continue
                     try {
                         const parsed = JSON.parse(data)
                         if (parsed && typeof parsed === 'object') {
@@ -862,67 +1152,104 @@ export const streamAgentTurn = async (params: {
                         // ignore
                     }
                 }
-            }
-        } finally {
-            reader.releaseLock()
-        }
-    } else {
-        const raw = await response.text()
-        try {
-            const parsed = JSON.parse(raw)
-            if (parsed && typeof parsed === 'object') {
-                await handleParsedObject(parsed as Record<string, unknown>)
-            }
-        } catch {
-            // 某些反代虽然 Content-Type 不是 text/event-stream 但仍返回 SSE 文本
-            for (const rawLine of raw.split('\n')) {
-                const line = rawLine.trim()
-                if (!line.startsWith('data:')) continue
-                const data = line.slice(5).trim()
-                if (!data || data === '[DONE]') continue
-                try {
-                    const parsed = JSON.parse(data)
-                    if (parsed && typeof parsed === 'object') {
-                        await handleParsedObject(parsed as Record<string, unknown>)
-                    }
-                } catch {
-                    // ignore
+                if (!fullText && !toolAcc.toToolCalls().length) {
+                    streamError = extractErrorMessage(raw)
                 }
             }
-            if (!fullText && !toolAcc.toToolCalls().length) {
-                streamError = extractErrorMessage(raw)
+        }
+
+        if (abortReason) {
+            if (abortReason.kind === 'user') throw new Error(abortReason.message)
+            throw new AiRetryableError(abortReason.message, abortReason.shortReason)
+        }
+
+        const endMs = Date.now()
+        const durationMs = Math.max(1, endMs - requestStartMs)
+        const generationDurationMs = firstContentMs > 0 ? Math.max(0, endMs - firstContentMs) : durationMs
+        const calls = toolAcc.toToolCalls()
+        const text = fullText.trim()
+        const reasoning = reasoningText.trim()
+
+        if (!text && calls.length === 0) {
+            if (streamError) {
+                if (looksLikePermanentQuotaOrContextError(streamError)) {
+                    throw new Error(`模型返回异常：${streamError}`)
+                }
+                throw new AiRetryableError(`模型返回异常：${streamError}`, '流式返回异常')
             }
+            if (reasoning && (finishReason.toLowerCase() === 'length' || finishReason === 'MAX_TOKENS')) {
+                throw new Error('模型思考耗尽了输出长度上限，未能输出正文（请重试或切换常规对话模型）')
+            }
+            if (reasoning) {
+                throw new AiRetryableError(
+                    '模型仅输出了思考过程，未返回最终正文内容（可重试或切换常规对话模型）',
+                    '模型未输出正文',
+                )
+            }
+            throw new AiRetryableError('模型未返回有效文本内容', '模型返回空内容')
+        }
+
+        return {
+            text,
+            reasoningText: reasoning,
+            toolCalls: calls,
+            finishReason,
+            inputTokens: usageAcc.inputTokens,
+            outputTokens: usageAcc.outputTokens,
+            durationMs,
+            generationDurationMs,
+        }
+    } catch (err) {
+        if (abortReason) {
+            if (abortReason.kind === 'user') throw new Error(abortReason.message)
+            throw new AiRetryableError(abortReason.message, abortReason.shortReason)
+        }
+        if (err instanceof AiRetryableError || err instanceof AiToolsUnsupportedError) {
+            throw err
+        }
+        if (!params.signal?.aborted && looksLikeTransientNetworkError(err)) {
+            const msg = err instanceof Error ? err.message : String(err)
+            throw new AiRetryableError(`网络请求中断：${msg}`, '网络波动中断')
+        }
+        throw err
+    } finally {
+        clearAllTimers()
+        params.signal?.removeEventListener('abort', onOuterAbort)
+    }
+}
+
+export const streamAgentTurn = async (params: StreamAgentTurnParams): Promise<LlmAgentTurnResult> => {
+    const maxAttempts = Math.min(5, Math.max(1, Math.round(params.maxAttempts ?? DEFAULT_MAX_LLM_ATTEMPTS)))
+    const baseDelayMs = Math.max(20, params.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS)
+
+    let lastError: unknown = null
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (params.signal?.aborted) {
+            throw new Error('已取消请求')
+        }
+        try {
+            return await streamAgentTurnOnce(params)
+        } catch (err) {
+            lastError = err
+            if (params.signal?.aborted) throw err
+            if (attempt >= maxAttempts || !(err instanceof AiRetryableError)) {
+                throw err
+            }
+            const jitter = 0.85 + Math.random() * 0.3
+            const delayMs =
+                err.retryAfterMs !== undefined
+                    ? err.retryAfterMs
+                    : Math.round(baseDelayMs * Math.pow(2.2, attempt - 1) * jitter)
+            await params.onRetry?.({
+                attempt: attempt + 1,
+                maxAttempts,
+                reason: err.shortReason,
+                delayMs,
+            })
+            await sleepWithSignal(delayMs, params.signal)
         }
     }
-
-    const endMs = Date.now()
-    const durationMs = Math.max(1, endMs - requestStartMs)
-    const generationDurationMs = firstContentMs > 0 ? Math.max(0, endMs - firstContentMs) : durationMs
-    const calls = toolAcc.toToolCalls()
-    const text = fullText.trim()
-    const reasoning = reasoningText.trim()
-
-    if (!text && calls.length === 0) {
-        if (streamError) throw new Error(`模型返回异常：${streamError}`)
-        if (reasoning && (finishReason.toLowerCase() === 'length' || finishReason === 'MAX_TOKENS')) {
-            throw new Error('模型思考耗尽了输出长度上限，未能输出正文（请重试或切换常规对话模型）')
-        }
-        if (reasoning) {
-            throw new Error('模型仅输出了思考过程，未返回最终正文内容（可重试或切换常规对话模型）')
-        }
-        throw new Error('模型未返回有效文本内容')
-    }
-
-    return {
-        text,
-        reasoningText: reasoning,
-        toolCalls: calls,
-        finishReason,
-        inputTokens: usageAcc.inputTokens,
-        outputTokens: usageAcc.outputTokens,
-        durationMs,
-        generationDurationMs,
-    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError || 'AI 请求失败'))
 }
 
 export const testAiConnection = async (rawConfig: SyncedAiModelConfig): Promise<LlmConnectionTestResult> => {

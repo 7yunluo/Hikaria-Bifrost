@@ -556,6 +556,12 @@ export const runServerRoomSummary = async (params: {
                 turns: [{ role: 'user', text: chunkPrompt, images: chunkImages }],
                 temperature: 0.25,
                 signal,
+                onRetry: (info) => {
+                    params.onStatus?.(
+                        `第 ${chunk.chunkIndex}/${chunk.totalChunks} 段${info.reason}，正在自动重试（第 ${info.attempt}/${info.maxAttempts} 次）…`,
+                        totalImages,
+                    )
+                },
             })
             partials.push(`### 第 ${chunk.chunkIndex}/${chunk.totalChunks} 段（${chunk.timeSpanLabel}）\n${res.text}`)
         }
@@ -579,6 +585,12 @@ export const runServerRoomSummary = async (params: {
         turns: [{ role: 'user', text: finalUserPrompt, images: singlePassImages }],
         temperature: 0.3,
         signal,
+        onRetry: (info) => {
+            streamed = ''
+            lastEmit = 0
+            params.onDelta?.('')
+            params.onStatus?.(`${info.reason}，正在自动重试（第 ${info.attempt}/${info.maxAttempts} 次）…`, totalImages)
+        },
         onDelta: (delta) => {
             streamed += delta
             const now = Date.now()
@@ -700,6 +712,12 @@ export const runServerFuzzySearch = async (params: {
             turns: [{ role: 'user', text: planUser }],
             temperature: 0.15,
             signal,
+            onRetry: (info) => {
+                params.onStage?.(
+                    'PLANNING',
+                    `${info.reason}，正在自动重试（第 ${info.attempt}/${info.maxAttempts} 次）…`,
+                )
+            },
         })
         const obj = extractJsonObjectFromText(planRes.text)
         if (obj) {
@@ -811,6 +829,9 @@ export const runServerFuzzySearch = async (params: {
         turns: [{ role: 'user', text: rerankUser }],
         temperature: 0.2,
         signal,
+        onRetry: (info) => {
+            params.onStage?.('RERANKING', `${info.reason}，正在自动重试（第 ${info.attempt}/${info.maxAttempts} 次）…`)
+        },
     })
 
     const parsed = extractJsonObjectFromText(rerankRes.text)
