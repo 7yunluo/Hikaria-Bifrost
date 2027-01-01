@@ -734,6 +734,65 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         }
     }
 
+    const refreshStoredFileUrl = async (
+        storedFile: Message['file'] | undefined,
+        isGroup: boolean,
+        groupId: number,
+        peerUid: string,
+    ): Promise<string> => {
+        if (!storedFile) return ''
+        const mime = typeof storedFile.type === 'string' ? storedFile.type.toLowerCase() : ''
+        const fid = typeof storedFile.fid === 'string' ? storedFile.fid.trim() : ''
+        const storedUrl = typeof storedFile.url === 'string' ? storedFile.url.trim() : ''
+        const hasRealFid = Boolean(fid) && !fid.startsWith('protobuf://')
+
+        if (mime.startsWith('video/')) {
+            let candidateUuid = hasRealFid ? fid : ''
+            if (!candidateUuid && storedUrl) {
+                try {
+                    candidateUuid = new URL(storedUrl).searchParams.get('fileid') || ''
+                } catch {}
+            }
+            if (candidateUuid) {
+                const videoUrl = await resolveNtVideoUrl(candidateUuid, isGroup, true)
+                if (videoUrl) return videoUrl
+            }
+            if (hasRealFid) {
+                const fileUrl = isGroup
+                    ? await resolveGroupFileUrl(groupId, fid, storedFile.name)
+                    : await resolvePrivateFileUrl(extractPrivateFileId(fid), peerUid, storedFile.name)
+                if (fileUrl) return fileUrl
+            }
+            return ''
+        }
+
+        if (mime.startsWith('audio/') && hasRealFid && typeof ctx.ntFileApi?.getPttUrl === 'function') {
+            const pttUrl = extractValidHttpUrl(await ctx.ntFileApi.getPttUrl(fid, isGroup).catch(() => ''))
+            if (pttUrl) return pttUrl
+            return ''
+        }
+
+        // 优先按 fid 刷新文件链接（含以文件形式发送的图片 image/png 等），避免被普通图片 rkey 分支截胡
+        if (hasRealFid) {
+            const fileUrl = isGroup
+                ? await resolveGroupFileUrl(groupId, fid, storedFile.name)
+                : await resolvePrivateFileUrl(extractPrivateFileId(fid), peerUid, storedFile.name)
+            if (fileUrl) return fileUrl
+        }
+
+        if (mime.startsWith('image/') && storedUrl && !hasRealFid && !storedUrl.includes('/ftn_handler/')) {
+            const refreshedPic = await replaceNtImageRkey(storedUrl, true)
+            if (
+                refreshedPic &&
+                (refreshedPic !== storedUrl || !refreshedPic.includes('/download') || /[?&]rkey=/i.test(refreshedPic))
+            ) {
+                return refreshedPic
+            }
+        }
+
+        return ''
+    }
+
     const processMessageRkey = async (message: Message | null | undefined): Promise<void> => {
         if (!message) return
         if (message.file?.url) {
@@ -1216,6 +1275,15 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                     seg.data.id = isGroup
                         ? encodeGroupMessageId(Number(ntMsg.peerUin), replySenderId, replySeq, 0)
                         : encodePrivateMessageId(Number(ntMsg.peerUin), replySeq, 0, replySenderId === uin)
+                }
+            } else if (seg?.type === 'file' && !isGroup && roomId > 0 && seg.data) {
+                // 私聊文件 fid 需携带 peerUin 前缀，供后续 getPrivateFileUrl 回退 peerUid 刷新
+                const rawFid = String(seg.data.fid || seg.data.file_id || seg.data.fileid || '').trim()
+                if (rawFid && !rawFid.includes('|')) {
+                    const prefixed = `${roomId}|${rawFid}`
+                    seg.data.fid = prefixed
+                    seg.data.file_id = prefixed
+                    seg.data.fileid = prefixed
                 }
             }
         }
@@ -3051,15 +3119,91 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             if (!storage) return
             const decoded = decodeMessageId(messageId)
             if (!decoded) return
+            const isGroup = roomId < 0
+            const groupId = isGroup ? -roomId : 0
             const peer = await getPeerForRoom(roomId)
-            const { msgList } = await ctx.ntMsgApi.getSingleMsg(peer, decoded.messageSeq)
-            const ntMsg = msgList?.[0]
-            if (!ntMsg) return
-            const { message: refreshed } = await convertNtMessageToIca(ntMsg, roomId, true)
-            refreshed._id = messageId
-            refreshed.emoji_reactions = message.emoji_reactions
-            await storage.replaceMessage(roomId, messageId, refreshed)
-            clients.renewMessage(roomId, messageId, refreshed)
+            const existing = (await adapterImpl.getMessageFromStorage(roomId, messageId)) || message
+            let ntMsg: NtMessageLike | undefined
+            try {
+                const { msgList } = await ctx.ntMsgApi.getSingleMsg(peer, decoded.messageSeq)
+                ntMsg = msgList?.[0]
+            } catch {
+                ntMsg = undefined
+            }
+            if (ntMsg) {
+                // 传入 isHistory=false，确保文件消息会触发实时取下载链接而不是把 url 刷成空串
+                const { message: refreshed } = await convertNtMessageToIca(ntMsg, roomId, false)
+                refreshed._id = messageId
+                refreshed.emoji_reactions = message?.emoji_reactions ?? existing?.emoji_reactions
+                let hasUnresolvedFile = false
+                if (Array.isArray(refreshed.files) && refreshed.files.length > 0) {
+                    const oldFiles = Array.isArray(existing?.files) ? existing.files : []
+                    for (let i = 0; i < refreshed.files.length; i++) {
+                        const f = refreshed.files[i]
+                        if (!f) continue
+                        if (!f.url && f.fid) {
+                            const recovered = await refreshStoredFileUrl(f, isGroup, groupId, peer.peerUid)
+                            if (recovered) {
+                                f.url = recovered
+                            }
+                        }
+                        if (!f.url) {
+                            const matchedOld =
+                                (f.fid &&
+                                    oldFiles.find(
+                                        (old) =>
+                                            old &&
+                                            old.url &&
+                                            old.fid &&
+                                            (old.fid === f.fid ||
+                                                extractPrivateFileId(old.fid) === extractPrivateFileId(f.fid)),
+                                    )) ||
+                                (oldFiles[i]?.url ? oldFiles[i] : undefined)
+                            if (matchedOld?.url) {
+                                f.url = matchedOld.url
+                            }
+                            if (f.fid) {
+                                hasUnresolvedFile = true
+                            }
+                        }
+                    }
+                    refreshed.file = refreshed.files[refreshed.files.length - 1]
+                }
+                await storage.replaceMessage(roomId, messageId, refreshed)
+                clients.renewMessage(roomId, messageId, refreshed)
+                if (hasUnresolvedFile) {
+                    clients.messageError('部分文件链接刷新失败，文件可能已过期')
+                }
+                return
+            }
+            // getSingleMsg 超窗或失败时，回退用存储中保留的 fid / URL 刷新文件链接
+            if (existing && (existing.files?.length || existing.file)) {
+                const refreshed: Message = {
+                    ...existing,
+                    _id: messageId,
+                    files: Array.isArray(existing.files) ? existing.files.map((f) => ({ ...f })) : [],
+                }
+                if (refreshed.files.length === 0 && existing.file) {
+                    refreshed.files.push({ ...existing.file })
+                }
+                let updated = false
+                for (const f of refreshed.files) {
+                    const nextUrl = await refreshStoredFileUrl(f, isGroup, groupId, peer.peerUid)
+                    if (nextUrl) {
+                        f.url = nextUrl
+                        updated = true
+                    }
+                }
+                if (updated) {
+                    refreshed.file = refreshed.files[refreshed.files.length - 1]
+                    await storage.replaceMessage(roomId, messageId, refreshed)
+                    clients.renewMessage(roomId, messageId, refreshed)
+                    return
+                }
+                clients.messageError('重新获取消息内容失败：消息或文件已过期')
+                return
+            }
+            clients.messageError('重新获取消息内容失败：该消息不存在')
         },
 
         async getMsgNewURL(id: string, resolve: (url: string) => void) {
@@ -3116,45 +3260,13 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 const storedMsg = await adapterImpl.getMessageFromStorage(roomId, id)
                 const storedFile = storedMsg?.file || storedMsg?.files?.[0]
                 if (storedFile) {
-                    const mime = typeof storedFile.type === 'string' ? storedFile.type.toLowerCase() : ''
-                    const fid = typeof storedFile.fid === 'string' ? storedFile.fid.trim() : ''
-                    const storedUrl = typeof storedFile.url === 'string' ? storedFile.url.trim() : ''
-                    if (mime.startsWith('video/')) {
-                        let candidateUuid = fid && !fid.startsWith('protobuf://') ? fid : ''
-                        if (!candidateUuid && storedUrl) {
-                            try {
-                                candidateUuid = new URL(storedUrl).searchParams.get('fileid') || ''
-                            } catch {}
-                        }
-                        if (candidateUuid) {
-                            const videoUrl = await resolveNtVideoUrl(candidateUuid, isGroup, true)
-                            if (videoUrl) return safeCall(resolve, videoUrl)
-                        }
-                        if (fid && !fid.startsWith('protobuf://')) {
-                            const fileUrl = isGroup
-                                ? await resolveGroupFileUrl(decoded.groupId, fid, storedFile.name)
-                                : await resolvePrivateFileUrl(extractPrivateFileId(fid), peer.peerUid, storedFile.name)
-                            if (fileUrl) return safeCall(resolve, fileUrl)
-                        }
-                    } else if (mime.startsWith('audio/') && fid && typeof ctx.ntFileApi?.getPttUrl === 'function') {
-                        const pttUrl = extractValidHttpUrl(await ctx.ntFileApi.getPttUrl(fid, isGroup).catch(() => ''))
-                        if (pttUrl) return safeCall(resolve, pttUrl)
-                    } else if (mime.startsWith('image/') && storedUrl) {
-                        const refreshedPic = await replaceNtImageRkey(storedUrl, true)
-                        if (
-                            refreshedPic &&
-                            (refreshedPic !== storedUrl ||
-                                !refreshedPic.includes('/download') ||
-                                /[?&]rkey=/i.test(refreshedPic))
-                        ) {
-                            return safeCall(resolve, refreshedPic)
-                        }
-                    } else if (fid) {
-                        const fileUrl = isGroup
-                            ? await resolveGroupFileUrl(decoded.groupId, fid, storedFile.name)
-                            : await resolvePrivateFileUrl(extractPrivateFileId(fid), peer.peerUid, storedFile.name)
-                        if (fileUrl) return safeCall(resolve, fileUrl)
-                    }
+                    const refreshedUrl = await refreshStoredFileUrl(
+                        storedFile,
+                        isGroup,
+                        isGroup ? decoded.groupId : 0,
+                        peer.peerUid,
+                    )
+                    if (refreshedUrl) return safeCall(resolve, refreshedUrl)
                 }
                 safeCall(resolve, '')
             } catch {
@@ -3795,7 +3907,16 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 const hasUserPrefix = parts.length >= 2 && /^\d+$/.test(parts[0])
                 const peerUin = hasUserPrefix ? Number(parts[0]) : 0
                 const realFileId = hasUserPrefix ? parts[1] : parts[0]
-                const peerUid = peerUin > 0 ? (await ctx.ntUserApi.getUidByUin(peerUin)) || '' : ''
+                let peerUid = peerUin > 0 ? (await ctx.ntUserApi.getUidByUin(peerUin)) || '' : ''
+                // 兼容历史数据库中未带 peerUin 前缀的裸 fileUuid
+                if (!peerUid && realFileId && typeof ctx.store?.getFileCacheById === 'function') {
+                    try {
+                        const cached = await ctx.store.getFileCacheById(realFileId)
+                        peerUid = cached?.[0]?.peerUid || ''
+                    } catch {
+                        // 缓存查询失败不影响继续尝试 selfUid
+                    }
+                }
                 safeCall(cb, await resolvePrivateFileUrl(realFileId, peerUid))
             } catch {
                 safeCall(cb, '')

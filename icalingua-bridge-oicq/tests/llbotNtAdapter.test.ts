@@ -5432,3 +5432,252 @@ test('getForwardMsg preserves forwardAvatar as head_img and skips lookups for pl
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
+
+test('llbotNtAdapter refreshes private image-as-file URLs across incoming, renewMessage, getMsgNewURL, and getPrivateFileUrl', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-priv-img-file-'))
+    const listeners = new Map<string, Array<(...args: any[]) => any>>()
+    const events: Array<{ name: string; args: any[] }> = []
+    let singleMsgMode: 'ok' | 'empty' | 'throw' = 'ok'
+    let fileUrlSeq = 0
+    let failAllFileUrls = false
+    let port = 0
+
+    const getFreePort = () =>
+        new Promise<number>((resolve, reject) => {
+            const s = net.createServer()
+            s.once('error', reject)
+            s.listen(0, '127.0.0.1', () => {
+                const addr = s.address() as net.AddressInfo
+                s.close(() => resolve(addr.port))
+            })
+        })
+
+    const peerUin = 30001
+    const peerUid = 'u_30001'
+    const selfUin = 10001
+    const selfUid = 'u_self'
+    const fileUuid = 'pf-img-uuid-1'
+    const bareUuid = 'pf-bare-uuid-2'
+    const msgSeq = 701
+    const msgId = encodePrivateMessageId(peerUin, msgSeq, 0, true)
+
+    const sampleFileMsg = {
+        msgId: '9001',
+        msgSeq,
+        msgRandom: 123,
+        msgTime: 1700007001,
+        senderUid: selfUid,
+        senderUin: selfUin,
+        peerUid,
+        peerUin,
+        sendNickName: 'Bot',
+        peerName: 'Alice',
+        chatType: NT_CHAT_TYPE.C2C,
+        elements: [
+            {
+                elementType: NT_ELEMENT_TYPE.File,
+                fileElement: {
+                    fileUuid,
+                    fileName: 'photo.png',
+                    fileSize: 2048,
+                },
+            },
+        ],
+    }
+
+    const ctx: LlbotNtContext = {
+        qqProtocol: { selfInfo: { uin: selfUin, uid: selfUid, nick: 'Bot' } },
+        app: {
+            async sendMessage() {
+                throw new Error('unexpected sendMessage')
+            },
+        },
+        store: {
+            getMsgBySeq: () => undefined,
+            async getFileCacheById(id: string) {
+                if (id === bareUuid) return [{ fileUuid: bareUuid, fileName: 'bare.png', peerUid }]
+                return []
+            },
+        },
+        ntUserApi: {
+            async getUidByUin(targetUin: number) {
+                return `u_${targetUin}`
+            },
+        },
+        ntFriendApi: {
+            async getFriends() {
+                return { friends: [{ uin: peerUin, uid: peerUid, nick: 'Alice' }], categories: [] }
+            },
+            async isFriend() {
+                return true
+            },
+        },
+        ntGroupApi: {
+            async getGroups() {
+                return []
+            },
+        },
+        ntMsgApi: {
+            async getSingleMsg() {
+                if (singleMsgMode === 'throw') throw new Error('window exceeded')
+                if (singleMsgMode === 'empty') return { msgList: [] }
+                return { msgList: [sampleFileMsg] }
+            },
+        },
+        ntFileApi: {
+            async getFileUrl(fid: string, isGroup: boolean, receiverUid: string) {
+                assert.equal(isGroup, false)
+                if (failAllFileUrls) {
+                    return { retCode: -1, url: '' }
+                }
+                // 模拟自己发出的私聊文件：传 selfUid 失败，回退传 peerUid 才能取回有效链接
+                if (receiverUid === selfUid) {
+                    return { retCode: 0, url: 'https:///ftn_handler//' }
+                }
+                fileUrlSeq += 1
+                return {
+                    retCode: 0,
+                    url: `https://example.com/ftn_handler/tok${fileUrlSeq}_${fid}_${receiverUid}/?fname=${fid === fileUuid ? 'photo.png' : ''}`,
+                }
+            },
+            async getRKey() {
+                return { privateRKey: '', groupRKey: '', expiredTime: 0 }
+            },
+        },
+        on(event: string, listener: (...args: any[]) => any) {
+            const list = listeners.get(event) || []
+            list.push(listener)
+            listeners.set(event, list)
+            return () => {
+                const cur = listeners.get(event) || []
+                listeners.set(
+                    event,
+                    cur.filter((fn) => fn !== listener),
+                )
+            }
+        },
+    }
+
+    const emit = async (event: string, payload: any) => {
+        for (const fn of listeners.get(event) || []) {
+            await fn(payload)
+        }
+    }
+
+    const waitForEvent = (predicate: (e: { name: string; args: any[] }) => boolean, label: string) =>
+        new Promise<{ name: string; args: any[] }>((resolve, reject) => {
+            const existing = events.find(predicate)
+            if (existing) return resolve(existing)
+            const started = Date.now()
+            const timer = setInterval(() => {
+                const hit = events.find(predicate)
+                if (hit) {
+                    clearInterval(timer)
+                    resolve(hit)
+                } else if (Date.now() - started > 4000) {
+                    clearInterval(timer)
+                    reject(new Error(`timeout waiting for ${label}`))
+                }
+            }, 20)
+        })
+
+    let serverHandle: Awaited<ReturnType<typeof startBridgeServer>> | null = null
+    let ws: WebSocket | null = null
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        loginForm: { ...emptyLoginForm, storageType: 'sqlite' },
+        dataDir: tmpDir,
+    })
+
+    try {
+        port = await getFreePort()
+        const privKey = ed.utils.randomPrivateKey()
+        const pubKeyHex = Buffer.from(await ed.getPublicKey(privKey)).toString('hex')
+        configureBridge({
+            pubKey: pubKeyHex,
+            host: '127.0.0.1',
+            port,
+            autoSyncNotificationSettings: false,
+        })
+        await adapter.start()
+        serverHandle = await startBridgeServer(adapter as any, { managedLogin: true })
+
+        await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('timeout waiting for auth')), 5000)
+            ws = new WebSocket(`ws://127.0.0.1:${port}/socket.io/?EIO=4&transport=websocket`)
+            ws.on('error', reject)
+            ws.on('message', async (raw) => {
+                const msg = raw.toString()
+                if (msg.startsWith('0')) {
+                    ws!.send('40')
+                } else if (msg.startsWith('42["requireAuth"')) {
+                    const [, salt] = JSON.parse(msg.slice(2))
+                    const sig = Buffer.from(await ed.sign(salt, privKey)).toString('hex')
+                    ws!.send(`42${JSON.stringify(['auth', sig, 'main', true])}`)
+                } else if (msg.startsWith('42[')) {
+                    const [name, ...args] = JSON.parse(msg.slice(2))
+                    events.push({ name, args })
+                    if (name === 'setAllRooms') {
+                        clearTimeout(timer)
+                        resolve()
+                    }
+                }
+            })
+        })
+
+        // 1. 接收自己发出的私聊图片文件：fid 带 roomId| 前缀，且回退 peerUid 拿到有效 URL
+        await emit('nt/message-sent', { message: sampleFileMsg })
+        const stored1 = await (adapter as any).storage!.getMessage(peerUin, msgId)
+        assert.ok(stored1)
+        assert.equal(stored1.file?.type, 'image/png')
+        assert.equal(stored1.file?.fid, `${peerUin}|${fileUuid}`)
+        const url1 = `https://example.com/ftn_handler/tok1_${fileUuid}_${peerUid}/?fname=photo.png`
+        assert.equal(stored1.file?.url, url1)
+
+        // 2. renewMessage（getSingleMsg 成功）应传入 isHistory=false 并刷新出新 URL，不再清空
+        events.length = 0
+        await adapter.renewMessage(peerUin, msgId, stored1)
+        const stored2 = await (adapter as any).storage!.getMessage(peerUin, msgId)
+        const url2 = `https://example.com/ftn_handler/tok2_${fileUuid}_${peerUid}/?fname=photo.png`
+        assert.equal(stored2.file?.url, url2)
+        const renewEv2 = await waitForEvent(
+            (e) => e.name === 'renewMessage' && e.args[0]?.messageId === msgId,
+            'renewMessage',
+        )
+        assert.equal(renewEv2.args[0].message.file?.url, url2)
+
+        // 3. renewMessage（getSingleMsg 抛错/超窗）应回退存储用 fid 刷新 image/png 文件
+        events.length = 0
+        singleMsgMode = 'throw'
+        await adapter.renewMessage(peerUin, msgId, stored2)
+        const stored3 = await (adapter as any).storage!.getMessage(peerUin, msgId)
+        const url3 = `https://example.com/ftn_handler/tok3_${fileUuid}_${peerUid}/?fname=photo.png`
+        assert.equal(stored3.file?.url, url3)
+
+        // 4. getSingleMsg 成功但 getFileUrl 全部失败：保留原有 url，不抹空并提示错误
+        events.length = 0
+        singleMsgMode = 'ok'
+        failAllFileUrls = true
+        await adapter.renewMessage(peerUin, msgId, stored3)
+        const stored4 = await (adapter as any).storage!.getMessage(peerUin, msgId)
+        assert.equal(stored4.file?.url, url3)
+        await waitForEvent((e) => e.name === 'messageError', 'messageError')
+
+        // 5. getMsgNewURL 在存储回退时优先刷新带 fid 的 image/png 文件，而非原样返回过期 ftn_handler URL
+        singleMsgMode = 'empty'
+        failAllFileUrls = false
+        const refreshedNewUrl = await new Promise<string>((r) => adapter.getMsgNewURL(msgId, r))
+        const url4 = `https://example.com/ftn_handler/tok4_${fileUuid}_${peerUid}/?fname=photo.png`
+        assert.equal(refreshedNewUrl, url4)
+
+        // 6. getPrivateFileUrl 对裸 fileUuid 通过 getFileCacheById 回退 peerUid 取链
+        const bareUrl = await new Promise<string>((r) => adapter.getPrivateFileUrl(bareUuid, r))
+        assert.equal(bareUrl, `https://example.com/ftn_handler/tok5_${bareUuid}_${peerUid}/?fname=`)
+    } finally {
+        ws?.close()
+        await serverHandle?.close?.().catch(() => {})
+        await adapter.stop().catch(() => {})
+        resetBridgeConfig()
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})
