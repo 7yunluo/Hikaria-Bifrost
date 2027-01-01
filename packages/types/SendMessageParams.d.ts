@@ -1,5 +1,6 @@
 import Room from './Room'
 import AtCacheItem from './AtCacheElem'
+import type { HikariaMiraiPayload } from './MessageMirai'
 
 /** 单张图片/音频附件 */
 export interface ImageAttachment {
@@ -43,6 +44,8 @@ type SendMessageParams = {
     imageSummary?: string
     /** 客户端生成的幂等消息标识（如 pendingId），用于防止重试或排队导致的重复发送 */
     clientMsgId?: string
+    /** Hikaria 客户端私有协议载荷（由支持的适配器通过 mirai 消息段随普通文本一起发送） */
+    hikaria?: HikariaMiraiPayload
 }
 
 export type SendMessageAckStatus = 'accepted' | 'in_flight' | 'already_sent' | 'failed'

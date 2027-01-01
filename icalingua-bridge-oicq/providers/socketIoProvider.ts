@@ -274,6 +274,7 @@ export const startBridgeServer = async (
                                 messageCalendar: true,
                                 messageReactionUsers: typeof adapter.getMessageReactionUsers === 'function',
                                 sendMessageDedup: true,
+                                hikariaPrivateProtocol: adapter.supportsMiraiPrivateProtocol === true,
                                 qrRefresh: !managedLogin,
                                 voiceCall: config.voiceSidecar?.enabled === true,
                                 disabledFeatures: Array.isArray(adapter.disabledFeatures)

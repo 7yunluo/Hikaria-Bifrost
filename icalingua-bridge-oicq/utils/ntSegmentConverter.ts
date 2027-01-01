@@ -8,6 +8,7 @@ import { faceIdToLottie } from '@icalingua/types/LottieFaceType'
 import { MessageElemPlus } from '../types/MessageElemPlus'
 import { buildMilkyForwardJson } from './forwardMessageMeta'
 import { convertLegacyIcalinguaAt, decodeIcalinguaAtName, findIcalinguaAtMarkup } from './icalinguaAt'
+import { extractMiraiSegmentsFromRawPb } from './hikariaPrivateProtocol'
 import { pickUsableAtName } from './mentionDisplay'
 
 export const NT_ELEMENT_TYPE = {
@@ -423,6 +424,13 @@ export async function ntElementsToOicqSegments(
 
             default:
                 break
+        }
+    }
+
+    if (message.rawPb) {
+        const miraiSegments = extractMiraiSegmentsFromRawPb(message.rawPb)
+        for (const seg of miraiSegments) {
+            out.push(seg as unknown as MessageElem)
         }
     }
 

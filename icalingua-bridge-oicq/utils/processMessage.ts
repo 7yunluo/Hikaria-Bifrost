@@ -14,6 +14,7 @@ import { encodeIcalinguaAt } from './icalinguaAt'
 import { isPlaceholderAtText, resolveAtDisplayText } from './mentionDisplay'
 import { decodeNTVideoMsgInfoMeta } from './ntVideoUpload'
 import { normalizeNtImageSummary as normalizeImageSummary } from './ntSegmentConverter'
+import { parseHikariaMiraiPayload } from './hikariaPrivateProtocol'
 
 export { isPlaceholderAtText, resolveAtDisplayText }
 
@@ -814,12 +815,26 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                     }
                     case 'mirai':
                         try {
-                            message.mirai = JSON.parse(m.data.data)
-                            if (!message.mirai.eqq) {
-                                message.mirai = null
+                            const parsedMirai = JSON.parse(m.data.data)
+                            if (!parsedMirai || typeof parsedMirai !== 'object' || Array.isArray(parsedMirai)) {
                                 break
-                            } else if (message.mirai.eqq.type === 'tg' && message.mirai.eqq.version === 2) {
-                                if (message.mirai.eqq.noSplitSender) break
+                            }
+                            const hikariaPayload = parseHikariaMiraiPayload(parsedMirai)
+                            const hasEqq = Boolean(parsedMirai.eqq && typeof parsedMirai.eqq === 'object')
+                            if (!hasEqq && !hikariaPayload) {
+                                if (!message.mirai) message.mirai = null
+                                break
+                            }
+                            const mergedMirai = {
+                                ...(message.mirai || {}),
+                                ...(hasEqq ? { eqq: parsedMirai.eqq } : {}),
+                                ...(hikariaPayload ? { hikaria: hikariaPayload } : {}),
+                            }
+                            message.mirai = mergedMirai
+                            if (!hasEqq) {
+                                break
+                            } else if (mergedMirai.eqq.type === 'tg' && mergedMirai.eqq.version === 2) {
+                                if (mergedMirai.eqq.noSplitSender) break
                                 const index = message.content.indexOf(': \n')
                                 let sender = ''
                                 if (index > -1) {
@@ -835,7 +850,7 @@ const createProcessMessage = (adapter: typeof oicqAdapter) => {
                                 }
                                 message.username = lastMessage.username = sender
                                 lastMessage.content = lastMessage.content.substring(sender.length + 3)
-                            } else if (message.mirai.eqq.type === 'tg') {
+                            } else if (mergedMirai.eqq.type === 'tg') {
                                 const index = message.content.indexOf('：\n')
                                 let sender = ''
                                 if (index > -1) {

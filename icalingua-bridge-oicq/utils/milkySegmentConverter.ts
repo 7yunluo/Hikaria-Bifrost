@@ -169,12 +169,20 @@ export function milkyToOicqSegment(segment: IncomingSegment): MessageElem {
                 },
             }
 
-        default:
+        default: {
+            const unknownSeg = segment as { type?: string; data?: { data?: unknown } }
+            if (unknownSeg?.type === 'mirai' && typeof unknownSeg.data?.data === 'string') {
+                return {
+                    type: 'mirai',
+                    data: { data: unknownSeg.data.data },
+                } as unknown as MessageElem
+            }
             console.log('[milkySegmentConverter] 未知消息段类型:', segment)
             return {
                 type: 'text',
                 data: { text: '[未知消息类型]' },
             }
+        }
     }
 }
 

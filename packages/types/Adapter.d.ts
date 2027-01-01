@@ -2,11 +2,7 @@ import type { StickerSearchPage } from './StickerSearch'
 import type { FlashTransferRequest, FlashTransferResponse } from './FlashTransfer'
 import SendMessageParams from './SendMessageParams'
 import LoginForm from './LoginForm'
-import Message, {
-    MessageReactionRequest,
-    MessageReactionUsersRequest,
-    MessageReactionUsersResponse,
-} from './Message'
+import Message, { MessageReactionRequest, MessageReactionUsersRequest, MessageReactionUsersResponse } from './Message'
 import { FakeMessage, FileElem, FriendInfo, GroupInfo, MemberInfo } from 'oicq-icalingua-plus-plus'
 import Room, { RoomNotifyMode } from './Room'
 import IgnoreChatInfo from './IgnoreChatInfo'
@@ -118,6 +114,8 @@ export default interface Adapter {
     searchEmoticons(keyword: string, cursor: string): Promise<StickerSearchPage>
 
     canSetMessageReaction?(): boolean
+
+    supportsMiraiPrivateProtocol?: boolean
     setMessageReaction?(request: MessageReactionRequest): Promise<void>
     getMessageReactionUsers?(request: MessageReactionUsersRequest): Promise<MessageReactionUsersResponse>
 

@@ -41,6 +41,7 @@ import Room, { RoomNotifyMode } from '@icalingua/types/Room'
 import SearchableFriend from '@icalingua/types/SearchableFriend'
 import SendMessageParams, { type SendMessageAck } from '@icalingua/types/SendMessageParams'
 import { buildClaimAck, extractMessageIdFromResult, sendMessageDedup } from '../utils/sendMessageDedup'
+import { buildHikariaMiraiSegment } from '../utils/hikariaPrivateProtocol'
 import StorageProvider from '@icalingua/types/StorageProvider'
 import StructMessageCard from '@icalingua/types/StructMessageCard'
 import { faceIdToLottie } from '@icalingua/types/LottieFaceType'
@@ -616,10 +617,11 @@ const eventHandlers = {
                 files: [],
                 file: null,
                 button_rows: [],
+                mirai: undefined,
             }
             await processMessage(data.message, message, {}, roomId)
-            const { content, markdown, files, file, button_rows } = message
-            const patch = { content, markdown, files, file, button_rows }
+            const { content, markdown, files, file, button_rows, mirai } = message
+            const patch = { content, markdown, files, file, button_rows, mirai }
             await storage.updateMessage(roomId, messageId, patch)
             clients.renewMessage(roomId, messageId, patch)
         } catch (error) {
@@ -2101,6 +2103,7 @@ const adapter = {
             messageType,
             imageSummary,
             clientMsgId,
+            hikaria,
         }: SendMessageParams,
         ack?: (res: SendMessageAck) => void,
     ) {
@@ -2584,6 +2587,11 @@ const adapter = {
                             extra: JSON.stringify(extra),
                         },
                     })
+                } else if (hikaria) {
+                    const miraiElem = buildHikariaMiraiSegment(hikaria)
+                    if (miraiElem) {
+                        chain.push(miraiElem as MessageElem)
+                    }
                 }
             }
             //发送消息链
@@ -3219,6 +3227,7 @@ const adapter = {
         await clients.updateRoomSettings(storage, roomId, { notifyMode: normalized, priority })
     },
     supportsNotificationSync: true,
+    supportsMiraiPrivateProtocol: true,
     async syncNotificationSettings(resolve?: (result: QQNotificationSyncResult) => void) {
         const result = await syncQQNotificationSettings()
         resolve?.(result)
