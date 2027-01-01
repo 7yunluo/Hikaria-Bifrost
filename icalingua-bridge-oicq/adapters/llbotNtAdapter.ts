@@ -1032,6 +1032,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
     }
 
     const FORWARD_PLACEHOLDER_GROUP_CODE = 284840486
+    const FORWARD_PLACEHOLDER_SENDER_UIN = 1094950020
 
     const resolveReplySourceFromStoreOrServer = async (replyElement: any, message: NtMessageLike) => {
         const replySeq = Number(replyElement.replyMsgSeq)
@@ -1116,6 +1117,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                         !embedded.sendMemberName &&
                         !embedded.sendNickName &&
                         embedded.senderUin > 0 &&
+                        embedded.senderUin !== FORWARD_PLACEHOLDER_SENDER_UIN &&
                         Array.isArray(forwardSiblingMsgs)
                     ) {
                         const sameSender = forwardSiblingMsgs.find(
@@ -1169,14 +1171,23 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
     ): Promise<{ message: Message; lastMessage: { content?: string } }> => {
         const ntMsg = await expandIncomingNtLongMsg(rawNtMsg)
         const isGroup = ntMsg.chatType === NT_CHAT_TYPE.Group
-        const senderId = Number(ntMsg.senderUin)
+        const senderId = Number(ntMsg.senderUin) || 0
+        const isPlaceholderSender = senderId === FORWARD_PLACEHOLDER_SENDER_UIN
+        const forwardAvatar = typeof ntMsg.forwardAvatar === 'string' ? ntMsg.forwardAvatar.trim() : ''
         const msgTimeMs = Number(ntMsg.msgTime || Math.floor(Date.now() / 1000)) * 1000
         const dateObj = new Date(msgTimeMs)
         const messageId = encodeNtMessageId(ntMsg, uin)
 
-        let username = ntMsg.sendMemberName || ntMsg.sendNickName || String(senderId)
-        if (!isGroup && senderId !== uin) {
-            username = ntMsg.sendNickName || (await getPrivateRoomName(senderId))
+        let username = ntMsg.sendMemberName || ntMsg.sendNickName || (isPlaceholderSender ? 'QQ用户' : String(senderId))
+        if (
+            !isGroup &&
+            !isPlaceholderSender &&
+            senderId > 0 &&
+            senderId !== uin &&
+            !ntMsg.sendNickName &&
+            !ntMsg.sendMemberName
+        ) {
+            username = await getPrivateRoomName(senderId)
         }
 
         const message: Message = {
@@ -1191,6 +1202,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             title: '',
             files: [],
             bubble_id: ntMsg.msgStyle?.bubbleId || 0,
+            ...(forwardAvatar ? { head_img: forwardAvatar } : {}),
         }
 
         const deps = forwardSiblingMsgs ? createSegmentDeps(forwardSiblingMsgs) : segmentDeps
@@ -1209,7 +1221,7 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
         }
         const lastMessage: { content?: string } = { content: '' }
         await processMessage(oicqElems, message, lastMessage, roomId, isHistory)
-        if (storage && (await storage.isChatIgnored(senderId))) {
+        if (storage && !isPlaceholderSender && senderId > 0 && (await storage.isChatIgnored(senderId))) {
             message.hide = true
         }
         return { message, lastMessage }

@@ -5301,3 +5301,134 @@ test('llbotNtAdapter supports incoming/outgoing native LongMsg with Elem 31 hika
         fs.rmSync(tmpDir, { recursive: true, force: true })
     }
 })
+
+test('getForwardMsg preserves forwardAvatar as head_img and skips lookups for placeholder sender 1094950020', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-forward-avatar-'))
+    const friendLookupCalls: number[] = []
+
+    const ctx: LlbotNtContext = {
+        qqProtocol: { selfInfo: { uin: 10001, uid: 'u_self', nick: 'Bot' } },
+        app: {
+            async sendMessage() {
+                throw new Error('unexpected sendMessage')
+            },
+        },
+        store: {
+            getMsgBySeq: () => undefined,
+        },
+        ntUserApi: {
+            async getUidByUin(targetUin: number) {
+                friendLookupCalls.push(targetUin)
+                return `u_${targetUin}`
+            },
+            async getUserByUid() {
+                throw new Error('should not query placeholder sender profile')
+            },
+        },
+        ntFriendApi: {
+            async getFriends() {
+                return { friends: [], categories: [] }
+            },
+            async getFriendByUin(targetUin: number) {
+                friendLookupCalls.push(targetUin)
+                return null
+            },
+            async getFriendByUid() {
+                throw new Error('should not query placeholder friend')
+            },
+        },
+        ntGroupApi: {
+            async getGroups() {
+                return []
+            },
+        },
+        ntMsgApi: {
+            async getForwardedMsgs() {
+                return {
+                    msgList: [
+                        {
+                            msgId: 'f1',
+                            msgSeq: 1,
+                            msgRandom: 1,
+                            msgTime: 1700006001,
+                            senderUin: 1094950020,
+                            senderUid: 'u_masked_1',
+                            peerUin: 284840486,
+                            peerUid: '284840486',
+                            sendMemberName: '甲群友',
+                            sendNickName: '甲昵称',
+                            forwardAvatar: 'https://thirdqq.qlogo.cn/ek_qqapp/avatar_a/100',
+                            chatType: NT_CHAT_TYPE.Group,
+                            elements: [{ elementType: NT_ELEMENT_TYPE.Text, textElement: { content: '第一条' } }],
+                        },
+                        {
+                            msgId: 'f2',
+                            msgSeq: 2,
+                            msgRandom: 2,
+                            msgTime: 1700006002,
+                            senderUin: 1094950020,
+                            senderUid: 'u_masked_2',
+                            peerUin: 1094950020,
+                            peerUid: 'u_masked_2',
+                            sendMemberName: '',
+                            sendNickName: '乙私聊',
+                            forwardAvatar: ' https://thirdqq.qlogo.cn/ek_qqapp/avatar_b/100 ',
+                            chatType: NT_CHAT_TYPE.C2C,
+                            elements: [{ elementType: NT_ELEMENT_TYPE.Text, textElement: { content: '第二条' } }],
+                        },
+                        {
+                            msgId: 'f3',
+                            msgSeq: 3,
+                            msgRandom: 3,
+                            msgTime: 1700006003,
+                            senderUin: 1094950020,
+                            senderUid: 'u_masked_3',
+                            peerUin: 1094950020,
+                            peerUid: 'u_masked_3',
+                            sendMemberName: '',
+                            sendNickName: '',
+                            forwardAvatar: '',
+                            chatType: NT_CHAT_TYPE.C2C,
+                            elements: [{ elementType: NT_ELEMENT_TYPE.Text, textElement: { content: '无头像无昵称' } }],
+                        },
+                    ],
+                }
+            },
+        },
+        ntFileApi: {
+            async getImageUrl(orig: string) {
+                return orig
+            },
+            async getRKey() {
+                return { privateRKey: '', groupRKey: '', expiredTime: 0 }
+            },
+        },
+        on: () => () => {},
+    }
+
+    const adapter = createLlbotNtAdapter({
+        ctx,
+        loginForm: { storageType: 'sqlite' } as any,
+        dataDir: tmpDir,
+    })
+
+    try {
+        await adapter.start()
+        const msgs: any[] = await new Promise((r) => (adapter as any).getForwardMsg('res-avatar', '', r))
+        assert.equal(msgs.length, 3)
+
+        assert.equal(msgs[0].username, '甲群友')
+        assert.equal(msgs[0].head_img, 'https://thirdqq.qlogo.cn/ek_qqapp/avatar_a/100')
+
+        assert.equal(msgs[1].username, '乙私聊')
+        assert.equal(msgs[1].head_img, 'https://thirdqq.qlogo.cn/ek_qqapp/avatar_b/100')
+
+        assert.equal(msgs[2].username, 'QQ用户')
+        assert.equal(msgs[2].head_img, undefined)
+
+        assert.deepEqual(friendLookupCalls, [])
+    } finally {
+        await adapter.stop().catch(() => {})
+        fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+})

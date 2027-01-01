@@ -2189,6 +2189,7 @@ const adapter: typeof oicqAdapter = {
                 const message: Message = {
                     senderId: data.avatar_url as any,
                     mirai: { eqq: { avatarUrl: data.avatar_url } },
+                    head_img: data.avatar_url || undefined,
                     username: data.sender_name,
                     content: '',
                     timestamp: formatDate('hh:mm:ss', new Date(data.time * 1000)),
