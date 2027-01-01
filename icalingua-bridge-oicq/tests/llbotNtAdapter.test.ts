@@ -3795,10 +3795,11 @@ test('llbotNtAdapter: 语音识别与异步 SILK 解码（成功/失败）并发
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'llbot-ptt-race-test-'))
     const rawSilkA = Buffer.from('#!SILK_V3fake-race-audio-a')
     const rawSilkB = Buffer.from('#!SILK_V3fake-race-audio-b')
+    const rawSilkC = Buffer.from('#!SILK_V3fake-race-audio-c')
     const expectedOggNameA = `${crypto.createHash('md5').update(rawSilkA).digest('hex')}.ogg`
     const audioServer = http.createServer((req, res) => {
         res.writeHead(200, { 'Content-Type': 'application/octet-stream' })
-        res.end(req.url?.includes('voice-b') ? rawSilkB : rawSilkA)
+        res.end(req.url?.includes('voice-c') ? rawSilkC : req.url?.includes('voice-b') ? rawSilkB : rawSilkA)
     })
     await new Promise<void>((resolve) => audioServer.listen(0, '127.0.0.1', () => resolve()))
     const audioAddr = audioServer.address()
@@ -3872,7 +3873,7 @@ test('llbotNtAdapter: 语音识别与异步 SILK 解码（成功/失败）并发
         ntFileApi: {
             getImageUrl: async () => '',
             getPttUrl: async (fileUuid: string) =>
-                `http://127.0.0.1:${audioPort}/${fileUuid === 'race-ptt-b' ? 'voice-b.silk' : 'voice-a.silk'}`,
+                `http://127.0.0.1:${audioPort}/${fileUuid === 'race-ptt-c' ? 'voice-c.silk' : fileUuid === 'race-ptt-b' ? 'voice-b.silk' : 'voice-a.silk'}`,
             getVideoUrl: async () => '',
         },
         on(event, listener) {
@@ -4066,6 +4067,56 @@ test('llbotNtAdapter: 语音识别与异步 SILK 解码（成功/失败）并发
         const storedB = await storage.getMessage(-20001, msgIdB)
         assert.match(storedB.content, /\[语音转换失败\]/)
         assert.match(storedB.content, /失败后仍保留转写/)
+
+        // 场景 C：SILK 解码完成前消息已撤回 -> 局部更新不得覆盖 deleted，且随后完成的转写不应写入 content
+        const pttElC = {
+            elementType: NT_ELEMENT_TYPE.Ptt,
+            pttElement: { fileUuid: 'race-ptt-c', md5HexStr: 'cccc3333', duration: 3 },
+        }
+        const msgIdC = encodeGroupMessageId(20001, 30001, 2003, 0)
+        for (const fn of listeners.get('nt/message-created') || []) {
+            await fn({
+                message: {
+                    msgId: '8880003',
+                    msgTime: 1700002003,
+                    msgSeq: 2003,
+                    msgRandom: 0,
+                    senderUid: 'u_alice',
+                    senderUin: 30001,
+                    peerUid: '20001',
+                    peerUin: 20001,
+                    peerName: 'RaceGroup',
+                    sendNickName: 'Alice',
+                    chatType: NT_CHAT_TYPE.Group,
+                    elements: [pttElC],
+                },
+            })
+        }
+        await waitFor(() => transcodeGates.length === 3 && asrGates.length === 3, 'scene C gates ready')
+
+        await storage.updateMessage(-20001, msgIdC, { deleted: true })
+        transcodeGates[2].resolve()
+        await waitFor(
+            () => events.some((e) => e.name === 'renewMessage' && e.args[0]?.messageId === msgIdC),
+            'scene C decode renew',
+            10000,
+        )
+
+        asrGates[2].resolve('撤回后不应写入')
+        await new Promise((r) => setTimeout(r, 120))
+
+        const storedC = await storage.getMessage(-20001, msgIdC)
+        assert.ok(storedC.deleted)
+        assert.equal(storedC.content, '')
+        assert.equal(
+            events.some(
+                (e) =>
+                    e.name === 'renewMessage' &&
+                    e.args[0]?.messageId === msgIdC &&
+                    e.args[0]?.message?.content === '撤回后不应写入',
+            ),
+            false,
+        )
     } finally {
         for (const g of transcodeGates) g.resolve()
         for (const g of asrGates) g.resolve('')

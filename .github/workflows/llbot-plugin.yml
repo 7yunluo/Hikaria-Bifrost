@@ -62,9 +62,11 @@ jobs:
                 "adapters/llbotNtAdapter.ts",
                 "utils/ntSegmentConverter.ts",
                 "utils/llbotFlashTransfer.ts",
+                "utils/llbotLongMsg.ts",
                 "utils/oidbPbMini.ts",
                 "tests/llbotNtAdapter.test.ts",
                 "tests/llbotFlashTransfer.test.ts",
+                "tests/llbotLongMsg.test.ts",
                 "tests/oidbPbMini.test.ts",
               ],
             },
@@ -97,7 +99,7 @@ jobs:
         env:
           ICALINGUA_SQLITE_DRIVER: node:sqlite
           TS_NODE_TRANSPILE_ONLY: "1"
-        run: node -r ts-node/register --test tests/llbotNtAdapter.test.ts tests/llbotFlashTransfer.test.ts tests/oidbPbMini.test.ts
+        run: node -r ts-node/register --test tests/llbotLongMsg.test.ts tests/llbotNtAdapter.test.ts tests/llbotFlashTransfer.test.ts tests/oidbPbMini.test.ts
 
       - name: Run node:sqlite storage tests
         working-directory: packages/storageProviders

@@ -1560,7 +1560,10 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                 return
             }
             clients.deleteMessage(messageId)
-            await storage.updateMessage(roomId, messageId, { deleted: true, reveal: false })
+            await withMessageMutationLock(roomId, messageId, async () => {
+                if (!storage) return
+                await storage.updateMessage(roomId, messageId, { deleted: true, reveal: false })
+            })
         })
 
         registerListener('nt/group-message-reaction', async (data: any) => {
@@ -1857,14 +1860,15 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                                 nextContent = `${nextContent.replace(/\n+$/, '')}\n${latest.content}`
                             }
                         }
-                        // 以最新数据库记录为底本，避免异步解码覆盖并发写入的 deleted、emoji_reactions 等字段
-                        const merged: Message = {
-                            ...latest,
+                        // 仅做局部列更新，避免异步解码回写覆盖并发写入的 deleted、reveal、emoji_reactions、mirai 等字段
+                        const patch: Partial<Message> = {
                             file: message.file,
                             files: message.files,
-                            content: nextContent,
                         }
-                        return activeStorage.replaceMessage(roomId, messageId, merged)
+                        if (nextContent !== (latest.content || '')) {
+                            patch.content = nextContent
+                        }
+                        return activeStorage.updateMessage(roomId, messageId, patch)
                     }),
                 renewMessage: (roomId, messageId, message) => clients.renewMessage(roomId, messageId, message),
                 getMessage: (roomId, messageId) => activeStorage.getMessage(roomId, messageId),
