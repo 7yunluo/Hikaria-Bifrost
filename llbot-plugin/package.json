@@ -11,6 +11,7 @@
   "files": [
     "lib/**/*.js",
     "lib/**/*.cjs",
+    "lib/build-info.json",
     "lib/static",
     "README.md"
   ],

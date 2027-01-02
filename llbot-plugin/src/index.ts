@@ -153,6 +153,9 @@ class HikariaBifrostService extends Service {
       await adapter.start()
       const server = await startBridgeServer(adapter as any, {
         managedLogin: true,
+        deploymentMode: 'llbot_plugin',
+        buildInfoDir: __dirname,
+        dataDir,
         staticDir: fs.existsSync(staticDir) ? staticDir : undefined,
         recordsDir,
       })

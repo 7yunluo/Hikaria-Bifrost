@@ -4,6 +4,7 @@ import { getStickerSyncManager } from '../utils/stickerSyncManager'
 import { getScheduledMessageManager } from '../utils/scheduledMessageManager'
 import { getAiWorkspaceManager } from '../utils/aiWorkspaceManager'
 import { config } from './configManager'
+import { getCurrentUpdateInfo, getProcessUptimeMs } from '../services/serverUpdate/buildInfo'
 import type oicqAdapter from '../adapters/oicqAdapter'
 import type { SendMessageAck } from '@icalingua/types/SendMessageParams'
 import { json } from 'body-parser'
@@ -13,6 +14,7 @@ import path from 'path'
 export interface ExpressAppOptions {
     staticDir?: string
     recordsDir?: string
+    isDatabaseUpgradeActive?: () => boolean
 }
 
 const resolveDefaultStaticDir = (): string => {
@@ -65,10 +67,20 @@ const mountBaseRoutes = (targetApp: Express, options?: ExpressAppOptions) => {
     targetApp.use('/file-manager', express.static(staticDir))
     targetApp.use('/records', express.static(recordsDir))
     targetApp.get('/ping', (_req, res) => {
+        const current = getCurrentUpdateInfo()
         res.json({
             code: '200',
             status: 'success',
             data: 'pong',
+            bootId: current.bootId,
+            pid: process.pid,
+            version: current.version,
+            protocolVersion: current.protocolVersion,
+            commitSha: current.commitSha,
+            shortSha: current.shortSha,
+            branch: current.branch,
+            uptimeMs: getProcessUptimeMs(),
+            dbUpgradeActive: options?.isDatabaseUpgradeActive?.() === true,
         })
     })
 }

@@ -1,4 +1,5 @@
-import { existsSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { cp, mkdir, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
@@ -141,7 +142,48 @@ await build({
 
 await cp(path.join(bridgeRoot, 'static'), path.join(outDir, 'static'), { recursive: true })
 
-for (const rel of ['index.js', 'dbWorker.cjs', 'client/index.js', 'static/file-manager']) {
+const readGitInfo = () => {
+  const tryGit = (args) => {
+    try {
+      return execFileSync('git', args, {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 3000,
+      }).trim()
+    } catch {
+      return ''
+    }
+  }
+  const commitSha = tryGit(['rev-parse', 'HEAD'])
+  const rawBranch = tryGit(['rev-parse', '--abbrev-ref', 'HEAD'])
+  return {
+    commitSha,
+    shortSha: commitSha ? commitSha.slice(0, 7) : '',
+    branch: rawBranch && rawBranch !== 'HEAD' ? rawBranch : '',
+  }
+}
+
+const bridgePkg = JSON.parse(readFileSync(path.join(bridgeRoot, 'package.json'), 'utf8'))
+const pluginPkg = JSON.parse(readFileSync(path.join(pluginRoot, 'package.json'), 'utf8'))
+const gitInfo = readGitInfo()
+writeFileSync(
+  path.join(outDir, 'build-info.json'),
+  JSON.stringify(
+    {
+      commitSha: gitInfo.commitSha,
+      shortSha: gitInfo.shortSha,
+      branch: gitInfo.branch,
+      buildTime: new Date().toISOString(),
+      packageVersion: pluginPkg.version || bridgePkg.version || '',
+      protocolVersion: bridgePkg.protocolVersion || bridgePkg.version || '',
+    },
+    null,
+    2,
+  ),
+)
+
+for (const rel of ['index.js', 'dbWorker.cjs', 'client/index.js', 'build-info.json', 'static/file-manager']) {
   const s = await stat(path.join(outDir, rel))
   console.log(`✓ ${rel} (${s.isDirectory() ? 'dir' : `${Math.round(s.size / 1024)} KiB`})`)
 }

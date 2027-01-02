@@ -47,6 +47,8 @@ import type { SendMessageAck, SendMessageStatusResult } from '@icalingua/types/S
 import type SendMessageParams from '@icalingua/types/SendMessageParams'
 import { sendMessageDedup } from '../utils/sendMessageDedup'
 import type { MultiKeywordSearchRequest, MultiKeywordSearchResponse } from '../utils/multiKeywordSearch'
+import type { ServerUpdateChannel } from '@icalingua/types/ServerUpdate'
+import { getServerUpdateManager } from '../services/serverUpdate'
 import registerVoiceHandlers from './registerVoiceHandlers'
 
 const isMessagePaginationValid = (page: MessagePagination): boolean =>
@@ -1469,6 +1471,126 @@ export default (io: Server, socket: Socket, adapter: typeof oicqAdapter) => {
                 resolve?.(res)
             } catch (error) {
                 resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+
+    // Bifröst 服务端更新检测与安全一键自更新
+    socket.on('serverUpdate:getInfo', (payloadOrResolve?: unknown, maybeResolve?: (res: unknown) => void) => {
+        const resolve = typeof payloadOrResolve === 'function' ? payloadOrResolve : maybeResolve
+        if (typeof resolve !== 'function') return
+        try {
+            const info = getServerUpdateManager().getInfo(true)
+            resolve({ ok: true, info })
+        } catch (error) {
+            resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+    })
+    socket.on(
+        'serverUpdate:check',
+        async (
+            payloadOrResolve?: { force?: unknown } | ((res: unknown) => void),
+            maybeResolve?: (res: unknown) => void,
+        ) => {
+            const resolve = typeof payloadOrResolve === 'function' ? payloadOrResolve : maybeResolve
+            const payload =
+                typeof payloadOrResolve === 'object' && payloadOrResolve !== null ? payloadOrResolve : undefined
+            try {
+                const force = payload?.force === true
+                const info = await getServerUpdateManager().checkNow(force)
+                resolve?.({ ok: true, info })
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'serverUpdate:updateConfig',
+        (
+            payload:
+                | {
+                      autoCheckEnabled?: unknown
+                      checkIntervalMinutes?: unknown
+                      checkIntervalHours?: unknown
+                      channel?: unknown
+                  }
+                | undefined,
+            resolve?: (res: unknown) => void,
+        ) => {
+            try {
+                const patch: {
+                    autoCheckEnabled?: boolean
+                    checkIntervalMinutes?: number
+                    checkIntervalHours?: number
+                    channel?: ServerUpdateChannel
+                } = {}
+                if (typeof payload?.autoCheckEnabled === 'boolean') {
+                    patch.autoCheckEnabled = payload.autoCheckEnabled
+                }
+                if (
+                    typeof payload?.checkIntervalMinutes === 'number' ||
+                    (typeof payload?.checkIntervalMinutes === 'string' && payload.checkIntervalMinutes.trim() !== '')
+                ) {
+                    const parsedMinutes = Number(payload.checkIntervalMinutes)
+                    if (Number.isFinite(parsedMinutes)) {
+                        patch.checkIntervalMinutes = parsedMinutes
+                    }
+                }
+                if (
+                    typeof payload?.checkIntervalHours === 'number' ||
+                    (typeof payload?.checkIntervalHours === 'string' && payload.checkIntervalHours.trim() !== '')
+                ) {
+                    const parsedHours = Number(payload.checkIntervalHours)
+                    if (Number.isFinite(parsedHours)) {
+                        patch.checkIntervalHours = parsedHours
+                    }
+                }
+                if (payload?.channel === 'auto' || payload?.channel === 'release' || payload?.channel === 'branch') {
+                    patch.channel = payload.channel
+                }
+                const info = getServerUpdateManager().updateConfig(patch)
+                resolve?.({ ok: true, info })
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'serverUpdate:apply',
+        async (
+            payloadOrResolve?: { targetCommitSha?: unknown; targetVersion?: unknown } | ((res: unknown) => void),
+            maybeResolve?: (res: unknown) => void,
+        ) => {
+            const resolve = typeof payloadOrResolve === 'function' ? payloadOrResolve : maybeResolve
+            const payload =
+                typeof payloadOrResolve === 'object' && payloadOrResolve !== null ? payloadOrResolve : undefined
+            try {
+                const result = await getServerUpdateManager().applyUpdate({
+                    targetCommitSha: typeof payload?.targetCommitSha === 'string' ? payload.targetCommitSha : undefined,
+                    targetVersion: typeof payload?.targetVersion === 'string' ? payload.targetVersion : undefined,
+                })
+                resolve?.(result)
+            } catch (error) {
+                resolve?.({ ok: false, error: error instanceof Error ? error.message : String(error) })
+            }
+        },
+    )
+    socket.on(
+        'serverUpdate:getLog',
+        (
+            payloadOrResolve?: { updateId?: unknown; maxLines?: unknown } | ((res: unknown) => void),
+            maybeResolve?: (res: unknown) => void,
+        ) => {
+            const resolve = typeof payloadOrResolve === 'function' ? payloadOrResolve : maybeResolve
+            if (typeof resolve !== 'function') return
+            const payload =
+                typeof payloadOrResolve === 'object' && payloadOrResolve !== null ? payloadOrResolve : undefined
+            try {
+                const updateId = typeof payload?.updateId === 'string' ? payload.updateId : undefined
+                const maxLines = typeof payload?.maxLines === 'number' ? payload.maxLines : undefined
+                resolve(getServerUpdateManager().getLog(updateId, maxLines))
+            } catch (error) {
+                resolve({ ok: false, error: error instanceof Error ? error.message : String(error) })
             }
         },
     )

@@ -1,13 +1,32 @@
 import './utils/oicqProtocolPatches'
+import { getPreferredSQLiteDriverName } from '@icalingua/storage-providers/SQLiteCompat'
 import oicqAdapter from './adapters/oicqAdapter'
+import argv from './providers/argv'
 import { config, loadStandaloneConfig, userConfig } from './providers/configManager'
-import { init as initSocketIo } from './providers/socketIoProvider'
+import { init as initSocketIo, stopBridgeServer } from './providers/socketIoProvider'
 import onebotAdapter from './adapters/onebotAdapter'
 import milkyAdapter from './adapters/milkyAdapter'
+import { registerServerUpdateShutdownHandler } from './services/serverUpdate'
 import { cleanupOnStartup, configureUploadCache, setTempDir } from './utils/uploadFileManager'
 import { getScheduledMessageManager } from './utils/scheduledMessageManager'
 
 loadStandaloneConfig()
+
+if (argv['verify-only']) {
+    try {
+        if (typeof config.port !== 'number' || !Number.isFinite(config.port)) {
+            throw new Error(`Invalid port in config: ${String(config.port)}`)
+        }
+        if (!userConfig.account.storageType || userConfig.account.storageType === 'sqlite') {
+            getPreferredSQLiteDriverName()
+        }
+        console.log('[verify-only] OK')
+        process.exit(0)
+    } catch (error) {
+        console.error('[verify-only] FAILED:', error instanceof Error ? error.message : String(error))
+        process.exit(1)
+    }
+}
 
 process.on('unhandledRejection', (error) => {
     console.error('UnhandledException: ', error)
@@ -35,24 +54,37 @@ if (config.milky) {
     adapter = oicqAdapter
 }
 
-initSocketIo(adapter)
-
-if (userConfig.account.autologin) adapter.createBot(userConfig.account)
-
-// 优雅退出：关闭数据库连接
+// 优雅退出：关闭 HTTP/Socket.IO 监听（不发送 io server disconnect 以保留客户端自动重连）并刷新关闭数据库连接
 let shuttingDown = false
-const gracefulShutdown = async () => {
+const gracefulShutdown = async (exitCode = 0) => {
     if (shuttingDown) return
     shuttingDown = true
-    console.log('Closing database connection...')
+    console.log('Shutting down bridge server and closing database connection...')
+    const forceExitTimer = setTimeout(() => {
+        console.error('Graceful shutdown timed out after 10s, forcing process exit')
+        process.exit(exitCode)
+    }, 10_000)
+    forceExitTimer.unref?.()
     getScheduledMessageManager().stop()
+    try {
+        await stopBridgeServer()
+    } catch (e) {
+        console.error('Error stopping bridge server during shutdown:', e)
+    }
     try {
         await adapter.logOut()
     } catch (e) {
         console.error('Error during shutdown:', e)
     }
-    process.exit(0)
+    clearTimeout(forceExitTimer)
+    process.exit(exitCode)
 }
 
-process.on('SIGINT', gracefulShutdown)
-process.on('SIGTERM', gracefulShutdown)
+registerServerUpdateShutdownHandler(gracefulShutdown)
+
+initSocketIo(adapter)
+
+if (userConfig.account.autologin) adapter.createBot(userConfig.account)
+
+process.on('SIGINT', () => void gracefulShutdown(0))
+process.on('SIGTERM', () => void gracefulShutdown(0))

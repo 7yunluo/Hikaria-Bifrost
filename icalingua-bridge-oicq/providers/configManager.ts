@@ -4,6 +4,7 @@ import argv from './argv'
 import LoginForm from '@icalingua/types/LoginForm'
 import OnlineStatusType from '@icalingua/types/OnlineStatusType'
 import type { VoiceSidecarConfig } from '@icalingua/types/VoiceCall'
+import type { SelfUpdateYamlConfig } from '@icalingua/types/ServerUpdate'
 
 export type Config = {
     pubKey: string
@@ -35,6 +36,8 @@ export type Config = {
     autoSyncNotificationSettings?: boolean
     /** 可选的语音通话 Sidecar 配置（默认关闭） */
     voiceSidecar?: VoiceSidecarConfig
+    /** 可选的服务端自更新与 GitHub 检查配置 */
+    selfUpdate?: SelfUpdateYamlConfig
 }
 
 export type UserConfig = {
@@ -70,8 +73,12 @@ const defaultConfig: Config = {
 export const config: Config = { ...defaultConfig }
 export const userConfig: UserConfig = { account: { ...emptyLoginForm } }
 
+let standaloneConfigPath: string | null = null
 let userConfigPath: string | null = null
 let customSaveHandler: (() => void) | null = null
+
+export const getResolvedConfigPath = (): string | null => standaloneConfigPath
+export const getResolvedUserConfigPath = (): string | null => userConfigPath
 
 const normalizeAccount = (account?: Partial<LoginForm>): LoginForm => {
     const next = { ...emptyLoginForm, ...(account || {}) }
@@ -98,6 +105,7 @@ export const configureBridge = (
 ) => {
     replaceConfig(nextConfig)
     userConfig.account = normalizeAccount(nextAccount)
+    standaloneConfigPath = null
     userConfigPath = options?.userConfigPath ?? null
     customSaveHandler = options?.onSaveUserConfig ?? null
 }
@@ -107,6 +115,7 @@ export const configureBridge = (
  */
 export const loadStandaloneConfig = () => {
     const configPath = argv.config || 'config.yaml'
+    standaloneConfigPath = configPath
     const parsed = YAML.parse(fs.readFileSync(configPath, 'utf8')) as Partial<Config>
     replaceConfig(parsed)
 
@@ -125,6 +134,7 @@ export const loadStandaloneConfig = () => {
 export const resetBridgeConfig = () => {
     replaceConfig(defaultConfig)
     userConfig.account = { ...emptyLoginForm }
+    standaloneConfigPath = null
     userConfigPath = null
     customSaveHandler = null
 }

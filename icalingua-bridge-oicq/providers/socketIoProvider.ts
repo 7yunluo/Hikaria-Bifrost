@@ -21,16 +21,25 @@ import { getAiWorkspaceManager, resetAiWorkspaceManager } from '../utils/aiWorks
 import { getAiWorkspaceTerminal } from '../utils/aiWorkspaceTerminal'
 import { stopCleanupTimer } from '../utils/uploadFileManager'
 import { initVoiceSidecarClient, stopVoiceSidecarClient } from '../clients/VoiceSidecarClient'
+import { getCurrentUpdateInfo } from '../services/serverUpdate/buildInfo'
+import { initServerUpdateManager, resetServerUpdateManager } from '../services/serverUpdate'
 import fs from 'fs'
 import type oicqAdapter from '../adapters/oicqAdapter'
 import DatabaseUpgradeProgress from '@icalingua/types/DatabaseUpgradeProgress'
 import Room from '@icalingua/types/Room'
+import type { ServerUpdateDeploymentMode } from '@icalingua/types/ServerUpdate'
 
 type ClientRoles = 'main' | 'fileMgr'
 
 export interface BridgeServerOptions extends ExpressAppOptions {
     /** 托管登录模式（如 LLBot 插件）：不向客户端下发 requestSetup 登录/数据库配置弹窗 */
     managedLogin?: boolean
+    /** 显式指定服务端部署模式（如 llbot_plugin） */
+    deploymentMode?: ServerUpdateDeploymentMode
+    /** 显式指定 build-info.json 所在目录 */
+    buildInfoDir?: string
+    /** 显式指定数据目录（供更新配置与状态存放） */
+    dataDir?: string
 }
 
 export interface BridgeServerHandle {
@@ -86,9 +95,11 @@ export const startBridgeServer = async (
     const unix = config.unix
 
     console.log('initExpress')
+    const isDatabaseUpgradeActive = () => latestDatabaseUpgradeProgress.active === true
     const expressApp = createExpressApp(adapter, {
         staticDir: options?.staticDir,
         recordsDir: options?.recordsDir,
+        isDatabaseUpgradeActive,
     })
     const httpServer = createServer(expressApp)
     // Node.js 默认 keepAliveTimeout 为 5s，短于 OkHttp 4.x 对空闲 <10s 复用连接的免检窗口，
@@ -190,6 +201,18 @@ export const startBridgeServer = async (
     void scheduledMessages.start().catch((err) => {
         console.error('ScheduledMessageManager start failed:', err)
     })
+    const serverUpdateManager = initServerUpdateManager({
+        explicitMode: options?.deploymentMode,
+        managedLogin,
+        buildInfoDir: options?.buildInfoDir,
+        dataDir: options?.dataDir,
+        isDatabaseUpgradeActive,
+        onBroadcastStatus: (info) => {
+            io.to('authed').emit('serverUpdate:status', info)
+        },
+    })
+    serverUpdateManager.start()
+
     initVoiceSidecarClient(config.voiceSidecar, {
         emitToAll: (event, payload) => {
             io.to('authed').emit(event, payload)
@@ -227,10 +250,15 @@ export const startBridgeServer = async (
         console.log('new client connected')
         // 客户端对每个连接的随机 challenge 用私钥签名
         const salt = md5(new Date().getTime().toString() + randomBytes(16).toString('hex'))
+        const currentUpdate = getCurrentUpdateInfo()
         socket.emit('requireAuth', salt, {
             name: getBridgeName(),
             version: getBridgeVersion(),
             protocolVersion,
+            commitSha: currentUpdate.commitSha,
+            shortSha: currentUpdate.shortSha,
+            branch: currentUpdate.branch,
+            deploymentMode: serverUpdateManager.getDeploymentMode(),
         })
         const authTimeout = setTimeout(() => {
             console.log('客户端验证超时')
@@ -277,6 +305,7 @@ export const startBridgeServer = async (
                                 hikariaPrivateProtocol: adapter.supportsMiraiPrivateProtocol === true,
                                 qrRefresh: !managedLogin,
                                 voiceCall: config.voiceSidecar?.enabled === true,
+                                serverUpdate: true,
                                 disabledFeatures: Array.isArray(adapter.disabledFeatures)
                                     ? adapter.disabledFeatures
                                     : [],
@@ -334,6 +363,7 @@ export const startBridgeServer = async (
         currentHttpServer = null
 
         stopVoiceSidecarClient()
+        resetServerUpdateManager()
         stopCleanupTimer()
         sendMessageDedup.clear()
         resetScheduledMessageManager()
@@ -399,6 +429,7 @@ export const stopBridgeServer = async () => {
     currentHttpServer = null
 
     stopVoiceSidecarClient()
+    resetServerUpdateManager()
     stopCleanupTimer()
     sendMessageDedup.clear()
     resetScheduledMessageManager()

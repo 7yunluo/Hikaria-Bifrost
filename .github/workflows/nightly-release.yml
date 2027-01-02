@@ -1,0 +1,156 @@
+name: Nightly Release
+
+on:
+  push:
+    branches:
+      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish-nightly:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enable corepack
+        run: corepack enable
+
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: echo "STORE_PATH=$(pnpm store path)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
+          key: ${{ runner.os }}-nightly-pnpm-store-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-nightly-pnpm-store-
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck core & serverUpdate (filtering TS6305)
+        shell: bash
+        run: |
+          node - <<'NODE'
+          const { spawnSync } = require('node:child_process')
+          const targets = [
+            {
+              cwd: 'icalingua-bridge-oicq',
+              include: [
+                'index.ts',
+                'services/serverUpdate/',
+                'handlers/',
+                'providers/',
+                '../packages/types/ServerUpdate.d.ts',
+              ],
+            },
+          ]
+          const errRe = /^(.+?)\(\d+,\d+\): error (TS\d+):/
+          let failed = false
+          for (const t of targets) {
+            const tscBin = require.resolve('typescript/bin/tsc', { paths: [t.cwd, process.cwd()] })
+            const res = spawnSync(process.execPath, [tscBin, '--noEmit'], { cwd: t.cwd, encoding: 'utf8' })
+            const lines = `${res.stdout || ''}\n${res.stderr || ''}`.split(/\r?\n/)
+            const hits = []
+            for (const line of lines) {
+              const m = line.match(errRe)
+              if (!m || m[2] === 'TS6305') continue
+              const normPath = m[1].replace(/\\/g, '/')
+              if (t.include.some((p) => normPath === p || normPath.startsWith(p))) {
+                hits.push(line)
+              }
+            }
+            if (hits.length) {
+              failed = true
+              console.error(`[typecheck:${t.cwd}] Found ${hits.length} error(s):\n${hits.join('\n')}`)
+            } else {
+              console.log(`[typecheck:${t.cwd}] OK (0 non-TS6305 errors in checked files)`)
+            }
+          }
+          if (failed) process.exit(1)
+          NODE
+
+      - name: Run serverUpdate & Bridge tests (node:sqlite)
+        working-directory: icalingua-bridge-oicq
+        env:
+          ICALINGUA_SQLITE_DRIVER: node:sqlite
+          TS_NODE_TRANSPILE_ONLY: "1"
+        run: |
+          node -r ts-node/register --test \
+            services/serverUpdate/__tests__/*.test.ts \
+            tests/*.test.ts \
+            tests/*.test.cjs
+
+      - name: Run storageProviders tests (node:sqlite)
+        working-directory: packages/storageProviders
+        env:
+          ICALINGUA_SQLITE_DRIVER: node:sqlite
+          TS_NODE_TRANSPILE_ONLY: "1"
+        run: |
+          node -r ts-node/register --test \
+            SQLiteMessageSearchIndex.test.ts \
+            SQLStorageProvider.test.ts \
+            SQLStorageProviderWorker.test.ts
+
+      - name: Build Bridge
+        working-directory: icalingua-bridge-oicq
+        run: node build.mjs
+
+      - name: Smoke test Bridge (--verify-only)
+        working-directory: icalingua-bridge-oicq
+        env:
+          ICALINGUA_SQLITE_DRIVER: node:sqlite
+        run: |
+          VERIFY_DIR="${RUNNER_TEMP:-/tmp}/bifrost-verify"
+          rm -rf "$VERIFY_DIR"
+          mkdir -p "$VERIFY_DIR"
+          cat > "$VERIFY_DIR/config.yaml" <<'YAML'
+          host: 127.0.0.1
+          port: 6789
+          pubKey: ci-verify-placeholder
+          YAML
+          cat > "$VERIFY_DIR/user.json" <<'JSON'
+          {
+            "account": {
+              "storageType": "sqlite"
+            }
+          }
+          JSON
+          node build --verify-only -c "$VERIFY_DIR/config.yaml" -d "$VERIFY_DIR/user.json"
+
+      - name: Build and pack LLBot plugin
+        shell: bash
+        run: |
+          node llbot-plugin/scripts/build.mjs
+          rm -rf dist-llbot-plugin
+          mkdir -p dist-llbot-plugin
+          (cd llbot-plugin && npm pack --pack-destination ../dist-llbot-plugin)
+
+      - name: Publish rolling nightly release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          LLBOT_TGZ="$(ls dist-llbot-plugin/*.tgz | head -n 1)"
+          bash .github/scripts/publish-nightly.sh \
+            --build-dir icalingua-bridge-oicq/build \
+            --llbot-tgz "$LLBOT_TGZ" \
+            --workflow-file nightly-release.yml \
+            --branch "${GITHUB_REF_NAME:-develop}"
