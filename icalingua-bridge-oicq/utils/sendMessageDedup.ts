@@ -1,10 +1,12 @@
 import type { SendMessageAck, SendMessageStatusResult } from '@icalingua/types/SendMessageParams'
+import { decodeMessageId } from './milkyMessageId'
 
 export const DEFAULT_IN_FLIGHT_TTL_MS = 5 * 60_000
 export const DEFAULT_SENT_TTL_MS = 10 * 60_000
 export const DEFAULT_FAILED_TTL_MS = 5 * 60_000
 export const DEFAULT_MAX_ENTRIES = 2048
 export const MAX_CLIENT_MSG_ID_LENGTH = 128
+const C2C_CORRELATION_MAX_TIME_DRIFT_SEC = 5
 
 export interface SendMessageDedupOptions {
     nowMs?: () => number
@@ -24,6 +26,12 @@ interface DedupEntry {
     messageId?: string
     error?: string
     expiresAt: number
+}
+
+interface CorrelationEntry {
+    clientMsgId: string
+    expiresAt: number
+    c2cTimeSec?: number
 }
 
 export type SendMessageClaimResult =
@@ -62,6 +70,30 @@ export const normalizeClientMsgId = (raw: unknown): string | undefined => {
     return trimmed
 }
 
+export const normalizeCorrelationMessageId = (raw: unknown): string | undefined => {
+    if (typeof raw === 'number') {
+        return Number.isFinite(raw) ? String(raw) : undefined
+    }
+    if (typeof raw === 'string') {
+        const trimmed = raw.trim()
+        return trimmed || undefined
+    }
+    return undefined
+}
+
+const isValidRoomId = (roomId: unknown): roomId is number =>
+    typeof roomId === 'number' && Number.isFinite(roomId) && roomId !== 0
+
+const buildC2CCorrelationKey = (roomId: number, messageId: string): { key: string; timeSec: number } | undefined => {
+    if (messageId.length < 22 || messageId.length > 28) return undefined
+    const decoded = decodeMessageId(messageId)
+    if (!decoded || decoded.type !== 'private' || decoded.time <= 0) return undefined
+    return {
+        key: `${roomId}:c2c:${decoded.peerId}:${decoded.messageSeq}:${decoded.random}:${decoded.isSelf ? 1 : 0}`,
+        timeSec: decoded.time,
+    }
+}
+
 export const extractMessageIdFromResult = (result: unknown): string | undefined => {
     if (!result || typeof result !== 'object') return undefined
     const obj = result as Record<string, unknown>
@@ -87,6 +119,9 @@ export class SendMessageDedupTracker {
     private readonly failedTtlMs: number
     private readonly maxEntries: number
     private readonly entries = new Map<string, DedupEntry>()
+    private readonly correlations = new Map<string, CorrelationEntry>()
+    private readonly c2cCorrelations = new Map<string, CorrelationEntry>()
+    private readonly roomlessCorrelations = new Map<string, CorrelationEntry>()
     private nextToken = 1
 
     constructor(options: SendMessageDedupOptions = {}) {
@@ -155,7 +190,7 @@ export class SendMessageDedupTracker {
         }
     }
 
-    markSent(clientMsgId: string | undefined, token: number, messageId?: string): boolean {
+    markSent(clientMsgId: string | undefined, token: number, messageId?: string, roomId?: number): boolean {
         if (!clientMsgId || token <= 0) return false
         const entry = this.entries.get(clientMsgId)
         if (!entry || entry.token !== token || entry.status !== 'in_flight') return false
@@ -163,11 +198,95 @@ export class SendMessageDedupTracker {
         entry.status = 'sent'
         entry.completedAt = now
         entry.error = undefined
-        if (messageId) {
-            entry.messageId = messageId
+        if (isValidRoomId(roomId)) {
+            entry.roomId = roomId
+        }
+        const normalizedMessageId = normalizeCorrelationMessageId(messageId)
+        if (normalizedMessageId) {
+            entry.messageId = normalizedMessageId
+            this.recordOutgoingMessageCorrelation(entry.roomId, normalizedMessageId, entry.clientMsgId)
         }
         entry.expiresAt = now + this.sentTtlMs
         return true
+    }
+
+    recordOutgoingMessageCorrelation(
+        roomId: number | undefined,
+        messageId: string | number | undefined,
+        rawClientMsgId: string | undefined,
+    ): boolean {
+        const clientMsgId = normalizeClientMsgId(rawClientMsgId)
+        const normalizedMessageId = normalizeCorrelationMessageId(messageId)
+        if (!clientMsgId || !normalizedMessageId) return false
+
+        const now = this.nowMs()
+        this.pruneCorrelations(now)
+        const expiresAt = now + this.sentTtlMs
+
+        if (isValidRoomId(roomId)) {
+            const key = `${roomId}:${normalizedMessageId}`
+            this.correlations.delete(key)
+            this.correlations.set(key, { clientMsgId, expiresAt })
+            this.evictCorrelationMap(this.correlations)
+
+            const c2c = buildC2CCorrelationKey(roomId, normalizedMessageId)
+            if (c2c) {
+                this.c2cCorrelations.delete(c2c.key)
+                this.c2cCorrelations.set(c2c.key, { clientMsgId, expiresAt, c2cTimeSec: c2c.timeSec })
+                this.evictCorrelationMap(this.c2cCorrelations)
+            }
+            return true
+        }
+
+        // Fallback storage only for sends where roomId was unavailable; never cross-contaminates valid rooms.
+        this.roomlessCorrelations.delete(normalizedMessageId)
+        this.roomlessCorrelations.set(normalizedMessageId, { clientMsgId, expiresAt })
+        this.evictCorrelationMap(this.roomlessCorrelations)
+        return true
+    }
+
+    lookupClientMsgId(roomId: number | undefined, messageId: string | number | undefined): string | undefined {
+        const normalizedMessageId = normalizeCorrelationMessageId(messageId)
+        if (!normalizedMessageId) return undefined
+
+        const now = this.nowMs()
+        if (isValidRoomId(roomId)) {
+            const key = `${roomId}:${normalizedMessageId}`
+            const direct = this.correlations.get(key)
+            if (direct) {
+                if (direct.expiresAt > now) {
+                    return direct.clientMsgId
+                }
+                this.correlations.delete(key)
+            }
+
+            const c2c = buildC2CCorrelationKey(roomId, normalizedMessageId)
+            if (c2c) {
+                const fuzzy = this.c2cCorrelations.get(c2c.key)
+                if (fuzzy) {
+                    if (fuzzy.expiresAt > now) {
+                        if (
+                            fuzzy.c2cTimeSec !== undefined &&
+                            Math.abs(fuzzy.c2cTimeSec - c2c.timeSec) <= C2C_CORRELATION_MAX_TIME_DRIFT_SEC
+                        ) {
+                            return fuzzy.clientMsgId
+                        }
+                    } else {
+                        this.c2cCorrelations.delete(c2c.key)
+                    }
+                }
+            }
+        }
+
+        const fallback = this.roomlessCorrelations.get(normalizedMessageId)
+        if (fallback) {
+            if (fallback.expiresAt > now) {
+                return fallback.clientMsgId
+            }
+            this.roomlessCorrelations.delete(normalizedMessageId)
+        }
+
+        return undefined
     }
 
     markFailed(clientMsgId: string | undefined, token: number, error?: string): boolean {
@@ -206,6 +325,9 @@ export class SendMessageDedupTracker {
 
     clear(): void {
         this.entries.clear()
+        this.correlations.clear()
+        this.c2cCorrelations.clear()
+        this.roomlessCorrelations.clear()
     }
 
     get size(): number {
@@ -217,6 +339,33 @@ export class SendMessageDedupTracker {
             if (entry.expiresAt <= now) {
                 this.entries.delete(key)
             }
+        }
+        this.pruneCorrelations(now)
+    }
+
+    private pruneCorrelations(now: number): void {
+        for (const [key, entry] of this.correlations) {
+            if (entry.expiresAt <= now) {
+                this.correlations.delete(key)
+            }
+        }
+        for (const [key, entry] of this.c2cCorrelations) {
+            if (entry.expiresAt <= now) {
+                this.c2cCorrelations.delete(key)
+            }
+        }
+        for (const [key, entry] of this.roomlessCorrelations) {
+            if (entry.expiresAt <= now) {
+                this.roomlessCorrelations.delete(key)
+            }
+        }
+    }
+
+    private evictCorrelationMap(map: Map<string, CorrelationEntry>): void {
+        while (map.size > this.maxEntries) {
+            const oldestKey = map.keys().next().value
+            if (oldestKey === undefined) break
+            map.delete(oldestKey)
         }
     }
 
@@ -264,3 +413,14 @@ export const buildClaimAck = (claim: SendMessageClaimResult): SendMessageAck => 
 }
 
 export const sendMessageDedup = new SendMessageDedupTracker()
+
+export const recordOutgoingMessageCorrelation = (
+    roomId: number | undefined,
+    messageId: string | number | undefined,
+    clientMsgId: string | undefined,
+): boolean => sendMessageDedup.recordOutgoingMessageCorrelation(roomId, messageId, clientMsgId)
+
+export const lookupClientMsgId = (
+    roomId: number | undefined,
+    messageId: string | number | undefined,
+): string | undefined => sendMessageDedup.lookupClientMsgId(roomId, messageId)

@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { encodeGroupMessageId, encodePrivateMessageId } from './milkyMessageId'
 import {
     MAX_CLIENT_MSG_ID_LENGTH,
     SendMessageDedupTracker,
     buildClaimAck,
     extractMessageIdFromResult,
     normalizeClientMsgId,
+    normalizeCorrelationMessageId,
 } from './sendMessageDedup'
 
 test('normalizeClientMsgId trims valid strings and rejects empty or oversized ids', () => {
@@ -131,4 +133,80 @@ test('expired entries are pruned and maxEntries evicts settled entries before in
     assert.equal(tracker.getStatus('active-1').status, 'unknown')
     const reclaimed = tracker.claim('active-1', -1)
     assert.equal(reclaimed.action, 'proceed')
+})
+
+test('reverse correlation maps (roomId, messageId) -> clientMsgId with format normalization, room isolation, and TTL', () => {
+    let now = 1_800_000_000_000
+    const tracker = new SendMessageDedupTracker({
+        nowMs: () => now,
+        sentTtlMs: 600_000,
+    })
+
+    // Base64 group ID recorded automatically via markSent using roomId from claim
+    const groupMsgId = encodeGroupMessageId(10001, 20002, 55, 0)
+    const claimGroup = tracker.claim('pending-group-1', -10001)
+    assert.equal(claimGroup.action, 'proceed')
+    assert.equal(tracker.markSent('pending-group-1', claimGroup.token, groupMsgId), true)
+    assert.equal(tracker.lookupClientMsgId(-10001, groupMsgId), 'pending-group-1')
+    // Strict room isolation: same messageId in another room must NOT correlate
+    assert.equal(tracker.lookupClientMsgId(-99999, groupMsgId), undefined)
+
+    // Numeric OneBot ID supports string/number normalization and whitespace trimming
+    assert.equal(tracker.recordOutgoingMessageCorrelation(-10001, '123456789', 'pending-ob-1'), true)
+    assert.equal(tracker.lookupClientMsgId(-10001, 123456789), 'pending-ob-1')
+    assert.equal(tracker.lookupClientMsgId(-10001, ' 123456789 '), 'pending-ob-1')
+    assert.equal(tracker.lookupClientMsgId(-20002, 123456789), undefined)
+
+    // JSON-formatted IDs are matched safely
+    const jsonId = '{"seq":77,"rand":88}'
+    assert.equal(tracker.recordOutgoingMessageCorrelation(30003, jsonId, 'pending-json-1'), true)
+    assert.equal(tracker.lookupClientMsgId(30003, jsonId), 'pending-json-1')
+    assert.equal(tracker.lookupClientMsgId(30004, jsonId), undefined)
+
+    // OICQ 17-byte private C2C ID tolerates <=5s server push timestamp drift within the same room only
+    const c2cSent = encodePrivateMessageId(40004, 12, 1700000100, true)
+    const c2cEchoSmallDrift = encodePrivateMessageId(40004, 12, 1700000103, true)
+    const c2cEchoLargeDrift = encodePrivateMessageId(40004, 12, 1700000120, true)
+    assert.equal(tracker.recordOutgoingMessageCorrelation(40004, c2cSent, 'pending-c2c-1'), true)
+    assert.equal(tracker.lookupClientMsgId(40004, c2cSent), 'pending-c2c-1')
+    assert.equal(tracker.lookupClientMsgId(40004, c2cEchoSmallDrift), 'pending-c2c-1')
+    assert.equal(tracker.lookupClientMsgId(40004, c2cEchoLargeDrift), undefined)
+    assert.equal(tracker.lookupClientMsgId(50005, c2cEchoSmallDrift), undefined)
+
+    // markSent with explicit roomId overrides missing claim roomId
+    const claimNoRoom = tracker.claim('pending-late-room')
+    assert.equal(claimNoRoom.action, 'proceed')
+    assert.equal(tracker.markSent('pending-late-room', claimNoRoom.token, 'late-id', -777), true)
+    assert.equal(tracker.lookupClientMsgId(-777, 'late-id'), 'pending-late-room')
+    assert.equal(tracker.lookupClientMsgId(-888, 'late-id'), undefined)
+
+    // Roomless fallback only applies when roomId was unknown at record time
+    assert.equal(tracker.recordOutgoingMessageCorrelation(undefined, 'roomless-id', 'pending-roomless'), true)
+    assert.equal(tracker.lookupClientMsgId(-10001, 'roomless-id'), 'pending-roomless')
+
+    // Invalid inputs are ignored cleanly
+    assert.equal(normalizeCorrelationMessageId(''), undefined)
+    assert.equal(normalizeCorrelationMessageId('   '), undefined)
+    assert.equal(normalizeCorrelationMessageId(Number.NaN), undefined)
+    assert.equal(tracker.recordOutgoingMessageCorrelation(-10001, '', 'pending-bad'), false)
+    assert.equal(tracker.recordOutgoingMessageCorrelation(-10001, 'valid-id', '   '), false)
+
+    // TTL expiration clears reverse correlations cleanly
+    now += 600_000
+    assert.equal(tracker.lookupClientMsgId(-10001, groupMsgId), undefined)
+    assert.equal(tracker.lookupClientMsgId(-10001, 123456789), undefined)
+    assert.equal(tracker.lookupClientMsgId(40004, c2cEchoSmallDrift), undefined)
+    assert.equal(tracker.lookupClientMsgId(-10001, 'roomless-id'), undefined)
+})
+
+test('reverse correlation enforces maxEntries eviction and clear()', () => {
+    const tracker = new SendMessageDedupTracker({ maxEntries: 16 })
+    for (let i = 0; i < 20; i++) {
+        tracker.recordOutgoingMessageCorrelation(-100, `msg-${i}`, `pending-${i}`)
+    }
+    assert.equal(tracker.lookupClientMsgId(-100, 'msg-0'), undefined)
+    assert.equal(tracker.lookupClientMsgId(-100, 'msg-19'), 'pending-19')
+
+    tracker.clear()
+    assert.equal(tracker.lookupClientMsgId(-100, 'msg-19'), undefined)
 })

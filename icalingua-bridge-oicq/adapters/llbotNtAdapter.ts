@@ -2655,7 +2655,14 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             const markSent = (messageId?: string) => {
                 if (settled) return
                 settled = true
-                sendMessageDedup.markSent(claim.clientMsgId, claim.token, messageId)
+                const normalizedRoomId = Number(roomId)
+                const validRoomId =
+                    Number.isFinite(normalizedRoomId) && normalizedRoomId !== 0 ? normalizedRoomId : undefined
+                sendMessageDedup.markSent(claim.clientMsgId, claim.token, messageId, validRoomId)
+                if (claim.clientMsgId && validRoomId !== undefined && messageId) {
+                    sendMessageDedup.recordOutgoingMessageCorrelation(validRoomId, messageId, claim.clientMsgId)
+                    clients.sendMessageConfirmed(claim.clientMsgId, validRoomId, String(messageId))
+                }
             }
             const markFailed = (errMsg: string) => {
                 if (settled) return
@@ -2664,16 +2671,23 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
             }
             const extractSentMessageId = (res: unknown, isGroupChat: boolean): string | undefined => {
                 if (res && typeof res === 'object') {
+                    const obj = res as Record<string, unknown>
+                    const nested =
+                        obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : undefined
                     const ntMsg = res as Partial<NtMessageLike>
-                    const seq = Number(ntMsg.msgSeq)
-                    if (Number.isFinite(seq) && seq > 0) {
-                        const peerUin = Number(ntMsg.peerUin) || Math.abs(Number(roomId) || 0)
-                        if (peerUin > 0) {
-                            const senderUin = Number(ntMsg.senderUin) || uin
-                            return isGroupChat
-                                ? encodeGroupMessageId(peerUin, senderUin, seq, 0)
-                                : encodePrivateMessageId(peerUin, seq, 0, senderUin === uin)
+                    const rawSeq = ntMsg.msgSeq ?? obj.message_seq ?? nested?.msgSeq ?? nested?.message_seq
+                    if (rawSeq !== undefined && rawSeq !== null) {
+                        const seq = Number(rawSeq)
+                        if (Number.isFinite(seq) && seq > 0) {
+                            const peerUin = Number(ntMsg.peerUin) || Math.abs(Number(roomId) || 0)
+                            if (peerUin > 0) {
+                                const senderUin = Number(ntMsg.senderUin) || uin
+                                return isGroupChat
+                                    ? encodeGroupMessageId(peerUin, senderUin, seq, 0)
+                                    : encodePrivateMessageId(peerUin, seq, 0, senderUin === uin)
+                            }
                         }
+                        return undefined
                     }
                 }
                 return extractMessageIdFromResult(res)
@@ -2984,6 +2998,8 @@ export function createLlbotNtAdapter(options: LlbotNtAdapterOptions): LlbotNtAda
                                 setLongMsgCache(resId, transmitNodeBytes)
                             },
                         })
+
+                        markSent(extractSentMessageId(longRes.localMessage, isGroup))
 
                         if (isGroup) {
                             const echoed = await echoWaiter!.promise

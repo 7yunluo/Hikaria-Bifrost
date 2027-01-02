@@ -180,9 +180,22 @@ const invokeBotLogin = (targetBot: Client, password?: string) => {
         handleFailure(error)
     }
 }
+interface PrivateSendCorrelationMeta {
+    clientMsgId?: string
+    onSentMessageId?: (messageId: string) => void
+}
+
 let _sendPrivateMsg: {
     (user_id: number, message: Sendable, auto_escape?: boolean): Promise<Ret<{ message_id: string }>>
 }
+let sendPrivateMsgWithEcho:
+    | ((
+          user_id: number,
+          message: MessageElem[] | string,
+          auto_escape?: boolean,
+          meta?: PrivateSendCorrelationMeta,
+      ) => Promise<Ret<{ message_id: string }>>)
+    | null = null
 
 const botLifecycle = new OicqBotLifecycle<Client>()
 let storageUin: number | null = null
@@ -2118,7 +2131,14 @@ const adapter = {
         const markSent = (messageId?: string) => {
             if (settled) return
             settled = true
-            sendMessageDedup.markSent(claim.clientMsgId, claim.token, messageId)
+            const normalizedRoomId = Number(roomId)
+            const validRoomId =
+                Number.isFinite(normalizedRoomId) && normalizedRoomId !== 0 ? normalizedRoomId : undefined
+            sendMessageDedup.markSent(claim.clientMsgId, claim.token, messageId, validRoomId)
+            if (claim.clientMsgId && validRoomId !== undefined && messageId) {
+                sendMessageDedup.recordOutgoingMessageCorrelation(validRoomId, messageId, claim.clientMsgId)
+                clients.sendMessageConfirmed(claim.clientMsgId, validRoomId, String(messageId))
+            }
         }
         const markFailed = (errMsg: string, failedFileHash?: string) => {
             if (settled) return
@@ -2170,6 +2190,7 @@ const adapter = {
                 const sendAsFile = async (): Promise<string | undefined> => {
                     if (roomId > 0) {
                         const uploaded = await uploadPrivateFileReliable(bot, roomId, filePath, fileName)
+                        markSent(uploaded.message_id)
                         if (!recentPrivateMessageDeduplicator.claim(uploaded.message_id)) {
                             return uploaded.message_id
                         }
@@ -2199,7 +2220,10 @@ const adapter = {
                         message.time = _time * 1000 + lastReceivedMessageInfo.id
                         message.timestamp = formatDate('hh:mm:ss', new Date(_time * 1000))
                         lastReceivedMessageInfo.id++
-                        clients.addMessage(roomId, message)
+                        clients.addMessage(
+                            roomId,
+                            claim.clientMsgId ? { ...message, clientMsgId: claim.clientMsgId } : message,
+                        )
                         storage.addMessage(roomId, message)
                         return uploaded.message_id
                     } else {
@@ -2237,7 +2261,12 @@ const adapter = {
                                 }
                                 const res =
                                     roomId > 0
-                                        ? await bot.sendPrivateMsg(roomId, [videoElem] as any, true)
+                                        ? sendPrivateMsgWithEcho
+                                            ? await sendPrivateMsgWithEcho(roomId, [videoElem] as any, true, {
+                                                  clientMsgId: claim.clientMsgId,
+                                                  onSentMessageId: markSent,
+                                              })
+                                            : await bot.sendPrivateMsg(roomId, [videoElem] as any, true)
                                         : await bot.sendGroupMsg(-roomId, [videoElem] as any, true)
                                 if (res?.error) {
                                     const errMsg = res.error.message || '视频发送失败'
@@ -2601,7 +2630,12 @@ const adapter = {
             //发送消息链
             const sendChain = async (targetChain: MessageElem[]): Promise<Ret<{ message_id: string }>> =>
                 roomId > 0
-                    ? await bot.sendPrivateMsg(roomId, targetChain, true)
+                    ? sendPrivateMsgWithEcho
+                        ? await sendPrivateMsgWithEcho(roomId, targetChain, true, {
+                              clientMsgId: claim.clientMsgId,
+                              onSentMessageId: markSent,
+                          })
+                        : await bot.sendPrivateMsg(roomId, targetChain, true)
                     : await bot.sendGroupMsg(-roomId, targetChain, true)
             let data: Ret<{ message_id: string }>
             try {
@@ -2774,14 +2808,20 @@ const adapter = {
             botLifecycle.setCurrentBot(createdBot, nextConfigKey)
             const rawSendPrivateMsg = createdBot.sendPrivateMsg
             _sendPrivateMsg = rawSendPrivateMsg
-            createdBot.sendPrivateMsg = async (
+            sendPrivateMsgWithEcho = async (
                 user_id: number,
                 message: MessageElem[] | string,
                 auto_escape?: boolean,
+                meta?: PrivateSendCorrelationMeta,
             ) => {
                 if (typeof message === 'string') message = [{ type: 'text', data: { text: message } }]
                 let data = await rawSendPrivateMsg.call(createdBot, user_id, message, auto_escape)
-                if (user_id === createdBot.uin || user_id === 3636666661 || data.error) return data
+                if (data.error) return data
+                const sentMessageId = extractMessageIdFromResult(data)
+                if (sentMessageId) {
+                    meta?.onSentMessageId?.(sentMessageId)
+                }
+                if (user_id === createdBot.uin || user_id === 3636666661) return data
                 if (!recentPrivateMessageDeduplicator.claim(data.data.message_id)) return data
 
                 let custom_room = await storage.getRoom(user_id)
@@ -2835,7 +2875,10 @@ const adapter = {
                 custom_room.lastMessage = lastMessage
                 custom_room.utime = messageTime
                 clients.updateRoom(custom_room)
-                clients.addMessage(custom_room.roomId, _message)
+                clients.addMessage(
+                    custom_room.roomId,
+                    meta?.clientMsgId ? { ..._message, clientMsgId: meta.clientMsgId } : _message,
+                )
                 storage.addMessage(user_id, _message)
                 storage.updateRoom(custom_room.roomId, {
                     utime: custom_room.utime,
@@ -2843,6 +2886,8 @@ const adapter = {
                 })
                 return data
             }
+            createdBot.sendPrivateMsg = (user_id: number, message: MessageElem[] | string, auto_escape?: boolean) =>
+                sendPrivateMsgWithEcho!(user_id, message, auto_escape)
             createdBot['euin'] = md5(md5(String(form.username) + 'icalingua') + 'icalingua++')
             createdBot.setMaxListeners(233)
             botLifecycle.attachLoginHandlers(createdBot, getLoginHandlerEntries(createdBot))

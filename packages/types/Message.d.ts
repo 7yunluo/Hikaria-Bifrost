@@ -68,6 +68,8 @@ export interface MessageReactionUsersResponse {
 
 export default interface Message {
     _id: string | number
+    /** Optional client-generated send ID attached on live echo for authoritative pending reconciliation. */
+    clientMsgId?: string
     /** Present when a message is returned from a cross-room query. */
     roomId?: number
     /** Display metadata attached to cross-room query results. */

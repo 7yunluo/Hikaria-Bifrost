@@ -1030,7 +1030,14 @@ const adapter: typeof oicqAdapter = {
         const markSent = (messageId?: string) => {
             if (settled) return
             settled = true
-            sendMessageDedup.markSent(claim.clientMsgId, claim.token, messageId)
+            const normalizedRoomId = Number(roomId)
+            const validRoomId =
+                Number.isFinite(normalizedRoomId) && normalizedRoomId !== 0 ? normalizedRoomId : undefined
+            sendMessageDedup.markSent(claim.clientMsgId, claim.token, messageId, validRoomId)
+            if (claim.clientMsgId && validRoomId !== undefined && messageId) {
+                sendMessageDedup.recordOutgoingMessageCorrelation(validRoomId, messageId, claim.clientMsgId)
+                clients.sendMessageConfirmed(claim.clientMsgId, validRoomId, String(messageId))
+            }
         }
         const markFailed = (errMsg: string, failedFileHash?: string) => {
             if (settled) return

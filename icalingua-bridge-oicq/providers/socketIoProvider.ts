@@ -457,6 +457,10 @@ export const broadcast = (channel: string, ...args: unknown[]) => {
         getScheduledMessageManager().triggerCheck()
     }
 }
+export const sendMessageConfirmed = (clientMsgId: string, roomId: number, messageId: string) => {
+    if (!clientMsgId || !Number.isFinite(roomId) || roomId === 0 || !messageId) return
+    currentIo?.to('authed').emit('sendMessageConfirmed', { clientMsgId, roomId, messageId })
+}
 export const broadcastRoomSettings = (room: Room) => currentIo?.to(roomSettingsClients).emit('updateRoom', room, false)
 export const getLegacyRoomSettingsTarget = () => {
     if (!currentIo) return undefined

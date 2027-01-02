@@ -1,7 +1,13 @@
 import Message from '@icalingua/types/Message'
 import OnlineData from '@icalingua/types/OnlineData'
 import Room from '@icalingua/types/Room'
-import { broadcast, broadcastRoomSettings, getLegacyRoomSettingsTarget } from '../providers/socketIoProvider'
+import {
+    broadcast,
+    broadcastRoomSettings,
+    getLegacyRoomSettingsTarget,
+    sendMessageConfirmed as emitSendMessageConfirmed,
+} from '../providers/socketIoProvider'
+import { lookupClientMsgId } from './sendMessageDedup'
 import ChatGroup from '@icalingua/types/ChatGroup'
 import StorageProvider from '@icalingua/types/StorageProvider'
 import type { Socket } from 'socket.io'
@@ -78,7 +84,14 @@ const clients = {
         clients.syncRead(roomId)
     },
     addMessage(roomId: number, message: Message) {
-        broadcast('addMessage', { roomId, message })
+        let outgoingMessage = message
+        if (message && !message.clientMsgId && message._id !== undefined && message._id !== null) {
+            const correlatedClientMsgId = lookupClientMsgId(roomId, message._id)
+            if (correlatedClientMsgId) {
+                outgoingMessage = { ...message, clientMsgId: correlatedClientMsgId }
+            }
+        }
+        broadcast('addMessage', { roomId, message: outgoingMessage })
     },
     deleteMessage(messageId: string) {
         broadcast('deleteMessage', messageId)
@@ -113,6 +126,9 @@ const clients = {
     },
     sendMessageFailed(data: { roomId: number; fileHash?: string; clientMsgId?: string; error: string }) {
         broadcast('sendMessageFailed', data)
+    },
+    sendMessageConfirmed(clientMsgId: string, roomId: number, messageId: string) {
+        emitSendMessageConfirmed(clientMsgId, roomId, messageId)
     },
     messageSuccess(msg: string) {
         broadcast('messageSuccess', msg)

@@ -159,6 +159,25 @@ const milkyRkeyRefreshPromises = new Map<ImageAppId, Promise<string | null>>()
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null
 
+export const encodeMilkySentMessageId = (result: unknown, roomId: number, selfUin: number): string | undefined => {
+    if (!result || typeof result !== 'object' || !Number.isFinite(roomId) || roomId === 0) {
+        return undefined
+    }
+    const obj = result as Record<string, unknown>
+    const nested = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : undefined
+    const rawSeq = obj.message_seq ?? nested?.message_seq
+    if (rawSeq !== undefined && rawSeq !== null) {
+        const seq = Number(rawSeq)
+        if (!Number.isFinite(seq) || seq <= 0) return undefined
+        if (roomId < 0) {
+            if (!Number.isFinite(selfUin) || selfUin <= 0) return undefined
+            return encodeGroupMessageId(-roomId, selfUin, seq, 0)
+        }
+        return encodePrivateMessageId(roomId, seq, 0, true)
+    }
+    return extractMessageIdFromResult(result)
+}
+
 const normalizeRkey = (value: string): string => (value.startsWith('&rkey=') ? value.slice('&rkey='.length) : value)
 
 const parseRkeyResponse = (value: unknown): RkeyResponse | null => {
@@ -1276,7 +1295,14 @@ const adapter: typeof oicqAdapter = {
         const markSent = (messageId?: string) => {
             if (settled) return
             settled = true
-            sendMessageDedup.markSent(claim.clientMsgId, claim.token, messageId)
+            const normalizedRoomId = Number(roomId)
+            const validRoomId =
+                Number.isFinite(normalizedRoomId) && normalizedRoomId !== 0 ? normalizedRoomId : undefined
+            sendMessageDedup.markSent(claim.clientMsgId, claim.token, messageId, validRoomId)
+            if (claim.clientMsgId && validRoomId !== undefined && messageId) {
+                sendMessageDedup.recordOutgoingMessageCorrelation(validRoomId, messageId, claim.clientMsgId)
+                clients.sendMessageConfirmed(claim.clientMsgId, validRoomId, String(messageId))
+            }
         }
         const markFailed = (errMsg: string, failedFileHash?: string) => {
             if (settled) return
@@ -1353,7 +1379,7 @@ const adapter: typeof oicqAdapter = {
                         roomId > 0
                             ? await bot.sendPrivateMessage(roomId, chain)
                             : await bot.sendGroupMessage(-roomId, chain)
-                    markSent(extractMessageIdFromResult(res))
+                    markSent(encodeMilkySentMessageId(res, roomId, uin))
 
                     return
                 } catch (e) {
@@ -1399,7 +1425,7 @@ const adapter: typeof oicqAdapter = {
 
                 sendPromise
                     .then((res) => {
-                        markSent(extractMessageIdFromResult(res))
+                        markSent(encodeMilkySentMessageId(res, roomId, uin))
                     })
                     .catch((e) => {
                         const errMsg = (isVideo ? '视频发送失败 ' : '文件上传失败 ') + e.message
@@ -1586,7 +1612,7 @@ const adapter: typeof oicqAdapter = {
                     roomId > 0
                         ? await bot.sendPrivateMessage(roomId, chain)
                         : await bot.sendGroupMessage(-roomId, chain)
-                markSent(extractMessageIdFromResult(res))
+                markSent(encodeMilkySentMessageId(res, roomId, uin))
             } catch (e) {
                 const errMsg = e instanceof Error ? e.message : String(e)
                 clients.notifyError({
