@@ -125,6 +125,12 @@ export interface LlbotFFmpegApi {
     thumbnail(inputPath: string, options?: { maxWidth?: number; maxHeight?: number; time?: number }): Promise<Buffer>
 }
 
+export interface LlbotNtFileCacheEntry {
+    fileUuid?: string
+    fileName?: string
+    peerUid?: string
+}
+
 export interface LlbotNtContext {
     qqProtocol: {
         selfInfo: { uin: number | string; uid: string; nick?: string }
@@ -141,7 +147,7 @@ export interface LlbotNtContext {
     store: {
         getMsgBySeq(peerUid: string, msgSeq: number): NtMessageLike | undefined
         getMsgByRandom?(peerUid: string, msgRandom: number): NtMessageLike | undefined
-        getFileCacheById?(fileId: string): Promise<Array<{ fileName?: string }>> | Array<{ fileName?: string }>
+        getFileCacheById?(fileId: string): Promise<LlbotNtFileCacheEntry[]> | LlbotNtFileCacheEntry[]
         getTempChatInfo?(peerUid: string): Promise<{ groupCode: number } | undefined>
     }
     ntUserApi: any
